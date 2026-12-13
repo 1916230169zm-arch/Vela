@@ -1,0 +1,226 @@
+using System;
+using UnityEngine;
+using UnityEngine.UIElements;
+
+namespace __NAMESPACE__ {
+    // All data is serialized on the camera. No page, interpreter or runtime
+    // manifest reader is required by these transitions.
+    public sealed partial class NativeRestartCamera {
+        [Serializable] public class Gate {
+            public string node;
+            public Transform target;
+            [Range(0,5),Tooltip("0–2 为局部 XYZ 弧度，3–5 为局部 XYZ 缩放")]
+            public int axis;
+            public float limit;
+            public bool abs,smaller;
+        }
+        [Serializable] public class Stage {
+            public string node,title,next,key,hint,aimHint,doneHint;
+            public string intro;
+            public float introTime;
+            public Transform root;
+            public int first,count,amount;
+            public float[] position,background,fog;
+            public float yaw,pitch,density;
+        }
+        [Serializable] public class Box {
+            public string text;
+            public float x,y,w,h,font;
+            public float[] color,bg;
+            public bool centered,bold;
+        }
+        [Serializable] public class Card {
+            public int slot;
+            public Box box,title,image;
+        }
+        [Serializable] public class Outcome {
+            public float w,h;
+            public float[] bg,line;
+            public Box button;
+            public Box[] labels;
+            public Card[] pictures;
+        }
+        [Serializable] public class Collection {
+            public string statusKey,hintKey,shotKey,actions,again,againKey,panel,overlay,missing;
+            public string @lock,recorded;
+            public string added,repeat,blocked,missed;
+            public float addedTime,repeatTime,blockedTime,missedTime;
+            public Stage[] stages;
+            public Outcome win,loss;
+        }
+        public NativeObservedMotion motion;
+        public int stageIndex;
+        public bool waiting,ended,won;
+        Collection flow=>profile?.collection?.stages?.Length>1?profile.collection:null;
+        Stage StageNow=>flow.stages[stageIndex];
+        VisualElement results;
+        Label hintLabel;
+        float hintUntil;
+        StyleLength savedWidth;
+        bool widened;
+        public bool Owns(string id){
+            if(!string.IsNullOrEmpty(profile.expand)&&id==profile.expand)return true;
+            if(HasRules)return id==profile.start||id==profile.rules.again||id==profile.rules.ui?.pause||id==profile.rules.ui?.reset||
+                (profile.rules.events!=null&&Array.Exists(profile.rules.events,e=>e.id==id));
+            if(grid!=null)return id==profile.start||id==grid.again||Array.Exists(grid.actions,a=>a.id==id);
+            if(profile.actor?.target&&(id==profile.start||id==course?.again||id==inertia?.again))return true;
+            return flow!=null&&(id==profile.start||id==profile.aim.control||id==profile.aim.capture.button||id==flow.again);
+        }
+        static bool Ready(Slot s){
+            var g=s.gate;
+            if(g==null||!g.target||g.axis<0||g.axis>5)return true;
+            float v=g.axis<3?Mathf.DeltaAngle(0,g.target.localEulerAngles[g.axis])*Mathf.Deg2Rad*(g.axis==2?1:-1)
+                :g.target.localScale[g.axis-3];
+            if(g.abs)v=Mathf.Abs(v);
+            return g.smaller?v<g.limit:v>=g.limit;
+        }
+        public string FocusLabel(){
+            return !aiming||profile.aim?.capture?.slots==null?"":Describe(Subject(profile.aim.capture));
+        }
+        string Describe(Slot s){
+            if(s==null)return "";
+            if(flow==null)return s.label;
+            if(s.image)return (flow.recorded??"{target}").Replace("{target}",s.label);
+            if(!Ready(s))return s.wait??"";
+            return (flow.@lock??"{target}").Replace("{target}",s.label);
+        }
+        void Hint(string value){
+            if(string.IsNullOrEmpty(value)||!(ui.FindControl(flow.hintKey) is VisualElement host))return;
+            if(hintLabel==null||hintLabel.parent!=host){
+                foreach(var child in host.Children())child.style.display=DisplayStyle.None;
+                hintLabel=new Label{name="native-stage-instructions",pickingMode=PickingMode.Ignore};
+                var s=hintLabel.style;s.position=Position.Absolute;s.top=s.left=s.right=s.bottom=0;
+                s.whiteSpace=WhiteSpace.Normal;s.unityTextAlign=TextAnchor.MiddleLeft;s.fontSize=11;
+                host.Add(hintLabel);
+            }
+            hintLabel.text=value;
+        }
+        void Notice(string format,float duration,string subject=null){
+            if(string.IsNullOrEmpty(format)||duration<=0)return;
+            hintUntil=elapsed+duration;
+            Hint(format.Replace("{target}",subject??""));
+        }
+        void ShotNotice(Slot s){
+            if(s==null)Notice(flow.missed,flow.missedTime);
+            else if(s.image)Notice(string.IsNullOrEmpty(s.repeat)?flow.repeat:s.repeat,s.repeatTime>0?s.repeatTime:flow.repeatTime,s.label);
+            else if(!Ready(s))Notice(string.IsNullOrEmpty(s.blocked)?flow.blocked:s.blocked,s.blockedTime>0?s.blockedTime:flow.blockedTime,s.wait);
+            else Notice(string.IsNullOrEmpty(s.added)?flow.added:s.added,s.addedTime>0?s.addedTime:flow.addedTime,s.label);
+        }
+        static Color ColorOf(float[] data,Color fallback){
+            return data?.Length>=3?new Color(data[0],data[1],data[2],data.Length>=4?data[3]:1):fallback;
+        }
+        void ActionMode(bool next){
+            var aim=profile.aim;
+            var fire=ui.FindControl(flow.shotKey);
+            if(fire!=null)fire.style.display=next?DisplayStyle.None:DisplayStyle.Flex;
+            if(ui.FindControl(aim.key) is Button primary){
+                if(next&&!widened){savedWidth=primary.style.width;widened=true;}
+                if(next)primary.style.width=Length.Percent(100);
+                else if(widened){primary.style.width=savedWidth;widened=false;}
+                primary.text=next?StageNow.next:aim.off;
+            }
+        }
+        void CloseFinder(){
+            aiming=false;zoom=0;dragging=false;
+            eye.fieldOfView=originalFov;
+            if(frame!=null)frame.style.display=DisplayStyle.None;
+        }
+        void EnterStage(int index){
+            waiting=ended=won=false;running=true;elapsed=0;stageIndex=index;
+            var s=StageNow;
+            foreach(var stage in flow.stages)if(stage.root)stage.root.gameObject.SetActive(stage==s);
+            var lights=Array.FindAll(s.root.GetComponentsInChildren<Light>(),l=>l.isActiveAndEnabled&&l.type==LightType.Directional&&l.shadows!=LightShadows.None);
+            var sun=RenderSettings.sun;
+            if(lights.Length==1&&(!sun||!sun.isActiveAndEnabled||Array.Exists(flow.stages,g=>g.root&&sun.transform.IsChildOf(g.root))))RenderSettings.sun=lights[0];
+            CloseFinder();
+            eye.transform.position=index>0&&s.position?.Length==3?new Vector3(s.position[0],s.position[1],s.position[2]):home;
+            yaw=s.yaw;pitch=s.pitch;Orient();
+            if(s.background?.Length>=3)NativePipeline.SetBackground(eye,ColorOf(s.background,Color.gray).gamma);
+            if(s.fog?.Length>=3){
+                RenderSettings.fogColor=ColorOf(s.fog,Color.gray).gamma;
+                if(s.density>0)RenderSettings.fogDensity=s.density;
+            }
+            if(ui.FindControl(flow.statusKey) is TextElement title)title.text=s.title;
+            remaining=s.amount;
+            if(motion)motion.RestartPlayback();
+            hintUntil=0;ActionMode(false);Hint(s.hint);Counter();
+            Notice(s.intro,s.introTime);
+        }
+        public void NextStage(){
+            if(!waiting||!running||flow==null||stageIndex+1>=flow.stages.Length)return;
+            EnterStage(stageIndex+1);
+        }
+        void CheckProgress(){
+            var s=StageNow;
+            bool complete=filled==s.first+s.count;
+            if(complete&&stageIndex+1<flow.stages.Length){
+                hintUntil=0;CloseFinder();waiting=true;ActionMode(true);Hint(s.doneHint);
+            }else if(complete||remaining==0){
+                CloseFinder();running=false;ended=true;won=complete;
+                if(motion)motion.paused=true;
+                ShowResult(won?flow.win:flow.loss);
+            }
+        }
+        void HideResult(){
+            if(results!=null){results.RemoveFromHierarchy();results=null;}
+            string overlay=flow?.overlay??course?.overlay??inertia?.overlay??grid?.overlay??profile.rules?.overlay;
+            if(!string.IsNullOrEmpty(overlay)&&ui&&ui.Document&&ui.Document.rootVisualElement!=null){
+                var layer=ui.FindControl(overlay);
+                if(layer!=null)layer.style.display=DisplayStyle.None;
+            }
+        }
+        static void Place(VisualElement v,Box b){
+            var s=v.style;s.position=Position.Absolute;
+            s.left=Length.Percent(b.x*100);s.top=Length.Percent(b.y*100);
+            s.width=Length.Percent(b.w*100);s.height=Length.Percent(b.h*100);
+            s.backgroundColor=ColorOf(b.bg,Color.clear);
+        }
+        void TextBox(Box b,string text){
+            if(b==null)return;
+            var el=new Label(text??""){pickingMode=PickingMode.Ignore};
+            Place(el,b);var s=el.style;
+            s.marginLeft=s.marginRight=s.marginTop=s.marginBottom=0;
+            s.paddingLeft=s.paddingRight=s.paddingTop=s.paddingBottom=0;
+            s.whiteSpace=WhiteSpace.Normal;s.fontSize=b.font;
+            s.unityTextAlign=b.centered?TextAnchor.MiddleCenter:TextAnchor.MiddleLeft;
+            if(b.bold)s.unityFontStyleAndWeight=FontStyle.Bold;
+            s.color=ColorOf(b.color,Color.white);results.Add(el);
+        }
+        void RenderPanel(Outcome model,string overlay,string panelKey,string againKey){
+            if(model==null)return;
+            var panel=ui.FindControl(panelKey);
+            if(panel==null)return;
+            ui.SetSourceDisplay(overlay,false,false);
+            ui.SetSourceDisplay(panelKey,false,false);
+            ui.SetSourceDisplay(againKey,false,false);
+            panel.style.width=Length.Percent(model.w*100);panel.style.left=Length.Percent((1-model.w)*50);
+            panel.style.height=Length.Percent(model.h*100);panel.style.top=Length.Percent((1-model.h)*50);
+            panel.style.backgroundColor=ColorOf(model.bg,Color.white);panel.style.borderTopColor=ColorOf(model.line,Color.clear);
+            results=new VisualElement{name="native-result-content",pickingMode=PickingMode.Ignore};
+            results.style.position=Position.Absolute;results.style.top=results.style.left=results.style.right=results.style.bottom=0;
+            panel.Insert(0,results);
+            if(model.button!=null&&ui.FindControl(againKey) is Button replay){
+                Place(replay,model.button);replay.text=model.button.text;
+            }
+        }
+        void ShowResult(Outcome model){
+            RenderPanel(model,flow.overlay,flow.panel,flow.againKey);
+            if(results==null)return;
+            foreach(var label in model.labels??Array.Empty<Box>())TextBox(label,label.text?.Replace("{count}",filled.ToString()));
+            var slots=profile.aim.capture.slots;
+            foreach(var p in model.pictures??Array.Empty<Card>()){
+                if(p.slot<0||p.slot>=slots.Length||p.box==null)continue;
+                var slot=slots[p.slot];
+                var card=new VisualElement{pickingMode=PickingMode.Ignore};Place(card,p.box);results.Add(card);
+                var winCard=Array.Find(flow.win.pictures,x=>x.slot==p.slot);
+                if(slot.image){
+                    var im=new Image{image=slot.image,scaleMode=ScaleMode.ScaleAndCrop,pickingMode=PickingMode.Ignore};
+                    Place(im,p.box);im.style.height=Length.Percent(Mathf.Max(0,p.box.h-(p.title?.h??0))*100);
+                    results.Add(im);
+                }
+                string text=slot.image?winCard?.title?.text:(flow.missing??"{target}").Replace("{target}",slot.label);
+                TextBox(p.title,text);
+            }
+        }
+    }
+}

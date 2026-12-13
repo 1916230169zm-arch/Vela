@@ -1,0 +1,239 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.UIElements;
+
+namespace __NAMESPACE__ {
+    public sealed partial class NativeRestartCamera {
+        void UpdateGrid(float dt){
+            if(!gridWalking){
+                if(gridClear&&(NativeSceneInput.Down(KeyCode.Return)||NativeSceneInput.Down(KeyCode.KeypadEnter)))
+                    GridKey(KeyCode.Return);
+                else foreach(var a in grid.actions)
+                    if(a.shortcut!=KeyCode.None&&NativeSceneInput.Down(a.shortcut))GridKey(a.shortcut);
+                int button=NativeOrbitControls.MouseDown(0)?0:NativeOrbitControls.MouseDown(2)?2:-1;
+                GridPointer(NativeSceneInput.Pointer(),button);
+            }
+            GridStep(dt);
+        }
+        void GridClick(string id){
+            if(gridClear){
+                if(grid.actions[0].id==id&&gridStage+1<grid.stages.Length)StartGrid(gridStage+1);
+                return;
+            }
+            foreach(var a in grid.actions)if(a.id==id){GridCommand(a);return;}
+        }
+        public void GridKey(KeyCode key){
+            if(!running||grid==null||gridWalking||key==KeyCode.None)return;
+            if(gridClear){
+                if(gridStage+1<grid.stages.Length&&(key==KeyCode.Return||key==KeyCode.KeypadEnter||
+                    key==KeyCode.Space||key==Parse(board.next?.code)))StartGrid(gridStage+1);
+                return;
+            }
+            foreach(var a in grid.actions)if(a.shortcut==key){GridCommand(a);return;}
+        }
+        void GridCommand(GridAction a){
+            if(gridWalking||gridClear)return;
+            switch(a.op){
+                case "test":TestGrid();return;
+                case "select":gridKind=a.kind;gridRemoving=false;break;
+                case "rotate":gridTurn=(gridTurn+1)%grid.turns;gridRemoving=false;break;
+                case "remove":gridRemoving=!gridRemoving;break;
+                default:return;
+            }
+            GridPreview();
+            GridControls();
+            var i=gridKind*grid.turns+gridTurn;
+            GridStatus(gridRemoving?grid.removeHint:board.hints?.Length>i?board.hints[i]:null);
+        }
+        Transform CreatePiece(GridNode n,bool ghost){
+            var piece=grid.pieces[gridKind];
+            var source=ghost?piece.preview:piece.model;
+            if(!source||!n.pick)return null;
+            var result=Instantiate(source,n.pick.parent,false);
+            result.localRotation=Q4(piece.variants[gridTurn].rotation);
+            result.gameObject.SetActive(true);
+            if(!ghost)NativeDirectionalDepth.Register(result);
+            return result;
+        }
+        void GridPreview(){
+            DropShape(ref gridGhost);
+            if(gridHover!=null&&!gridRemoving&&gridHover.kind<0&&!gridWalking&&!gridClear)
+                gridGhost=CreatePiece(gridHover,true);
+        }
+        void LabelHeight(GridNode n){
+            if(!n.label)return;
+            var p=n.label.localPosition;
+            p.y=n.kind<0?grid.labelY:grid.placedY;
+            n.label.localPosition=p;
+        }
+
+        // Use each source disc's local plane and radius, including any scale on
+        // its ancestors. The selected camera may be inside a resized UIDocument.
+        GridNode GridPick(Vector2 screen){
+            if(ui.OverControl(screen))return null;
+            Vector2 uv;
+            if(viewport){
+                if(!viewport.TryPointer(screen,out uv))return null;
+            }else uv=eye.ScreenToViewportPoint(screen);
+            Ray ray=eye.ViewportPointToRay(uv);
+            float best=float.PositiveInfinity;
+            GridNode chosen=null;
+            foreach(var n in board.nodes){
+                var t=n.pick;
+                if(n.number<=0||!t)continue;
+                var o=t.InverseTransformPoint(ray.origin);
+                var d=t.InverseTransformVector(ray.direction);
+                if(Mathf.Abs(d.z)<1e-7f)continue;
+                float distance=-o.z/d.z;
+                if(distance<0||distance>=best||(o+d*distance).sqrMagnitude>n.radius*n.radius)continue;
+                chosen=n;best=distance;
+            }
+            return chosen;
+        }
+        public void GridPointer(Vector2 screen,int button){
+            if(!running||grid==null||gridWalking||gridClear)return;
+            var n=GridPick(screen);
+            if(n!=gridHover){gridHover=n;GridPreview();GridMarkers();}
+            if(n==null||(button!=0&&button!=2))return;
+            gridBlocked=0;
+            if(button==2||gridRemoving){
+                if(n.kind>=0)gridUsed--;
+                DropShape(ref n.instance);n.kind=-1;
+                GridStatus(grid.removed,n.number);
+            }else{
+                if(n.kind<0&&gridUsed>=board.budget){GridStatus(grid.limit);GridMarkers();return;}
+                if(n.kind<0)gridUsed++;
+                DropShape(ref n.instance);
+                n.instance=CreatePiece(n,false);
+                n.kind=gridKind;n.turn=gridTurn;
+                GridStatus(grid.pieces[n.kind].placed,n.number);
+            }
+            LabelHeight(n);GridPreview();GridMarkers();
+        }
+        GridPort[] GridPorts(GridNode n){
+            if(n.number<=0)return n.ports??Array.Empty<GridPort>();
+            return n.kind<0?Array.Empty<GridPort>():grid.pieces[n.kind].variants[n.turn].ports;
+        }
+
+        // Recompute connectivity after arbitrary edits. Each node can be reached
+        // again once the user has visited another checkpoint. Parent indices let
+        // us reconstruct the actual path without copying lists at each expansion.
+        int[] GridPath(out int error){
+            int bad=0,reason=0,bestGoal=-1,bestDist=int.MaxValue;
+            var cells=board.nodes;
+            var goals=new GridNode[gridGoals+1];
+            int start=-1;
+            for(int i=0;i<cells.Length;i++){
+                if(cells[i].goal>0)goals[cells[i].goal]=cells[i];
+                if(cells[i].start)start=i;
+            }
+            gridBlocked=error=0;
+            if(start<0||gridGoals<=0)return null;
+            void Block(GridNode n,int goal,int issue){
+                if(n.number<=0||goal>=gridGoals||goal<bestGoal)return;
+                var target=goals[goal+1];
+                if(target==null)return;
+                int dist=Math.Abs(n.x-target.x)+Math.Abs(n.z-target.z);
+                if(goal==bestGoal&&dist>=bestDist)return;
+                bad=n.number;reason=issue;bestGoal=goal;bestDist=dist;
+            }
+            var queue=new List<(int index,int goal,int parent)>{(start,0,-1)};
+            var seen=new HashSet<(int,int)>{(start,0)};
+            int furthest=0;
+            for(int i=0;i<queue.Count;i++){
+                var item=queue[i];
+                var n=cells[item.index];
+                if(item.goal==gridGoals){
+                    var path=new List<int>();
+                    for(int j=i;j>=0;j=queue[j].parent)path.Add(queue[j].index);
+                    path.Reverse();return path.ToArray();
+                }
+                var ports=GridPorts(n);
+                foreach(var edge in ports){
+                    if(!cellIndex.TryGetValue(new Vector2Int(n.x+edge.dx,n.z+edge.dz),out int next))continue;
+                    var to=cells[next];
+                    var mark=to.number>0?to:n;
+                    GridPort back=null;
+                    foreach(var p in GridPorts(to))if(p.dx==-edge.dx&&p.dz==-edge.dz){back=p;break;}
+                    if(back==null){Block(mark,item.goal,to.number>0&&to.kind>=0?1:0);continue;}
+                    if(Mathf.Abs(n.y+edge.height-to.y-back.height)>grid.tolerance){Block(mark,item.goal,2);continue;}
+                    if(to.goal>item.goal+1)continue;
+                    int goal=Math.Max(item.goal,to.goal);
+                    if(!seen.Add((next,goal)))continue;
+                    queue.Add((next,goal,i));
+                    furthest=Math.Max(furthest,goal);
+                }
+                if(ports.Length>0&&n.number>0){
+                    bool stalled=true;
+                    if(furthest>=item.goal)
+                        for(int j=i+1;j<queue.Count;j++)if(queue[j].goal>=item.goal){stalled=false;break;}
+                    if(stalled)Block(n,item.goal,3);
+                }
+            }
+            gridBlocked=bad;error=reason;return null;
+        }
+        static bool SameGridPath(int[] a,int[] b){
+            if(a==null||b==null||a.Length!=b.Length)return false;
+            for(int i=0;i<a.Length;i++)if(a[i]!=b[i])return false;
+            return true;
+        }
+        void TestGrid(){
+            int[] path=GridPath(out int error);
+            if(path==null){
+                GridStatus(grid.errors?.Length>error?grid.errors[error]:null,gridBlocked);
+                GridMarkers();return;
+            }
+            gridRoute=Array.Find(board.routes,r=>SameGridPath(path,r.path));
+            if(gridRoute==null){
+                const string message="路线有效，但没有匹配的运动轨迹。";
+                Debug.LogWarning(message,this);GridStatus(message);return;
+            }
+            gridStep=gridEvent=0;gridTime=0;gridWalking=true;
+            PhaseGridMotion(gridRoute,gridClock);
+            DropShape(ref gridGhost);GridMarkers();
+            GridStatus(null,0,0);
+            GridFrame();
+        }
+
+        // Events occur on captured simulation boundaries, even when a slow
+        // rendering frame crosses several of them. Interpolate poses only.
+        public void GridStep(float dt){
+            if(!running||grid==null||!(dt>0))return;
+            gridClock+=dt;elapsed=(float)gridClock;
+            GridDrifts();
+            if(gridBlocked>0)GridMarkers(true);
+            if(!gridWalking)return;
+            gridTime=Math.Min(gridTime+dt*40.0,gridRoute.frames);
+            gridStep=Math.Min(gridRoute.frames,(int)(gridTime+.00001));
+            GridFrame();
+            if(gridStep<gridRoute.frames)return;
+            gridWalking=false;gridClear=true;
+            if(gridStage+1<grid.stages.Length){GridControls();return;}
+            ended=won=true;running=false;
+            RenderPanel(grid.win,grid.overlay,grid.panel,grid.againKey);
+            // The modal must also intercept input outside its central card.
+            if(results!=null&&ui.FindControl(grid.overlay) is VisualElement modal)
+                modal.pickingMode=PickingMode.Position;
+            if(results!=null)foreach(var label in grid.win.labels??Array.Empty<Box>())TextBox(label,label.text);
+        }
+        void GridFrame(){
+            int a=gridStep*7,b=Math.Min(gridStep+1,gridRoute.frames)*7;
+            float t=Mathf.Clamp01((float)(gridTime-gridStep));
+            foreach(var track in gridRoute.tracks){
+                var s=track.playback??track.samples;
+                if(!track.target||s==null||s.Length<b+7)continue;
+                var p=new Vector3(s[a],s[a+1],s[a+2]);
+                var q=new Vector3(s[b],s[b+1],s[b+2]);
+                track.target.localPosition=Vector3.Lerp(p,q,t);
+                track.target.localRotation=Quaternion.Slerp(Q4(s,a+3),Q4(s,b+3),t);
+            }
+            var events=gridRoute.events;
+            while(events!=null&&gridEvent<events.Length&&events[gridEvent].frame<=gridStep){
+                var item=events[gridEvent++];
+                if(item.target)item.target.gameObject.SetActive(true);
+                GridStatus(item.hint,0,item.count);
+            }
+        }
+    }
+}

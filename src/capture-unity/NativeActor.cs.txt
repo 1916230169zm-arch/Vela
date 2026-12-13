@@ -1,0 +1,235 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.UIElements;
+
+namespace __NAMESPACE__ {
+    public sealed partial class NativeRestartCamera {
+        [Serializable] public class Actor {
+            public string node;
+            public Transform target;
+            public float[] position,rotation,camera,look,min,max;
+            public float fov;
+            public JointTrack[] joints;
+            public SegmentLoop[] lines;
+            public CounterTrack[] timers;
+            public ScalarTrack[] streams;
+            public Burst burst;
+            public Course course;
+            public Inertia inertia;
+        }
+        [Serializable] public class Burst {
+            public string code;
+            public float rate,duration,cooldown;
+            public float[] initial;
+        }
+        [Serializable] public class ScalarTrack {
+            public string node,name;
+            public MeshFilter target;
+            public int channel,count;
+            public float[] times,values;
+            [NonSerialized] public Mesh source,instance;
+            [NonSerialized] public Vector4[] channelData;
+            [NonSerialized] public NativeInstanceClock clock;
+            [NonSerialized] public bool wasPaused;
+            [NonSerialized] public int frame;
+        }
+        Vector2 lastDirection;
+        float burstTime,burstReady;
+        [Serializable] public class JointTrack {
+            public string node;
+            public Transform target;
+            public float period;
+            public float[] idle,poses;
+            public int axis;
+            public float @base,frequency,phase,amplitude;
+        }
+        [Serializable] public class CounterTrack {
+            public string key,format;
+            public int index,amount;
+            public float delay;
+            [NonSerialized] public int previous;
+        }
+        [Serializable] public class SegmentLoop {
+            public string node;
+            public MeshFilter target;
+            public float[] velocity;
+            public float period,edge;
+            public double speed,span;
+            [Range(0,2)] public int axis;
+            [NonSerialized] public Mesh source,instance;
+            [NonSerialized] public Vector3[] origin,current;
+        }
+        static Vector3 V3(float[] a)=>new Vector3(a[0],a[1],a[2]);
+        static Quaternion Q4(float[] a,int i=0)=>new Quaternion(a[i],a[i+1],a[i+2],a[i+3]);
+#if UNITY_EDITOR
+        void BindActor(Dictionary<string,Transform> map){
+            var a=profile.actor;
+            if(string.IsNullOrEmpty(a?.node))return;
+            if(!map.TryGetValue(a.node,out a.target))throw new InvalidOperationException("Missing control target "+a.node);
+            BindCourse(map);
+            BindInertia(map);
+            foreach(var j in a.joints??Array.Empty<JointTrack>())map.TryGetValue(j.node,out j.target);
+            foreach(var l in a.lines??Array.Empty<SegmentLoop>())
+                if(map.TryGetValue(l.node,out var t))l.target=t.GetComponent<MeshFilter>();
+            foreach(var track in a.streams??Array.Empty<ScalarTrack>())
+                if(map.TryGetValue(track.node,out var tr))track.target=tr.GetComponent<MeshFilter>();
+        }
+#endif
+        void StartActor(){
+            var a=profile.actor;
+            lastDirection=a.burst?.initial?.Length==2?new Vector2(a.burst.initial[0],a.burst.initial[1]):Vector2.zero;
+            burstTime=burstReady=0;
+            actorTime=0;
+            a.target.localPosition=V3(a.position);
+            a.target.localRotation=Q4(a.rotation);
+            eye.transform.SetPositionAndRotation(V3(a.camera),Q4(a.look));
+            if(a.fov>0)eye.fieldOfView=a.fov;
+            Pose(false);
+            foreach(var t in a.timers??Array.Empty<CounterTrack>())t.previous=-1;
+            foreach(var l in a.lines??Array.Empty<SegmentLoop>()){
+                if(!l.target||!l.target.sharedMesh||l.instance||!l.target.sharedMesh.isReadable)continue;
+                l.source=l.target.sharedMesh;
+                l.instance=l.target.mesh;
+                l.instance.MarkDynamic();
+                l.origin=l.instance.vertices;l.current=new Vector3[l.origin.Length];
+            }
+            var clones=new Dictionary<MeshFilter,ScalarTrack>();
+            foreach(var track in a.streams??Array.Empty<ScalarTrack>()){
+                track.frame=-1;
+                if(!track.target||!track.target.sharedMesh||track.instance||track.count<=0)continue;
+                var mesh=track.target.sharedMesh;
+                if(!mesh.isReadable||mesh.vertexCount%track.count!=0||track.channel<1||track.channel>7||
+                   !mesh.HasVertexAttribute((UnityEngine.Rendering.VertexAttribute)((int)UnityEngine.Rendering.VertexAttribute.TexCoord0+track.channel)))continue;
+                if(clones.TryGetValue(track.target,out var copy)){
+                    track.source=copy.source;track.instance=copy.instance;
+                }else{
+                    track.source=mesh;track.instance=track.target.mesh;track.instance.MarkDynamic();clones.Add(track.target,track);
+                    if(track.target.TryGetComponent(out track.clock)){
+                        track.wasPaused=track.clock.paused;
+                        track.clock.paused=true;
+                    }
+                }
+                track.channelData=new Vector4[mesh.vertexCount];
+            }
+            if(course!=null&&!a.streams[course.stream].instance)
+                Debug.LogWarning("限时网格无法更新材质通道。仍按保存的实例状态计算受击，请检查网格和着色器。",this);
+            StartCourse();
+            if(inertia!=null)StartInertia();
+            TickClock(0);
+            ApplyClocks();
+        }
+        void ReleaseActor(){
+            foreach(var track in profile?.actor?.streams??Array.Empty<ScalarTrack>()){
+                if(track.clock){track.clock.paused=track.wasPaused;track.clock=null;}
+                if(track.target&&track.instance&&track.target.sharedMesh==track.instance){
+                    track.target.sharedMesh=track.source;Destroy(track.instance);
+                }
+                track.instance=null;track.channelData=null;
+            }
+            foreach(var l in profile?.actor?.lines??Array.Empty<SegmentLoop>()){
+                if(!l.instance)continue;
+                if(l.target&&l.target.sharedMesh==l.instance)l.target.sharedMesh=l.source;
+                Destroy(l.instance);l.instance=null;l.current=l.origin=null;
+            }
+        }
+        void Pose(bool active,float offset=0){
+            foreach(var j in profile.actor.joints??Array.Empty<JointTrack>()){
+                if(!j.target||j.idle?.Length!=4)continue;
+                if(!active||!(j.period>0)||!(j.poses?.Length>=8)){j.target.localRotation=Q4(j.idle);continue;}
+                if(j.frequency>0){
+                    var angle=j.@base+j.amplitude*Mathf.Sin((elapsed+offset)*j.frequency+j.phase);
+                    j.target.localRotation=Quaternion.AngleAxis(angle*Mathf.Rad2Deg,j.axis==0?Vector3.right:j.axis==1?Vector3.up:Vector3.forward);
+                    continue;
+                }
+                int length=j.poses.Length/4;
+                float u=Mathf.Repeat(elapsed,j.period)/j.period*length;
+                int i=Mathf.FloorToInt(u);
+                j.target.localRotation=Quaternion.Slerp(Q4(j.poses,i%length*4),Q4(j.poses,(i+1)%length*4),u-i);
+            }
+        }
+        void MoveActor(Vector2 v,float dt){
+            if(v.sqrMagnitude<.000001f)return;
+            lastDirection=v.normalized;
+            var a=profile.actor;
+            var p=a.target.localPosition+new Vector3(v.x,0,v.y)*dt;
+            if(a.min?.Length==2&&a.max?.Length==2){
+                p.x=Mathf.Clamp(p.x,a.min[0],a.max[0]);
+                p.z=Mathf.Clamp(p.z,a.min[1],a.max[1]);
+            }
+            a.target.localPosition=p;
+            Binding best=null;float score=-2;bool turns=false;
+            foreach(var k in profile.keys)if(k.heading?.Length==4){
+                var dir=new Vector2(k.right,k.forward).normalized;
+                float s=Vector2.Dot(v.normalized,dir);
+                if(best!=null&&Quaternion.Angle(Q4(best.heading),Q4(k.heading))>.01f)turns=true;
+                if(s>score){best=k;score=s;}
+            }
+            if(best!=null){
+                var angle=turns?Mathf.Atan2(v.x,v.y)-Mathf.Atan2(best.right,best.forward):0;
+                a.target.localRotation=Quaternion.AngleAxis(angle*Mathf.Rad2Deg,Vector3.up)*Q4(best.heading);
+            }
+            Pose(true,dt);
+        }
+        public bool BurstMove(){
+            var b=profile.actor?.burst;
+            if(!running||b==null||b.duration<=0||b.rate<=0||elapsed+.0001f<burstReady||lastDirection==Vector2.zero)return false;
+            burstStart=elapsed;
+            burstTime=b.duration;burstReady=elapsed+b.cooldown;
+            return true;
+        }
+        void DriveActor(Vector2 v,float dt){
+            var b=profile.actor.burst;
+            if(burstTime>0){
+                var span=Mathf.Min(dt,burstTime);
+                MoveActor(lastDirection*b.rate,span);burstTime-=span;dt-=span;
+            }else if(v==Vector2.zero)Pose(false);
+            if(dt>0&&v!=Vector2.zero)MoveActor(v,dt);
+        }
+        public void TickClock(float dt){
+            if(!running)return;
+            var a=profile.actor;
+            if(!a?.target){elapsed+=Mathf.Max(dt,0);return;}
+            // Preserve integer millisecond timestamps at exact wraps.
+            double ms=Math.Round(dt*1000.0);
+            actorTime+=Math.Max(0,Math.Abs(dt*1000.0-ms)<.00001?ms*.001:(double)dt);
+            elapsed=(float)actorTime;
+            foreach(var t in a.streams??Array.Empty<ScalarTrack>()){
+                if(t.clock)t.clock.Apply(elapsed);
+                if(!(t.times?.Length>0)||t.values?.Length!=t.times.Length*t.count)continue;
+                int index=t.frame;
+                while(index+1<t.times.Length&&t.times[index+1]<=elapsed+.0001f)index++;
+                if(index==t.frame||index<0)continue;
+                t.frame=index;
+                if(!t.instance)continue;
+                int stride=t.channelData.Length/t.count;
+                for(int i=0;i<t.channelData.Length;i++)t.channelData[i].x=t.values[index*t.count+i/stride];
+                t.instance.SetUVs(t.channel,t.channelData);
+            }
+            if(course!=null)UpdateCourse();
+            else foreach(var t in a.timers??Array.Empty<CounterTrack>()){
+                int amount=Mathf.Max(0,t.amount-Mathf.Max(0,1+Mathf.FloorToInt(elapsed-t.delay+.0001f)));
+                if(t.previous==amount||!(ui.FindControl(t.key) is TextElement el))continue;
+                int i=-1;
+                el.text=System.Text.RegularExpressions.Regex.Replace(t.format,"[0-9]+",m=>++i==t.index?amount.ToString():m.Value);
+                t.previous=amount;
+            }
+            foreach(var l in a.lines??Array.Empty<SegmentLoop>()){
+                if(!l.instance||l.period<=0||l.velocity?.Length!=3)continue;
+                var v=V3(l.velocity);
+                if(Mathf.Abs(v[l.axis])<1e-6f)continue;
+                for(int i=0;i+1<l.origin.Length;i+=2){
+                    double phase=l.origin[i][l.axis]-l.edge;
+                    double speed=l.speed!=0?l.speed:v[l.axis],span=l.span>0?l.span:Math.Abs(speed)*l.period;
+                    double delta=phase*Math.Sign(speed)+actorTime*Math.Abs(speed);
+                    double offset=delta%span;
+                    if(offset<0)offset+=span;
+                    Vector3 shift=v*(float)((offset*Math.Sign(speed)-phase)/speed);
+                    l.current[i]=l.origin[i]+shift;
+                    l.current[i+1]=l.origin[i+1]+shift;
+                }
+                l.instance.vertices=l.current;
+            }
+        }
+    }
+}

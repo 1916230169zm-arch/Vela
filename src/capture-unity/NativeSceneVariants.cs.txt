@@ -1,0 +1,156 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using UnityEngine;
+using UnityEngine.UIElements;
+
+namespace __NAMESPACE__
+{
+    [Serializable] public class NativeVariantCounter {
+        [Serializable] public class DialogLine {
+            public string control,target,prefix,suffix;
+            public int line;
+        }
+        public string target,prefix,suffix,initialChoice;
+        public DialogLine[] dialogs;
+        public int start,step,digits;
+        [NonSerialized] readonly HashSet<string> visited=new HashSet<string>();
+        string Number(){
+            long value=start+(long)step*visited.Count;
+            return value.ToString("D"+Mathf.Clamp(digits,1,10),CultureInfo.InvariantCulture);
+        }
+        public void UpdateDialog(VisualElement root,string key){
+            foreach(var entry in dialogs??Array.Empty<DialogLine>()){
+                if(entry.control!=key)continue;
+                var targetElement=root?.Q(entry.target);
+                var label=targetElement as TextElement??targetElement?.Q<Label>();
+                if(label==null||label.text==null)continue;
+                var lines=label.text.Split('\n');
+                if(entry.line<0||entry.line>=lines.Length)continue;
+                lines[entry.line]=entry.prefix+Number()+entry.suffix;
+                label.text=String.Join("\n",lines);
+            }
+        }
+        public void Render(VisualElement root,string control,bool reset){
+            if(reset)visited.Clear();
+            if(control!=initialChoice&&!String.IsNullOrEmpty(control))visited.Add(control);
+            var label=root?.Q<TextElement>(target);
+            if(label==null)return;
+            label.text=prefix+Number()+suffix;
+        }
+    }
+    [Serializable] public class NativeVariantStyle {
+        public string target,control;
+        public bool color,background,border;
+        public Color colorOn,colorOff,backgroundOn,backgroundOff,borderOn,borderOff;
+        public void Render(VisualElement root,bool selected){
+            var el=root?.Q(target);
+            if(el==null)return;
+            var style=el.style;
+            if(color)style.color=selected?colorOn:colorOff;
+            if(background)style.backgroundColor=selected?backgroundOn:backgroundOff;
+            if(border)style.borderTopColor=style.borderRightColor=style.borderBottomColor=style.borderLeftColor=selected?borderOn:borderOff;
+        }
+    }
+    [Serializable] public class NativeVariantDomain {
+        public string[] nodes;
+        public NativeVariantCounter[] counters;
+        public NativeVariantStyle[] styles;
+        public string initialControl;
+    }
+    [Serializable] public class NativeVariantState { public string input; public int domain; public string[] nodes; }
+    [Serializable] public class NativeVariantManifest { public NativeVariantDomain[] domains; public NativeVariantState[] states; public string[] startup;public string trigger; }
+
+    public class NativeSceneVariants : MonoBehaviour
+    {
+        [Serializable] public class Choice {
+            public string control;
+            public int domain;
+            public GameObject[] show, hide;
+        }
+        [Serializable] public class ProgressGroup {
+            public NativeVariantCounter[] counters;
+            public NativeVariantStyle[] styles;
+            public string initialControl;
+            [NonSerialized] string selected;
+            public void UpdateUI(VisualElement root,string key,bool reset){
+                foreach(var counter in counters??Array.Empty<NativeVariantCounter>())counter.Render(root,key,reset);
+                var current=reset?initialControl:key;
+                foreach(var style in styles??Array.Empty<NativeVariantStyle>())
+                    if(style.control==current||style.control==(selected??initialControl))style.Render(root,style.control==current);
+                selected=current;
+            }
+        }
+        public NativeInteractionUI sourceUI;
+        public Choice[] choices;
+        public ProgressGroup[] progress;
+        public GameObject[] initialModels,sharedStartupModels;
+        [HideInInspector] public GameObject[] originallyEnabled,originallyDisabled;
+        public string initialControl;
+        bool selectionMade;
+        void OnEnable(){NativeInteractionUI.ControlInvoked+=Select;}
+        void OnDisable(){NativeInteractionUI.ControlInvoked-=Select;}
+        void Select(NativeInteractionUI sender,string key){
+            if(sender!=sourceUI)return;
+            foreach(var group in progress??Array.Empty<ProgressGroup>())
+                foreach(var counter in group.counters??Array.Empty<NativeVariantCounter>())
+                    counter.UpdateDialog(sender.Document.rootVisualElement,key);
+            bool matched=false;
+            foreach(var choice in choices){
+                if(choice.control!=key)continue;
+                matched=true;selectionMade=true;
+                foreach(var item in choice.hide)if(item)item.SetActive(false);
+                foreach(var item in choice.show)if(item)item.SetActive(true);
+                if(progress!=null&&choice.domain>=0&&choice.domain<progress.Length)
+                    progress[choice.domain].UpdateUI(sender.Document.rootVisualElement,key,false);
+            }
+            if(matched || key==initialControl){
+                foreach(var item in (matched?sharedStartupModels:initialModels)??new GameObject[0])if(item)item.SetActive(true);
+                selectionMade=true;
+            }
+        }
+        public void RestoreSelection(string control){ResetGenerated();if(!String.IsNullOrEmpty(control))Select(sourceUI,control);}
+        public bool RevealWorker(GameObject item){
+            if(selectionMade || initialModels==null || Array.IndexOf(initialModels,item)<0)return false;
+            item.SetActive(true);return item.activeInHierarchy;
+        }
+        public void ResetGenerated(){
+            foreach(var item in originallyDisabled??new GameObject[0])if(item)item.SetActive(false);
+            foreach(var item in originallyEnabled??new GameObject[0])if(item)item.SetActive(true);
+            if(sourceUI)foreach(var group in progress??Array.Empty<ProgressGroup>())
+                group.UpdateUI(sourceUI.Document.rootVisualElement,null,true);
+            selectionMade=false;
+        }
+        public static void Install(NativeVariantManifest manifest,Dictionary<string,Transform> nodes,NativeInteractionUI ui)
+        {
+            if(!ui || manifest==null || manifest.states==null || manifest.domains==null)return;
+            var options=new List<Choice>();
+            foreach(var state in manifest.states) {
+                if(state.domain<0 || state.domain>=manifest.domains.Length)continue;
+                var shown=new List<GameObject>();var hidden=new List<GameObject>();
+                var selected=new HashSet<string>(state.nodes??new string[0]);
+                foreach(var id in manifest.domains[state.domain].nodes){
+                    Transform node;
+                    if(nodes.TryGetValue(id,out node))(selected.Contains(id)?shown:hidden).Add(node.gameObject);
+                }
+                options.Add(new Choice {control=state.input,domain=state.domain,show=shown.ToArray(),hide=hidden.ToArray()});
+            }
+            if(options.Count==0 && (manifest.startup==null||manifest.startup.Length==0))return;
+            var handler=ui.gameObject.AddComponent<NativeSceneVariants>();handler.sourceUI=ui;handler.choices=options.ToArray();
+            handler.progress=Array.ConvertAll(manifest.domains,d=>new ProgressGroup{counters=d.counters,styles=d.styles,initialControl=d.initialControl});
+            var covered=new HashSet<string>();
+            foreach(var d in manifest.domains)foreach(var id in d.nodes)covered.Add(id);
+            var initial=new List<GameObject>();var shared=new List<GameObject>();
+            foreach(var id in manifest.startup??new string[0]){
+                Transform item;if(!nodes.TryGetValue(id,out item))continue;
+                initial.Add(item.gameObject);if(!covered.Contains(id))shared.Add(item.gameObject);
+                var mesh=item.GetComponent<NativeProceduralMesh>();if(mesh)mesh.presentation=handler;
+            }
+            handler.initialControl=manifest.trigger;handler.initialModels=initial.ToArray();handler.sharedStartupModels=shared.ToArray();
+            var on=new List<GameObject>();var off=new List<GameObject>();
+            covered.UnionWith(manifest.startup??new string[0]);
+            foreach(var id in covered){Transform item;if(nodes.TryGetValue(id,out item))(item.gameObject.activeSelf?on:off).Add(item.gameObject);}
+            handler.originallyEnabled=on.ToArray();handler.originallyDisabled=off.ToArray();
+        }
+    }
+}

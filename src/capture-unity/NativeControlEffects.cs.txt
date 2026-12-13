@@ -1,0 +1,410 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.UIElements;
+#if UNITY_EDITOR
+using UnityEditor;
+using System.IO;
+#endif
+
+namespace __NAMESPACE__
+{
+    public sealed class NativeControlEffects : MonoBehaviour
+    {
+        [Serializable] public class RandomOutput { public string target,rule; public int draw; public double min,max,step; }
+        [Serializable] public class RandomLabel { public string target,source,prefix,suffix; public int decimals; public double scale; }
+        [Serializable] public class RandomControl { public RandomOutput[] outputs; public RandomLabel[] labels; }
+        [Serializable] public class Widget {public string target,text;public bool setText,setVisible,visible,setOpacity,setValue;public float value,opacity;}
+        [Serializable] public class Lighting {
+            public string node,type; public float[] color,ground,direction,position; public float intensity,decay;
+            public Light target;
+        }
+        [Serializable] public class Pose {public string node;public float[] p,q;public Transform target;}
+        [Serializable] public class NodeVisibility { public string node; public bool visible; public Transform target; }
+        [Serializable] public class Parameter { public string node,property; public float[] value; public Renderer surface; public CaptureInstances batch; }
+        [Serializable] public class Wire {public string node; public bool enabled;public NativeMeshView target;}
+        [Serializable] public class Speed {public string node,kind; public float factor;public Transform target;public CaptureInstances instances; public NativeInstanceClock clock;}
+        [Serializable] public class State {
+            public NativeFramePreview.Layout framePreview;
+            public bool setPreview;
+            public NativeDetailViewport.Binding preview;
+            public Parameter[] uniforms;
+            public Speed[] speeds;
+            public NativeOrbitControls.Mode mode;
+            public NativeVariantStyle[] styles;
+            public Wire[] wire;
+            public bool setClip,restoreLighting;
+            public bool initialQuality;
+            public int postProcess;
+            public float haloWidth,haloHeight;
+            public Vector4[] clipPlanes;
+            public float duration;
+            public string[] pauseShaders;
+            public NativeInstanceClock[] clocks;
+            public string control,value,sky,resetControl,download; public NativePngLayout png,alternatePng; public NodeVisibility[] visibility; public int press,pause,orbitRotation,orbitActive; public float scale,zoomFactor,zoomTo,orthoSize,fov; public float[] orbitTarget;
+            public RandomControl random; public Widget[] changes; public Lighting[] lights; public Pose[] jumps; public Texture2D panorama;
+        }
+        [Serializable] class Data {public State[] states; public Vector4[] initialPlanes;public NativeDetailViewport.Source[] views;public NativeProjectedLabels.LabelAnchor[] anchors;public NativeLightCycle.Cycle cycle;public NativeDetailWorkflow.Flow[] flows;}
+        public NativeLightCycle daylight;
+        public NativeDetailViewport previews;
+        public NativeInteractionUI sourceUI;
+        public Camera sourceCamera;
+        public State[] states;
+        readonly Dictionary<string,int> presses=new Dictionary<string,int>();
+        Material skyCopy,originalSky;
+
+#if UNITY_EDITOR
+        public static void Install(string source,Dictionary<string,Transform> nodes,NativeInteractionUI ui,Camera cam){
+            NativeRestartCamera.Install(source,nodes,ui,cam);
+            string path=source+"/native-control-effects.json";if(!File.Exists(path))return;
+            var data=JsonUtility.FromJson<Data>(File.ReadAllText(path));
+            if(data==null)return;
+            NativeClipPlanes.Apply(cam,data.initialPlanes);
+            if(data.states==null||data.states.Length==0)return;
+            var binding=ui.gameObject.AddComponent<NativeControlEffects>();
+            binding.states=data.states;binding.sourceCamera=cam;binding.sourceUI=ui;
+            if(Array.Exists(data.states,s=>!string.IsNullOrEmpty(s.framePreview?.fit)))
+                ui.gameObject.AddComponent<NativeFramePreview>();
+            if(data.cycle?.tracks?.Length>0){
+                var daylight=binding.daylight=ui.gameObject.AddComponent<NativeLightCycle>();
+                daylight.cycle=data.cycle;daylight.ui=ui;daylight.eye=cam;
+                foreach(var v in daylight.cycle.uniforms??Array.Empty<NativeLightCycle.Parameter>())
+                    if(nodes.TryGetValue(v.node,out var element)){
+                        v.target=element.GetComponent<Renderer>();
+                        if(v.property=="_Emission")v.batch=element.GetComponent<CaptureInstances>();
+                    }
+                foreach(var track in daylight.cycle.tracks)if(nodes.TryGetValue(track.node,out var owner)){
+                    track.target=owner.GetComponent<Light>();
+                    track.overridePosition=track.type=="DirectionalLight";
+                }
+                daylight.SetupShadows(nodes,source);
+            }
+            if(data.anchors?.Length>0){
+                var projected=ui.gameObject.AddComponent<NativeProjectedLabels>();
+                projected.sourceUI=ui;projected.view=cam;projected.labels=data.anchors;
+            }
+            if(data.views?.Length>0){
+                binding.previews=ui.gameObject.AddComponent<NativeDetailViewport>();
+                binding.previews.Install(ui,cam,data.views,nodes);
+                foreach(var flow in data.flows??Array.Empty<NativeDetailWorkflow.Flow>())
+                    ui.gameObject.AddComponent<NativeDetailWorkflow>().Install(flow,binding,nodes);
+            }
+            foreach(var s in binding.states){
+                foreach(var rate in s.speeds??Array.Empty<Speed>())if(nodes.TryGetValue(rate.node,out var ownerTransform)){
+                    rate.target=ownerTransform;
+                    if(rate.kind=="instances")rate.instances=ownerTransform.GetComponent<CaptureInstances>();
+                    if(rate.kind=="clock")rate.clock=ownerTransform.GetComponent<NativeInstanceClock>();
+                }
+                foreach(var u in s.uniforms??Array.Empty<Parameter>())if(nodes.TryGetValue(u.node,out var element)){
+                    u.surface=element.GetComponent<Renderer>();
+                    if(u.property=="_Emission")u.batch=element.GetComponent<CaptureInstances>();
+                }
+                foreach(var w in s.wire??Array.Empty<Wire>())if(nodes.TryGetValue(w.node,out var mesh))
+                    w.target=mesh.GetComponent<NativeMeshView>()??mesh.gameObject.AddComponent<NativeMeshView>();
+                var clocks=new List<NativeInstanceClock>();
+                foreach(var key in s.pauseShaders??Array.Empty<string>())
+                    if(nodes.TryGetValue(key,out var owner)&&owner.TryGetComponent(out NativeInstanceClock clock))clocks.Add(clock);
+                s.clocks=clocks.ToArray();
+                if(!String.IsNullOrEmpty(s.sky)&&s.sky.StartsWith("textures/",StringComparison.Ordinal)&&!s.sky.Contains(".."))
+                    s.panorama=AssetDatabase.LoadAssetAtPath<Texture2D>(source+"/"+s.sky);
+                foreach(var v in s.visibility??Array.Empty<NodeVisibility>())if(nodes.TryGetValue(v.node,out var target))v.target=target;
+                foreach(var l in s.lights??Array.Empty<Lighting>())if(nodes.TryGetValue(l.node,out var t))l.target=t.GetComponent<Light>();
+                foreach(var p in s.jumps??Array.Empty<Pose>())if(nodes.TryGetValue(p.node,out var t))p.target=t;
+            }
+        }
+#endif
+        void OnEnable(){
+            presses.Clear();NativeInteractionUI.ControlInvoked+=Click;NativeInteractionUI.SelectionInvoked+=Select;
+        }
+        void Start(){
+            if(states==null)return;
+            foreach(var state in states)if(state.initialQuality)ApplyQuality(state);
+        }
+        void ApplyQuality(State s){
+            if(!sourceCamera)return;
+            if(s.scale>0&&sourceCamera.TryGetComponent<NativeViewportController>(out var viewport))viewport.renderScale=s.scale;
+            if(s.postProcess!=0&&sourceCamera.TryGetComponent<NativeComposite>(out var fx)&&fx.kernel?.Length==5){
+                fx.bypassBloom=s.postProcess<0;
+                if(s.haloWidth>0&&s.haloHeight>0)fx.highlightScale=new Vector2(s.haloWidth,s.haloHeight);
+            }
+        }
+        void OnDisable(){
+            if(tween!=null){StopCoroutine(tween);tween=null;}
+            if(sourceCamera&&sourceCamera.TryGetComponent(out NativeOrbitControls orbit))orbit.inTransition=false;
+            NativeInteractionUI.ControlInvoked-=Click;NativeInteractionUI.SelectionInvoked-=Select;
+            if(skyCopy){if(RenderSettings.skybox==skyCopy)RenderSettings.skybox=originalSky;Destroy(skyCopy);}
+        }
+        void Select(NativeInteractionUI ui,string id,string value){
+            if(ui!=sourceUI)return;
+            foreach(var s in states)if(s.press==0&&s.control==id&&s.value==value){Apply(s);break;}
+        }
+        static bool SameMode(NativeOrbitControls.Mode a,NativeOrbitControls.Mode b){
+            return a!=null && b!=null && a.far>0 && b.far>0 &&
+                a.pan==b.pan && a.rotate==b.rotate && a.zoom==b.zoom &&
+                Mathf.Approximately(a.near,b.near) && Mathf.Approximately(a.far,b.far) &&
+                Mathf.Approximately(a.min,b.min) && Mathf.Approximately(a.max,b.max) &&
+                (a.keys?.Length??0)==(b.keys?.Length??0);
+        }
+        void ResetExitedModes(State current){
+            // A different preset may already have performed the second half
+            // of a mode toggle. Leave unrelated UI toggles untouched.
+            if(current.mode==null || current.mode.far<=0)return;
+            foreach(var exit in states){
+                if(exit.press!=2 || exit.control==current.control || !SameMode(current.mode,exit.mode) ||
+                   !presses.TryGetValue(exit.control,out var press) || press!=1)continue;
+                var enter=Array.Find(states,s=>s.press==1&&s.control==exit.control);
+                if(enter?.mode!=null && enter.mode.far>0 && !SameMode(enter.mode,exit.mode))presses.Remove(exit.control);
+            }
+        }
+        void Click(NativeInteractionUI ui,string id){
+            if(ui!=sourceUI)return;
+            // Stateful controls own their text and visibility, including
+            // transitions caused by keyboard input between button clicks.
+            if(sourceCamera&&sourceCamera.TryGetComponent(out NativeRestartCamera cameraInput)&&cameraInput.Owns(id))return;
+            presses.TryGetValue(id,out int last);
+            int next=last+1;
+            if(last>0 && !Array.Exists(states,option=>option.control==id&&option.press==last+1))next=1;
+            foreach(var s in states)if(s.control==id&&s.press==next){
+                presses[id]=next;
+                Apply(s);
+                // A view preset has no transform delta on its second consecutive source click.
+                // Reapply its absolute destination after the user has visited another view.
+                if(next==2 && s.pause==0 && (s.mode==null || s.mode.far<=0) && (s.jumps==null || s.jumps.Length==0)){
+                    var first=Array.Find(states,option=>option.control==id&&option.press==1);
+                    var cameraPose=sourceCamera && first?.jumps!=null ?
+                        Array.Find(first.jumps,p=>p.target==sourceCamera.transform) : null;
+                    if(cameraPose!=null && first.pause==0 && !s.setClip && s.orbitActive==0 && s.orbitRotation==0 &&
+                       !(s.orbitTarget?.Length>0) && s.zoomFactor==0 && s.zoomTo==0 && s.fov==0 && s.orthoSize==0){
+                        // An independent visibility change (e.g. an animated
+                        // child) is not evidence that the preset became a toggle.
+                        // Preserve the second press's own UI and object effects.
+                        Apply(new State{control=id,jumps=new[]{cameraPose},duration=first.duration,styles=first.styles,
+                            mode=first.mode,orbitActive=first.orbitActive,orbitTarget=first.orbitTarget,
+                            orbitRotation=first.orbitRotation,fov=first.fov,orthoSize=first.orthoSize,
+                            zoomTo=first.zoomTo,setClip=first.setClip,clipPlanes=first.clipPlanes});
+                        break;
+                    }
+                    if(first!=null && first.pause==0 && ((first.jumps!=null && first.jumps.Length>0)||
+                       Array.Exists(first.changes??Array.Empty<Widget>(),c=>c.setVisible&&!c.visible)) &&
+                       !s.setClip && (s.uniforms==null||s.uniforms.Length==0)&&(s.wire==null||s.wire.Length==0) &&
+                       (s.changes==null||s.changes.Length==0) && (s.visibility==null||s.visibility.Length==0) &&
+                       (s.lights==null||s.lights.Length==0) && s.orbitActive==0 && s.orbitRotation==0 &&
+                       s.zoomFactor==0 && s.zoomTo==0 && s.scale==0 && string.IsNullOrEmpty(s.download))
+                        Apply(first);
+                }
+                break;
+            }
+        }
+        static Color Linear(float[] a){return a!=null&&a.Length==3?new Color(a[0],a[1],a[2],1):Color.black;}
+        public string lastExportPath { get; private set; }
+        void SaveFrame(State state){
+            var first=Array.Find(states,s=>s.control==state.control&&s.png!=null&&!string.IsNullOrEmpty(s.png.footer));
+            var language=GetComponent<NativePresentationStates>();
+            var layout=first==null?null:first.png;
+            if(first!=null&&language&&language.IsAlternate&&first.alternatePng!=null&&!string.IsNullOrEmpty(first.alternatePng.footer))layout=first.alternatePng;
+            string name=layout==null?state.download:layout.Filename(sourceUI,state.download);
+            var frame=sourceCamera.targetTexture;
+            if(!frame||!frame.IsCreated())return;
+            var file=System.IO.Path.GetFileName(name);
+            var path=System.IO.Path.Combine(Application.persistentDataPath,file);
+            var previous=RenderTexture.active;var temporary=new List<Texture2D>();
+            try{
+                RenderTexture.active=frame;Texture2D texture;
+                if(layout!=null)texture=layout.Compose(frame,sourceUI,temporary);
+                else{texture=new Texture2D(frame.width,frame.height,TextureFormat.RGB24,false);temporary.Add(texture);
+                    texture.ReadPixels(new Rect(0,0,frame.width,frame.height),0,0);texture.Apply();}
+                string stem=System.IO.Path.GetFileNameWithoutExtension(file);
+                for(int i=1;System.IO.File.Exists(path);i++)path=System.IO.Path.Combine(Application.persistentDataPath,stem+" ("+i+").png");
+                System.IO.File.WriteAllBytes(path,texture.EncodeToPNG());lastExportPath=path;Debug.Log("PNG: "+path,this);
+            }catch(Exception e){Debug.LogError("PNG: "+e.Message,this);}
+            finally{RenderTexture.active=previous;foreach(var tex in temporary)Destroy(tex);}
+        }
+        readonly System.Random randomSource=new System.Random();
+        void ApplyRandom(RandomControl rule,VisualElement root){
+            var draws=new Dictionary<int,double>();var values=new Dictionary<string,double>();
+            var culture=System.Globalization.CultureInfo.InvariantCulture;
+            foreach(var output in rule.outputs){
+                if(!draws.TryGetValue(output.draw,out double u)){u=randomSource.NextDouble();draws.Add(output.draw,u);}
+                double span=output.max-output.min;
+                double offset=output.rule=="floor"?Math.Floor(u*(span/output.step+1))*output.step:
+                    output.rule=="round"?Math.Floor(u*span/output.step+.5)*output.step:u*span;
+                double value=Math.Max(output.min,Math.Min(output.max,output.min+offset));
+                values[output.target]=value;var el=root.Q(output.target);
+                if(el is Slider slider)slider.value=(float)value;
+                else if(el is TextField field)field.value=value.ToString("G12",culture);
+            }
+            foreach(var label in rule.labels??Array.Empty<RandomLabel>()){
+                if(values.TryGetValue(label.source,out var number)&&root.Q(label.target) is TextElement text)
+                    text.text=label.prefix+(number*label.scale).ToString("F"+label.decimals,culture)+label.suffix;
+            }
+        }
+        // In a linear project Unity's legacy forward path can decode the product
+        // of intensity and colour. Leave project-wide lighting settings alone.
+        // Spot lights bound by NativeLightCycle use raw energy in a separate pass.
+        static bool LegacyDirectional(Light l)=>l.type==LightType.Directional&&
+            QualitySettings.activeColorSpace==ColorSpace.Linear&&
+            !UnityEngine.Rendering.GraphicsSettings.lightsUseLinearIntensity&&
+            UnityEngine.Rendering.GraphicsSettings.currentRenderPipeline==null;
+        public static float EncodeIntensity(Light l,float value)=>LegacyDirectional(l)?Mathf.LinearToGammaSpace(value):value;
+        public static float DecodeIntensity(Light l,float value)=>LegacyDirectional(l)?Mathf.GammaToLinearSpace(value):value;
+        public static float LightIntensity(Light l,float intensity,float decay){
+            if(NativePipeline.Supported)return Mathf.Max(0,intensity);
+            // Match the inverse power falloff at a quarter of the source range.
+            // Built-in forward lighting samples a normalized 1/(1+25*d*d) curve.
+            float scale=1;
+            if(l.type!=LightType.Directional&&decay>0){
+                const float d=.25f;
+                scale=(1+25*d*d)/Mathf.Pow(Mathf.Max(.01f,d*l.range),decay);
+            }
+            return EncodeIntensity(l,Mathf.Max(0,intensity*scale/Mathf.PI));
+        }
+        void Apply(State s){
+            if(!string.IsNullOrEmpty(s.framePreview?.fit)&&sourceCamera){
+                GetComponent<NativeFramePreview>()?.Request(sourceUI,sourceCamera,s.framePreview);
+                return;
+            }
+            if(daylight&&s.lights?.Length>0)daylight.SwitchLighting(s.control,s.restoreLighting);
+            List<NativeObservedMotion> motionPlayers=null;
+            foreach(var rate in s.speeds??Array.Empty<Speed>()){
+                if(rate.instances)rate.instances.playbackSpeed=rate.factor;
+                if(rate.clock)rate.clock.speed=rate.factor;
+                if(rate.kind=="transform"&&rate.target){
+                    if(motionPlayers==null){
+                        motionPlayers=new List<NativeObservedMotion>();
+                        foreach(var rootObject in gameObject.scene.GetRootGameObjects())
+                            motionPlayers.AddRange(rootObject.GetComponentsInChildren<NativeObservedMotion>(true));
+                    }
+                    foreach(var motionTrack in motionPlayers)motionTrack.SetRate(rate.target,rate.factor);
+                }
+            }
+            if(s.setPreview&&previews)previews.Show(s.preview);
+            if(s.setClip&&sourceCamera)NativeClipPlanes.Apply(sourceCamera,s.clipPlanes);
+            foreach(var wire in s.wire??Array.Empty<Wire>())if(wire.target)wire.target.SetLines(wire.enabled);
+            if(s.uniforms?.Length>0){
+                var block=new MaterialPropertyBlock();
+                foreach(var u in s.uniforms){
+                    if(u.batch&&u.property=="_Emission"&&u.value?.Length==3){
+                        u.batch.SetEmission(new Vector4(u.value[0],u.value[1],u.value[2],1));
+                        continue;
+                    }
+                    if(!u.surface||u.value==null||u.value.Length<1||!u.surface.sharedMaterial||!u.surface.sharedMaterial.HasProperty(u.property))continue;
+                    u.surface.GetPropertyBlock(block);
+                    if(u.value.Length==1)block.SetFloat(u.property,u.value[0]);
+                    else{
+                        Vector4 v=Vector4.zero;
+                        for(int i=0;i<Math.Min(4,u.value.Length);i++)v[i]=u.value[i];
+                        block.SetVector(u.property,v);
+                    }
+                    u.surface.SetPropertyBlock(block);
+                }
+            }
+            if(!string.IsNullOrEmpty(s.resetControl))presses.Remove(s.resetControl);
+            var root=sourceUI.Document.rootVisualElement;
+            foreach(var style in s.styles??Array.Empty<NativeVariantStyle>())style.Render(root,true);
+            foreach(var c in s.changes??Array.Empty<Widget>()){
+                var el=sourceUI.FindControl(c.target);if(el==null)continue;
+                if(c.setVisible){
+                    el.style.display=c.visible?DisplayStyle.Flex:DisplayStyle.None;
+                    el.style.visibility=c.visible?Visibility.Visible:Visibility.Hidden;
+                }
+                if(c.setOpacity)el.style.opacity=c.opacity;
+                if(c.setValue&&(s.random==null||!Array.Exists(s.random.outputs,o=>o.target==c.target))&&el is Slider slider)slider.value=c.value;
+                if(c.setText&&el is TextElement text){if(text.childCount>0)text.Clear();text.text=c.text;}
+            }
+            if(s.random?.outputs!=null)ApplyRandom(s.random,root);
+            foreach(var v in s.visibility??Array.Empty<NodeVisibility>())if(v.target)v.target.gameObject.SetActive(v.visible);
+            if(!String.IsNullOrEmpty(s.download)&&sourceCamera)SaveFrame(s);
+            Color sky=Color.black,ground=Color.black;bool ambient=false;
+            foreach(var l in s.lights??Array.Empty<Lighting>()){
+                if(l.type=="AmbientLight"||l.type=="HemisphereLight"){
+                    ambient=true;sky+=Linear(l.color)*l.intensity/Mathf.PI;
+                    ground+=Linear(l.type=="AmbientLight"?l.color:l.ground)*l.intensity/Mathf.PI;
+                }else if(l.target){
+                    if(l.position!=null&&l.position.Length==3){
+                        foreach(var rootObject in gameObject.scene.GetRootGameObjects())
+                            foreach(var recorded in rootObject.GetComponentsInChildren<NativeObservedMotion>(true)){
+                                if(s.restoreLighting)recorded.ReleaseControl(l.target.transform);
+                                else recorded.TakeControl(l.target.transform);
+                            }
+                        l.target.transform.localPosition=new Vector3(l.position[0],l.position[1],-l.position[2]);
+                    }
+                    l.target.intensity=LightIntensity(l.target,l.intensity,l.decay);l.target.color=Linear(l.color).gamma;
+                    if(l.direction!=null&&l.direction.Length==3&&l.target.type!=LightType.Point){
+                        var v=new Vector3(l.direction[0],l.direction[1],l.direction[2]);
+                        if(v.sqrMagnitude>.0001f)l.target.transform.rotation=Quaternion.LookRotation(v,Mathf.Abs(v.y)>.99f?Vector3.forward:Vector3.up);
+                    }
+                }
+            }
+            if(ambient){RenderSettings.ambientSkyColor=sky.gamma;RenderSettings.ambientGroundColor=ground.gamma;RenderSettings.ambientEquatorColor=((sky+ground)*.5f).gamma;}
+            if(s.panorama&&RenderSettings.skybox&&RenderSettings.skybox.HasProperty("_Panorama")){
+                if(!skyCopy){originalSky=RenderSettings.skybox;skyCopy=new Material(originalSky);RenderSettings.skybox=skyCopy;}
+                skyCopy.SetTexture("_Panorama",s.panorama);
+            }
+            ApplyQuality(s);
+            if(sourceCamera){
+                var orbit=sourceCamera.GetComponent<NativeOrbitControls>();
+                if(orbit){ResetExitedModes(s);orbit.ApplyMode(s.mode);}
+                if(orbit&&s.jumps!=null&&Array.Exists(s.jumps,p=>p.target==sourceCamera.transform))orbit.ClearInertia();
+                if(orbit&&s.orbitActive!=0)orbit.settings.active=s.orbitActive>0;
+                if(orbit&&s.orbitRotation!=0)orbit.settings.autoRotate=s.orbitRotation>0;
+                if(orbit&&s.orbitTarget!=null&&s.orbitTarget.Length==3)orbit.settings.target=new Vector3(s.orbitTarget[0],s.orbitTarget[1],s.orbitTarget[2]);
+                if(s.zoomFactor>0||s.zoomTo>0||s.fov>0||s.orthoSize>0){
+                    if(sourceCamera.orthographic){
+                        float size=s.orthoSize>0?s.orthoSize:s.zoomTo>0&&orbit&&orbit.settings.orthoHalf>0?orbit.settings.orthoHalf/s.zoomTo:sourceCamera.orthographicSize/Mathf.Max(.0001f,s.zoomFactor);
+                        if(orbit&&orbit.settings.orthoHalf>0)size=Mathf.Clamp(size,orbit.settings.orthoHalf/Mathf.Max(.0001f,orbit.settings.maxZoom),orbit.settings.orthoHalf/Mathf.Max(.0001f,orbit.settings.minZoom));
+                        sourceCamera.orthographicSize=size;
+                    }else if(s.fov>0)sourceCamera.fieldOfView=s.fov;
+                    else if(s.zoomFactor>0)sourceCamera.fieldOfView=2*Mathf.Rad2Deg*Mathf.Atan(Mathf.Tan(sourceCamera.fieldOfView*.5f*Mathf.Deg2Rad)/s.zoomFactor);
+                }
+            }
+            if(s.pause==0&&(s.jumps==null||s.jumps.Length==0))return;
+            NativeMotionPlayback motion=null;
+            foreach(var rootObject in gameObject.scene.GetRootGameObjects())
+                foreach(var recorded in rootObject.GetComponentsInChildren<NativeObservedMotion>(true)){
+                    if(s.pause!=0)recorded.paused=s.pause>0;
+                    foreach(var p in s.jumps??Array.Empty<Pose>())if(p.target)recorded.TakeControl(p.target);
+                }
+            foreach(var obj in gameObject.scene.GetRootGameObjects()){motion=obj.GetComponentInChildren<NativeMotionPlayback>();if(motion)break;}
+            if(motion&&s.pause!=0)motion.SetPaused(s.pause>0);
+            if(s.pause!=0)foreach(var clock in s.clocks??Array.Empty<NativeInstanceClock>()){
+                if(!clock)continue;
+                clock.paused=s.pause>0;
+                if(!string.IsNullOrEmpty(s.resetControl))clock.Apply(clock.startTime);
+            }
+            var targets=new List<Transform>();
+            var positions=new List<Vector3>();
+            var rotations=new List<Quaternion>();
+            foreach(var pose in s.jumps??Array.Empty<Pose>()){
+                if(!pose.target||pose.p==null||pose.p.Length!=3||pose.q==null||pose.q.Length!=4)continue;
+                targets.Add(pose.target);
+                positions.Add(new Vector3(pose.p[0],pose.p[1],pose.p[2]));
+                rotations.Add(new Quaternion(pose.q[0],pose.q[1],pose.q[2],pose.q[3]));
+            }
+            if(targets.Count==0)return;
+            if(motion&&motion.ApplyDestination(targets.ToArray(),positions.ToArray(),rotations.ToArray()))return;
+            for(int i=0;i<targets.Count;i++){
+                var t=targets[i];
+                if(sourceCamera&&t==sourceCamera.transform){
+                    if(tween!=null){StopCoroutine(tween);tween=null;if(t.TryGetComponent(out NativeOrbitControls controller))controller.inTransition=false;}
+                    if(s.duration>.04f&&isActiveAndEnabled){tween=StartCoroutine(MoveCamera(t,positions[i],rotations[i],s.duration));continue;}
+                }
+                t.SetLocalPositionAndRotation(positions[i],rotations[i]);
+            }
+        }
+        Coroutine tween;
+        System.Collections.IEnumerator MoveCamera(Transform t,Vector3 destination,Quaternion orientation,float duration){
+            var p=t.localPosition;
+            var q=t.localRotation;
+            var orbit=t.GetComponent<NativeOrbitControls>();
+            if(orbit)orbit.inTransition=true;
+            try{
+                for(float elapsed=0;elapsed<duration;elapsed+=Time.unscaledDeltaTime){
+                    float amount=Mathf.SmoothStep(0,1,elapsed/duration);
+                    t.SetLocalPositionAndRotation(Vector3.Lerp(p,destination,amount),Quaternion.Slerp(q,orientation,amount));
+                    yield return null;
+                }
+                t.SetLocalPositionAndRotation(destination,orientation);
+            }finally{if(orbit)orbit.inTransition=false;tween=null;}
+        }
+    }
+}

@@ -1,0 +1,137 @@
+Shader "Three to Unity/__IMPORT_ID__/Source Color Grade" {
+ Properties {
+     _MainTex("Camera",2D)="white"{}
+     _Grade("Measured display response",3D)=""{}
+     _Domain("Domain",Vector)=(4,25,0,0)
+     [HideInInspector] _DisplayBloom("Display bloom",Float)=0
+     [HideInInspector] _HighlightBlend("Response by base and halo",2D)="black"{}
+     [HideInInspector] _Intensity("Intensity",Float)=0
+     [HideInInspector] _VolumeGain("Scattering",Float)=0
+ }
+ SubShader { Cull Off ZWrite Off ZTest Always
+ CGINCLUDE
+ #include "UnityCG.cginc"
+ sampler2D _MainTex, _HighlightBlend, _Halo, _Lower, _Response, _Volume;
+ UNITY_DECLARE_DEPTH_TEXTURE(_CameraDepthTexture);
+ float _VolumeGain;
+ float2 _Axis;
+ float4 _Pairs;
+ sampler3D _Grade;
+ float4 _Domain, _MainTex_TexelSize, _BloomDomain;
+ float _Intensity, _Weight, _DisplayBloom;
+ float3 sourceColor(float3 c){
+     #if defined(UNITY_COLORSPACE_GAMMA)
+     return GammaToLinearSpace(c);
+     #else
+     return c;
+     #endif
+ }
+ float3 diagonals(float2 uv,float2 d) {
+     return tex2D(_MainTex,uv+d).rgb+tex2D(_MainTex,uv-d).rgb+
+            tex2D(_MainTex,uv+float2(d.x,-d.y)).rgb+tex2D(_MainTex,uv-float2(d.x,-d.y)).rgb;
+ }
+ float4 extract(v2f_img i):SV_Target {
+     float3 c=sourceColor(diagonals(i.uv,_MainTex_TexelSize.xy*_BloomDomain.z)*.25);
+     if(_VolumeGain>0)c+=tex2D(_Volume,i.uv).rgb;
+     float l=max(dot(c,float3(.2126,.7152,.0722)),0);
+     float u=sqrt(saturate(l/_BloomDomain.x));
+     float bright=tex2D(_Response,float2((u*(_BloomDomain.y-1)+.5)/_BloomDomain.y,.5)).r;
+     return float4(c*(bright/max(l,.00001)),1);
+ }
+ float4 down(v2f_img i):SV_Target {
+     return float4(tex2D(_MainTex,i.uv).rgb*.5+diagonals(i.uv,_MainTex_TexelSize.xy)*.125,1);
+ }
+ float4 blurAxis(v2f_img i):SV_Target {
+     float2 d=_Axis*_Pairs.z,e=_Axis*_Pairs.w;
+     float3 sum=tex2D(_MainTex,i.uv).rgb*_Weight;
+     sum+=(tex2D(_MainTex,i.uv+d).rgb+tex2D(_MainTex,i.uv-d).rgb)*_Pairs.x;
+     sum+=(tex2D(_MainTex,i.uv+e).rgb+tex2D(_MainTex,i.uv-e).rgb)*_Pairs.y;
+     return float4(sum,1);
+ }
+ float4 combine(v2f_img i):SV_Target {
+     float2 uv=i.uv,d=_MainTex_TexelSize.xy;
+     // Four bilinear half-texel samples give the same normalized 3x3
+     // [1 2 1] x [1 2 1] tent, including at clamped borders.
+     float3 blurred=diagonals(uv,d*.5);
+     return float4(blurred*(_Weight*.25)+tex2D(_Lower,uv).rgb,1);
+ }
+ float4 frag(v2f_img i):SV_Target {
+     float4 input=tex2D(_MainTex,i.uv);
+     float3 linearColor=sourceColor(input.rgb);
+     if(_VolumeGain>0)linearColor+=tex2D(_Volume,i.uv).rgb*_VolumeGain;
+     float3 halo=0;
+     if(_Intensity>0)halo=tex2D(_Halo,i.uv).rgb*_Intensity;
+     if(_DisplayBloom<.5)linearColor+=halo;
+     float3 coordinate=pow(saturate(linearColor/_Domain.x),1./3.);
+     float3 display=tex3D(_Grade,(coordinate*(_Domain.y-1)+.5)/_Domain.y).rgb;
+     if(_DisplayBloom>.5 && _Intensity>0){
+         float3 u=(coordinate*(_Domain.y-1)+.5)/_Domain.y;
+         float3 v=(sqrt(saturate(halo))*16+.5)/17;
+         display+=float3(tex2D(_HighlightBlend,float2(u.r,v.r)).r,
+                         tex2D(_HighlightBlend,float2(u.g,v.g)).g,
+                         tex2D(_HighlightBlend,float2(u.b,v.b)).b);
+         display=saturate(display);
+     }
+     #if !defined(UNITY_COLORSPACE_GAMMA)
+     display=float3(GammaToLinearSpaceExact(display.r),GammaToLinearSpaceExact(display.g),GammaToLinearSpaceExact(display.b));
+     #endif
+     return float4(display,input.a);
+ }
+ float4 smoothRays(v2f_img i):SV_Target {
+     float d0=LinearEyeDepth(SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture,i.uv));
+     float3 sum=0;
+     float total=0;
+     [unroll]for(int j=-3;j<=3;j++){
+         float2 st=i.uv+_Axis*j;
+         float dz=LinearEyeDepth(SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture,st))-d0;
+         float k=exp(-.16*j*j)/(1+abs(dz)*10/max(d0,1));
+         sum+=tex2D(_MainTex,st).rgb*k;
+         total+=k;
+     }
+     return float4(sum/total,1);
+ }
+ ENDCG
+ Pass {
+ CGPROGRAM
+ #pragma target 3.0
+ #pragma vertex vert_img
+ #pragma fragment frag
+ ENDCG
+ }
+ Pass {
+ CGPROGRAM
+ #pragma target 3.0
+ #pragma vertex vert_img
+ #pragma fragment extract
+ ENDCG
+ }
+ Pass {
+ CGPROGRAM
+ #pragma target 3.0
+ #pragma vertex vert_img
+ #pragma fragment down
+ ENDCG
+ }
+ Pass {
+ CGPROGRAM
+ #pragma target 3.0
+ #pragma vertex vert_img
+ #pragma fragment combine
+ ENDCG
+ }
+ Pass {
+ CGPROGRAM
+ #pragma target 3.0
+ #pragma vertex vert_img
+ #pragma fragment smoothRays
+ ENDCG
+ }
+ Pass {
+ CGPROGRAM
+ #pragma target 3.0
+ #pragma vertex vert_img
+ #pragma fragment blurAxis
+ ENDCG
+ }
+ }
+}

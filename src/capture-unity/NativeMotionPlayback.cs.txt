@@ -1,0 +1,415 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.UIElements;
+using Cursor=UnityEngine.Cursor;
+
+namespace __NAMESPACE__
+{
+    public enum MotionEnd { Hold, Loop, Continue }
+    public enum MotionInput { Key, DragX, DragY, Wheel, MoveX, MoveY }
+    public enum MotionResponse { Offset, Velocity, Impulse, Pulse, Pose }
+
+    [Serializable] public sealed class MotionTrack
+    {
+        public Transform target;
+        public Vector3[] positions;
+        public Quaternion[] rotations;
+        public bool direct,mergeAliases,normalizeSpeed;
+        [NonSerialized] internal Vector3 moveRate,turnRate;
+        [NonSerialized] internal float speedCap;
+        [NonSerialized] internal Vector3 origin,offset,pivotDelta,initialOrigin;
+        [NonSerialized] internal Quaternion orientation,rotationOffset,initialOrientation;
+        [NonSerialized] internal bool positionDriven,rotationDriven;
+    }
+
+    [Serializable] public sealed class MotionEffect
+    {
+        public int track;
+        [Tooltip("母节点坐标系中的位移，每个输入单位。")] public Vector3 translation;
+        [Tooltip("物体局部坐标系中的旋转向量，以弧度计。")] public Vector3 rotation;
+        public bool orbitAroundPivot;
+        [Tooltip("原作轨道中心相对于该物体的局部偏移。")] public Vector3 pivotOffset;
+        public Transform heading;
+        public Vector3[] pulsePositions;
+        public bool setPosition,setRotation;
+        public Vector3 destination;
+        public Quaternion destinationRotation=Quaternion.identity;
+        [NonSerialized] internal float originalYaw;
+        [NonSerialized] internal Vector3 travelled;
+    }
+
+    [Serializable] public sealed class MotionBinding
+    {
+        public string label;
+        public MotionInput input;
+        public KeyCode key;
+        public KeyCode modifier;
+        public string gate;
+        public KeyCode toggleKey;
+        public bool toggleOn;
+        [Range(0,2)] public int mouseButton;
+        public MotionResponse mode;
+        [Min(0)] public float responseTime;
+        public float pathRate;
+        public float sampleStep;
+        public bool limitInput;
+        public Vector2 inputRange;
+        public MotionEffect[] effects=new MotionEffect[0];
+        [NonSerialized] internal float drive,amount,impulses,previousAmount,pulseTime;
+        [NonSerialized] internal bool keyWasHeld;
+        [NonSerialized] internal bool pulsing,poseKeyHeld;
+    }
+
+    [DefaultExecutionOrder(45)]
+    public sealed class NativeMotionPlayback : MonoBehaviour
+    {
+        [Min(.0001f)] public float sampleInterval;
+        [Min(0)] public float duration;
+        public MotionEnd ending;
+        public bool reverseWrap,lockPointerOnStart;
+        public string startControl;
+        public KeyCode[] initialToggles=new KeyCode[0];
+        public bool paused;
+        public MotionTrack[] tracks=new MotionTrack[0];
+        public MotionBinding[] bindings=new MotionBinding[0];
+        public Camera sourceCamera;
+        public Vector2 sourceViewport=new Vector2(1920,1080);
+        public string legacyMouseX,legacyMouseY;
+        public Vector2 legacyMouseUnits;
+        public float PathTime { get { return (float)clock; } }
+        private double clock;
+        private NativeViewportController viewport;
+        private NativeInteractionUI ui;
+        private UIDocument document;
+        private int dragged=-1;
+        private int heldButtons;
+        private Vector2 lastPointer;
+        private readonly HashSet<KeyCode> injectedKeys=new HashSet<KeyCode>();
+        private readonly HashSet<string> openedGates=new HashSet<string>();
+        private readonly HashSet<KeyCode> toggled=new HashSet<KeyCode>(),switchesHeld=new HashSet<KeyCode>();
+        private KeyCode[] switches;
+        private Vector2 previousMove;
+        private bool havePreviousMove,ownsCursor,readMove;
+        private bool initialized;
+        internal void Initialize()
+        {
+            if(initialized)return;
+            initialized=true;
+            readMove=Array.Exists(bindings,b=>b.input==MotionInput.MoveX || b.input==MotionInput.MoveY);
+            var distinct=new HashSet<KeyCode>();
+            foreach(var b in bindings)if(b.toggleKey!=KeyCode.None)distinct.Add(b.toggleKey);
+            switches=new KeyCode[distinct.Count];distinct.CopyTo(switches);
+            foreach(var key in initialToggles??new KeyCode[0])toggled.Add(key);
+            foreach(var t in tracks){
+                if(!t.target)continue;
+                t.initialOrigin=t.origin=t.target.localPosition;t.initialOrientation=t.orientation=t.target.localRotation;
+                t.positionDriven=t.positions!=null && t.positions.Length>0;
+                t.rotationDriven=t.rotations!=null && t.rotations.Length>0;
+            }
+            foreach(var b in bindings)foreach(var e in b.effects){
+                if(e.track<0 || e.track>=tracks.Length)continue;
+                var t=tracks[e.track];t.positionDriven|=e.translation.sqrMagnitude>0 || e.orbitAroundPivot || (e.pulsePositions!=null && e.pulsePositions.Length>0);t.rotationDriven|=e.rotation.sqrMagnitude>0;
+                if(e.heading)e.originalYaw=Yaw(e.heading);
+            }
+            viewport=sourceCamera?sourceCamera.GetComponent<NativeViewportController>():null;
+            foreach(var root in gameObject.scene.GetRootGameObjects()){
+                ui=root.GetComponentInChildren<NativeInteractionUI>(true);
+                if(ui){document=ui.Document;break;}
+            }
+        }
+        private void Start(){Initialize();}
+        private void OnEnable(){NativeInteractionUI.ControlInvoked+=Clicked;}
+        private void Clicked(NativeInteractionUI sender,string id){if(sender.gameObject.scene==gameObject.scene)ActivateControl(id);}
+        public void ActivateControl(string id){
+            if(string.IsNullOrEmpty(id))return;
+            openedGates.Add(id);
+            if(lockPointerOnStart && id==startControl && !Application.isBatchMode){
+                Cursor.lockState=CursorLockMode.Locked;ownsCursor=true;
+            }
+        }
+        private bool GateIsOpen(MotionBinding b){return string.IsNullOrEmpty(b.gate) || openedGates.Contains(b.gate);}
+        private bool Open(MotionBinding b){return GateIsOpen(b) && (b.toggleKey==KeyCode.None || toggled.Contains(b.toggleKey)==b.toggleOn);}
+        public void SetPaused(bool value){paused=value;dragged=-1;}
+        public void Restart()
+        {
+            ResetPlayback(true);
+        }
+        private void ResetPlayback(bool clearKeys){
+            Initialize();clock=0;dragged=-1;
+            if(clearKeys){injectedKeys.Clear();switchesHeld.Clear();toggled.Clear();foreach(var key in initialToggles??new KeyCode[0])toggled.Add(key);}
+            foreach(var t in tracks){t.origin=t.initialOrigin;t.orientation=t.initialOrientation;}
+            foreach(var b in bindings){b.drive=b.amount=b.impulses=b.previousAmount=0;b.keyWasHeld=b.pulsing=false;
+                if(clearKeys)b.poseKeyHeld=false;
+                foreach(var e in b.effects)e.travelled=Vector3.zero;}
+            ApplyPose();
+        }
+        public void Seek(float seconds){Initialize();clock=seconds;ApplyPose();}
+        public bool TrySeekNearest(Transform target,Vector3 localPosition,Quaternion localRotation,float maxDistance)
+        {
+            Initialize();var track=Array.Find(tracks,t=>t.target==target);
+            if(track==null || track.positions==null || track.positions.Length<2 || maxDistance<0)return false;
+            var positions=track.positions;var rotations=track.rotations;
+            var p=localPosition-track.origin+positions[0];float best=maxDistance*maxDistance,bestAngle=361,time=-1;
+            for(int i=0;i+1<positions.Length;i++){
+                var d=positions[i+1]-positions[i];
+                float f=d.sqrMagnitude>0?Mathf.Clamp01(Vector3.Dot(p-positions[i],d)/d.sqrMagnitude):0;
+                float error=(positions[i]+d*f-p).sqrMagnitude;if(error>best)continue;
+                float angle=rotations!=null && i+1<rotations.Length?Quaternion.Angle(localRotation,
+                    track.orientation*Quaternion.Inverse(rotations[0])*Quaternion.Slerp(rotations[i],rotations[i+1],f)):0;
+                if(error==best && angle>=bestAngle)continue;
+                best=error;bestAngle=angle;time=(i+f)*sampleInterval;
+            }
+            if(time<0)return false;
+            Restart();Seek(time);return true;
+        }
+        public bool ApplyDestination(Transform[] targets,Vector3[] localPositions,Quaternion[] localRotations)
+        {
+            if(targets==null || localPositions==null || localRotations==null || targets.Length==0 ||
+                targets.Length!=localPositions.Length || targets.Length!=localRotations.Length)return false;
+            Initialize();
+            var moving=Array.ConvertAll(targets,target=>Array.Find(tracks,t=>t.target && t.target==target));
+            int count=0;
+            foreach(var t in moving)if(t!=null && t.positions!=null)count=Math.Max(count,t.positions.Length);
+            double best=double.PositiveInfinity;float first=0;
+            for(int i=0;i<count-1;i++){
+                float dot=0,length=0;
+                for(int j=0;j<moving.Length;j++){
+                    var t=moving[j];if(t==null || t.positions==null || i+1>=t.positions.Length)continue;
+                    var p=t.positions;var d=p[i+1]-p[i];
+                    dot+=Vector3.Dot(localPositions[j]-(t.initialOrigin+p[i]-p[0]),d);length+=d.sqrMagnitude;
+                }
+                float f=length>0?Mathf.Clamp01(dot/length):0;
+                double error=0;
+                for(int j=0;j<moving.Length;j++){
+                    var t=moving[j];if(t==null || t.positions==null || i+1>=t.positions.Length)continue;
+                    var p=t.positions;error+=(t.initialOrigin+Vector3.Lerp(p[i],p[i+1],f)-p[0]-localPositions[j]).sqrMagnitude;
+                }
+                if(error<best){best=error;first=(i+f)*sampleInterval;}
+            }
+            ResetPlayback(false);Seek(first);
+            for(int j=0;j<targets.Length;j++){
+                var target=targets[j];if(!target)continue;var t=moving[j];
+                if(t!=null){
+                    t.origin+=localPositions[j]-target.localPosition;
+                    t.orientation=localRotations[j]*Quaternion.Inverse(target.localRotation)*t.orientation;
+                }
+                target.SetLocalPositionAndRotation(localPositions[j],localRotations[j]);
+            }
+            return true;
+        }
+        private void Jump(MotionBinding b){
+            var effects=Array.FindAll(b.effects,e=>e.track>=0 && e.track<tracks.Length && tracks[e.track].target);
+            var targets=Array.ConvertAll(effects,e=>tracks[e.track].target);
+            var pos=Array.ConvertAll(effects,e=>e.setPosition?e.destination:tracks[e.track].target.localPosition);
+            var rot=Array.ConvertAll(effects,e=>e.setRotation?e.destinationRotation:tracks[e.track].target.localRotation);
+            ApplyDestination(targets,pos,rot);
+        }
+        public void SetKey(KeyCode key,bool held){if(held)injectedKeys.Add(key);else injectedKeys.Remove(key);}
+        public void Drag(int button,Vector2 cssPixels)
+        {
+            if(paused)return;
+            foreach(var b in bindings)if(b.mouseButton==button && Open(b)){
+                if(b.input==MotionInput.DragX)b.impulses+=cssPixels.x;
+                else if(b.input==MotionInput.DragY)b.impulses+=cssPixels.y;
+            }
+        }
+        public void Wheel(float cssPixels)
+        {
+            if(!paused)foreach(var b in bindings)if(b.input==MotionInput.Wheel && Open(b))b.impulses+=cssPixels;
+        }
+        public void Move(Vector2 cssPixels){
+            if(paused)return;
+            foreach(var b in bindings)if(Open(b)){
+                if(b.input==MotionInput.MoveX)b.impulses+=cssPixels.x;
+                else if(b.input==MotionInput.MoveY)b.impulses+=cssPixels.y;
+            }
+        }
+        private bool OverUI(Vector2 p)
+        {
+            return (ui && ui.OverControl(p)) || (viewport && viewport.isActiveAndEnabled && !viewport.TryPointer(p,out _));
+        }
+        private bool EditingText()
+        {
+            var panel=document?document.rootVisualElement.panel:null;
+            var el=panel!=null?panel.focusController.focusedElement as VisualElement:null;
+            for(;el!=null;el=el.parent)if(el is TextField)return true;
+            return false;
+        }
+        static bool Pressed(int button){return button==0?NativeSceneInput.Press():NativeOrbitControls.MouseDown(button);}
+        static bool Held(int button){return button==0?NativeSceneInput.HeldPointer():NativeOrbitControls.MouseHeld(button);}
+        private void LateUpdate()
+        {
+            if(paused)return;
+            var point=NativeSceneInput.Pointer();
+            int previousButtons=heldButtons;
+            heldButtons=0;
+            foreach(var b in bindings){
+                if((b.input==MotionInput.DragX || b.input==MotionInput.DragY) && Held(b.mouseButton))
+                    heldButtons|=1<<b.mouseButton;
+            }
+            if(dragged>=0 && (heldButtons & (1<<dragged))==0)dragged=-1;
+            if(dragged<0){
+                foreach(var b in bindings){
+                    int mask=1<<b.mouseButton;
+                    bool began=(heldButtons & ~previousButtons & mask)!=0;
+                    if((b.input==MotionInput.DragX || b.input==MotionInput.DragY) && (began || Pressed(b.mouseButton)) && !OverUI(point)){
+                        dragged=b.mouseButton;lastPointer=point;break;
+                    }
+                }
+            }
+            if(dragged>=0){
+                var d=point-lastPointer;lastPointer=point;
+                Drag(dragged,new Vector2(d.x*sourceViewport.x/Mathf.Max(1,Screen.width),-d.y*sourceViewport.y/Mathf.Max(1,Screen.height)));
+            }
+            if(readMove && ownsCursor && Cursor.lockState==CursorLockMode.Locked){
+                var d=NativeSceneInput.MouseDelta(legacyMouseX,legacyMouseY,legacyMouseUnits);Move(new Vector2(d.x,-d.y));
+            }else if(readMove && havePreviousMove && !OverUI(point)){
+                var d=point-previousMove;Move(new Vector2(d.x*sourceViewport.x/Mathf.Max(1,Screen.width),-d.y*sourceViewport.y/Mathf.Max(1,Screen.height)));
+            }
+            havePreviousMove=true;previousMove=point;
+            var wheel=NativeSceneInput.Scroll();if(wheel!=0 && !OverUI(point))Wheel(wheel);
+            Advance(Time.deltaTime);
+        }
+        public void Advance(float seconds)
+        {
+            Initialize();
+            if(paused||seconds<0)return;
+            bool typing=EditingText();double elapsed=seconds;
+            foreach(var key in switches){
+                if(!KeyHeld(key,typing)){switchesHeld.Remove(key);continue;}
+                if(!switchesHeld.Add(key) || !Array.Exists(bindings,b=>b.toggleKey==key && GateIsOpen(b)))continue;
+                if(!toggled.Remove(key))toggled.Add(key);
+                foreach(var b in bindings)if(b.toggleKey==key){
+                    b.drive=0;b.keyWasHeld=false;b.pulsing=false;
+                    if(b.mode==MotionResponse.Offset)b.amount=0;
+                }
+            }
+            foreach(var b in bindings)if(b.mode==MotionResponse.Pose && Open(b)){
+                bool held=KeyHeld(b.key,typing) && (b.modifier==KeyCode.None || KeyHeld(b.modifier,typing));
+                if(held && !b.poseKeyHeld)Jump(b);
+                b.poseKeyHeld=held;
+            }
+            foreach(var t in tracks)if(t.direct){
+                t.moveRate=t.turnRate=Vector3.zero;t.speedCap=0;
+            }
+            foreach(var b in bindings){
+                if(!Open(b) || b.mode==MotionResponse.Pose)continue;
+                float old=b.drive;b.previousAmount=b.amount;
+                if(b.input==MotionInput.Key){
+                    bool held=KeyHeld(b.key,typing) && (b.modifier==KeyCode.None || KeyHeld(b.modifier,typing));
+                    if(b.mode==MotionResponse.Pulse){
+                        if(held && !b.keyWasHeld && !b.pulsing){b.pulsing=true;b.pulseTime=0;}
+                        if(b.pulsing){b.pulseTime+=seconds; b.pulsing=Array.Exists(b.effects,e=>e.pulsePositions!=null && e.pulsePositions.Length>1 && b.pulseTime<(e.pulsePositions.Length-1)*b.sampleStep);}
+                    }else if(b.mode==MotionResponse.Impulse){
+                        if(held&&!b.keyWasHeld)b.impulses+=1;
+                    }else{
+                        float desired=held?1:0;
+                        b.drive=Smooth(old,desired,seconds,b.responseTime);
+                        if(held&&b.mode==MotionResponse.Velocity)foreach(var e in b.effects){
+                            if(e.track<0||e.track>=tracks.Length)continue;
+                            var t=tracks[e.track];if(!t.direct)continue;
+                            if(t.mergeAliases&&AlreadyHeld(b,e,typing))continue;
+                            t.moveRate+=e.translation;t.turnRate+=e.rotation;
+                            t.speedCap=Mathf.Max(t.speedCap,e.translation.magnitude);
+                        }
+                        // Analytic integral of the one-pole response, independent of frame rate.
+                        float integrated=desired*seconds+(old-b.drive)*Mathf.Max(0,b.responseTime);
+                        if(b.mode==MotionResponse.Offset)b.amount=b.drive;else b.amount+=integrated;
+                        if(b.limitInput)b.amount=Mathf.Clamp(b.amount,b.inputRange.x,b.inputRange.y);
+                        elapsed+=b.pathRate*integrated;
+                    }
+                    b.keyWasHeld=held;
+                }
+                if(b.input!=MotionInput.Key || b.mode==MotionResponse.Impulse){
+                    if(b.limitInput)b.impulses=Mathf.Clamp(b.impulses,b.inputRange.x,b.inputRange.y);
+                    b.drive=Smooth(old,b.impulses,seconds,b.responseTime);
+                    b.amount=b.drive;elapsed+=b.pathRate*(b.drive-old);
+                }
+            }
+            foreach(var t in tracks)if(t.direct){
+                t.origin+=(t.normalizeSpeed?Vector3.ClampMagnitude(t.moveRate,t.speedCap):t.moveRate)*seconds;
+                if(t.turnRate.sqrMagnitude>0)t.orientation*=Quaternion.AngleAxis(t.turnRate.magnitude*Mathf.Rad2Deg*seconds,t.turnRate.normalized);
+            }
+            clock+=elapsed;
+            if(ending==MotionEnd.Loop && duration>0){
+                if(!reverseWrap && clock<0)clock=0;
+                else if(clock<0 || clock>=duration)clock-=Math.Floor(clock/duration)*duration;
+            }
+            if(ending==MotionEnd.Hold)clock=Math.Max(0,Math.Min(duration,clock));
+            ApplyPose();
+        }
+        private bool AlreadyHeld(MotionBinding current,MotionEffect effect,bool typing){
+            foreach(var prior in bindings){
+                if(prior==current)break;
+                if(prior.input!=MotionInput.Key||prior.mode!=MotionResponse.Velocity||!Open(prior)||!KeyHeld(prior.key,typing)||
+                    (prior.modifier!=KeyCode.None&&!KeyHeld(prior.modifier,typing)))continue;
+                foreach(var e in prior.effects)
+                    if(e.track==effect.track&&e.translation==effect.translation&&e.rotation==effect.rotation)return true;
+            }
+            return false;
+        }
+        private bool KeyHeld(KeyCode key,bool typing){return injectedKeys.Contains(key) || (!typing && NativeSceneInput.Held(key));}
+        private static float Yaw(Transform t){var v=t.forward;return Mathf.Atan2(v.x,v.z)*Mathf.Rad2Deg;}
+        static float Smooth(float from,float to,float dt,float time){return time>0?to+(from-to)*Mathf.Exp(-dt/time):to;}
+        private void ApplyPose()
+        {
+            float time=(float)clock;
+            if(ending==MotionEnd.Loop && duration>0)time=Mathf.Repeat(time,duration);
+            float sample=sampleInterval>0?time/sampleInterval:0;
+            foreach(var t in tracks){t.offset=t.pivotDelta=Vector3.zero;t.rotationOffset=Quaternion.identity;}
+            foreach(var b in bindings)foreach(var e in b.effects){
+                if(e.track<0 || e.track>=tracks.Length)continue;
+                var t=tracks[e.track];
+                if(t.direct&&b.input==MotionInput.Key&&b.mode==MotionResponse.Velocity)continue;
+                if(b.mode==MotionResponse.Pulse){
+                    var curve=e.pulsePositions;
+                    if(b.pulsing && curve!=null && curve.Length>1 && b.sampleStep>0){
+                        float x=b.pulseTime/b.sampleStep;int i=Segment(x,curve.Length);
+                        t.offset+=Vector3.Lerp(curve[i],curve[i+1],x-i);
+                    }
+                    continue;
+                }
+                if(e.heading && b.mode==MotionResponse.Velocity && t.target){
+                    var parent=t.target.parent;var delta=e.translation*(b.amount-b.previousAmount);
+                    if(parent)delta=parent.TransformVector(delta);
+                    delta=Quaternion.AngleAxis(Yaw(e.heading)-e.originalYaw,Vector3.up)*delta;
+                    e.travelled+=parent?parent.InverseTransformVector(delta):delta;
+                    t.offset+=e.travelled;
+                }else if(!e.orbitAroundPivot)t.offset+=e.translation*b.amount;
+                float angle=e.rotation.magnitude;
+                if(angle>0){
+                    var turn=Quaternion.AngleAxis(angle*Mathf.Rad2Deg*b.amount,e.rotation/angle);
+                    if(e.orbitAroundPivot)t.pivotDelta+=t.rotationOffset*(e.pivotOffset-turn*e.pivotOffset);
+                    t.rotationOffset*=turn;
+                }
+            }
+            foreach(var b in bindings)b.previousAmount=b.amount;
+            foreach(var t in tracks){
+                if(!t.target)continue;
+                var q=t.rotations;var rotation=t.orientation;
+                if(q!=null && q.Length>1){
+                    int i=Segment(sample,q.Length);float f=Mathf.Clamp01(sample-i);
+                    rotation*=Quaternion.Inverse(q[0])*Quaternion.Slerp(q[i],q[i+1],f);
+                }
+                if(t.positionDriven){
+                    var p=t.positions;var position=t.origin+t.offset+rotation*t.pivotDelta;
+                    if(p!=null && p.Length>1){
+                        int i=Segment(sample,p.Length);float f=Blend(sample,i);
+                        position+=Vector3.LerpUnclamped(p[i],p[i+1],f)-p[0];
+                    }
+                    t.target.localPosition=position;
+                }
+                if(t.rotationDriven)t.target.localRotation=rotation*t.rotationOffset;
+            }
+        }
+        static int Segment(float sample,int length){return Mathf.Clamp(Mathf.FloorToInt(sample),0,length-2);}
+        float Blend(float sample,int i){return ending==MotionEnd.Continue?sample-i:Mathf.Clamp01(sample-i);}
+        void OnApplicationFocus(bool focused){if(!focused){dragged=-1;havePreviousMove=false;injectedKeys.Clear();}}
+        void OnDisable(){
+            NativeInteractionUI.ControlInvoked-=Clicked;
+            if(ownsCursor){Cursor.lockState=CursorLockMode.None;ownsCursor=false;}
+            dragged=-1;havePreviousMove=false;injectedKeys.Clear();
+        }
+    }
+}

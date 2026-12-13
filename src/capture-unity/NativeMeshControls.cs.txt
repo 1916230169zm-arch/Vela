@@ -1,0 +1,106 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.UIElements;
+
+namespace __NAMESPACE__
+{
+    // Mesh and UI triggers use one button and a single editable state sequence.
+    // Test the source triangles only on click, without adding physics colliders.
+    public sealed class NativeMeshControls : MonoBehaviour
+    {
+        [Serializable] public sealed class Link
+        {
+            public string control,node,pivot;
+            public MeshFilter mesh;
+            public Transform driver;
+            public Quaternion[] rotations;
+            [NonSerialized] internal int cursor;
+            [NonSerialized] internal Vector3[] vertices;
+            [NonSerialized] internal int[] triangles;
+        }
+        public Camera eye;
+        public NativeInteractionUI ui;
+        public Link[] links;
+        NativeViewportController viewport;
+        Vector2 down,last;
+        bool armed;
+        void OnEnable(){NativeInteractionUI.ControlInvoked+=Clicked;}
+        void Start(){if(eye)viewport=eye.GetComponent<NativeViewportController>();}
+        void OnDisable(){armed=false;NativeInteractionUI.ControlInvoked-=Clicked;}
+        void Clicked(NativeInteractionUI source,string id){
+            if(ui!=source)return;
+            foreach(var v in links)if(v.control==id&&v.driver&&v.rotations?.Length>0){
+                v.driver.localRotation=v.rotations[v.cursor];
+                v.cursor=(v.cursor+1)%v.rotations.Length;
+            }
+        }
+        void Update(){
+            if(!ui||!eye)return;
+            if(NativeSceneInput.Press()){
+                down=last=NativeSceneInput.Pointer();armed=!ui.OverControl(down);
+            }
+            if(!armed)return;
+            if(NativeSceneInput.HeldPointer()){
+                last=NativeSceneInput.Pointer();
+                if((last-down).sqrMagnitude>16)armed=false;
+                return;
+            }
+            armed=false;
+            if(ui.OverControl(last))return;
+            if(viewport){
+                if(viewport.TryPointer(last,out var point))Submit(eye.ViewportPointToRay(point));
+            }else if(eye.pixelRect.Contains(last))Submit(eye.ScreenPointToRay(last));
+        }
+        public bool Submit(Ray ray){
+            Link best=null;float min=float.MaxValue;
+            foreach(var v in links){
+                if(!v.mesh||!v.mesh.gameObject.activeInHierarchy||!v.mesh.sharedMesh)continue;
+                var mesh=v.mesh.sharedMesh;
+                var matrix=v.mesh.transform.worldToLocalMatrix;
+                var start=matrix.MultiplyPoint3x4(ray.origin);
+                var dir=matrix.MultiplyVector(ray.direction);
+                if(!mesh.bounds.IntersectRay(new Ray(start,dir))||!mesh.isReadable)continue;
+                var p=v.vertices??(v.vertices=mesh.vertices);
+                var t=v.triangles??(v.triangles=mesh.triangles);
+                for(int i=0;i+2<t.Length;i+=3){
+                    Vector3 a=p[t[i]],ab=p[t[i+1]]-a,ac=p[t[i+2]]-a;
+                    Vector3 h=Vector3.Cross(dir,ac);
+                    float det=Vector3.Dot(ab,h);
+                    if(Mathf.Abs(det)<1e-8f)continue;
+                    var r=start-a;
+                    float u=Vector3.Dot(r,h)/det;
+                    if(u<0||u>1)continue;
+                    var k=Vector3.Cross(r,ab);
+                    float w=Vector3.Dot(dir,k)/det;
+                    if(w<0||u+w>1)continue;
+                    float d=Vector3.Dot(ac,k)/det;
+                    if(d>=0&&d<min){min=d;best=v;}
+                }
+            }
+            if(best==null||!ui)return false;
+            var entry=Array.Find(ui.bindings,b=>b.id==best.control);
+            if(entry==null||!(ui.FindControl(entry.elementName) is Button button)||!button.enabledInHierarchy)return false;
+            using(var ev=NavigationSubmitEvent.GetPooled()){ev.target=button;button.SendEvent(ev);}
+            return true;
+        }
+#if UNITY_EDITOR
+        [Serializable] sealed class Document {public Link[] meshControls;}
+        public static void Install(string folder,Dictionary<string,Transform> nodes,NativeInteractionUI ui,Camera eye){
+            var path=System.IO.Path.Combine(folder,"native-control-effects.json");
+            if(!System.IO.File.Exists(path))return;
+            var data=JsonUtility.FromJson<Document>(System.IO.File.ReadAllText(path));
+            if(data?.meshControls==null)return;
+            var links=new List<Link>();
+            foreach(var link in data.meshControls){
+                if(!nodes.TryGetValue(link.node,out var node)||!node.TryGetComponent(out link.mesh)||
+                   !nodes.TryGetValue(link.pivot,out link.driver)||link.rotations?.Length<2)continue;
+                links.Add(link);
+            }
+            if(links.Count==0)return;
+            var controller=ui.gameObject.AddComponent<NativeMeshControls>();
+            controller.eye=eye;controller.ui=ui;controller.links=links.ToArray();
+        }
+#endif
+    }
+}

@@ -1,0 +1,41 @@
+using UnityEngine;
+namespace __NAMESPACE__
+{
+    [DisallowMultipleComponent]
+    public sealed class NativeMeshView : MonoBehaviour
+    {
+        Mesh triangles,edges;
+        MeshFilter filter;
+        SkinnedMeshRenderer skin;
+        CaptureInstances batch;
+        public void SetLines(bool enabled){
+            if(!triangles){
+                filter=GetComponent<MeshFilter>();skin=GetComponent<SkinnedMeshRenderer>();batch=GetComponent<CaptureInstances>();
+                triangles=filter?filter.sharedMesh:skin?skin.sharedMesh:batch?batch.mesh:null;
+            }
+            if(!triangles||!triangles.isReadable)return;
+            if(enabled&&!edges){
+                edges=Instantiate(triangles);
+                edges.hideFlags=HideFlags.DontSave;
+                edges.name=triangles.name+" edges";
+                for(int s=0;s<triangles.subMeshCount;s++){
+                    if(triangles.GetTopology(s)!=MeshTopology.Triangles)continue;
+                    var src=triangles.GetIndices(s);
+                    var pairs=new int[src.Length*2];
+                    for(int i=0;i<src.Length;i+=3){
+                        int j=2*i;
+                        pairs[j]=pairs[j+5]=src[i];
+                        pairs[j+1]=pairs[j+2]=src[i+1];
+                        pairs[j+3]=pairs[j+4]=src[i+2];
+                    }
+                    edges.SetIndices(pairs,MeshTopology.Lines,s,false);
+                }
+            }
+            var mesh=enabled?edges:triangles;
+            if(filter)filter.sharedMesh=mesh;
+            if(skin)skin.sharedMesh=mesh;
+            if(batch)batch.mesh=mesh;
+        }
+        void OnDestroy(){if(edges)Destroy(edges);}
+    }
+}

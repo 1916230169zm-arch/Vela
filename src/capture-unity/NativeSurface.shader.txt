@@ -1,0 +1,570 @@
+Shader "Three to Unity/__IMPORT_ID__/Native Surface" {
+Properties {
+ _MainTex ("Albedo",2D)="white"{} _Tint("Linear tint",Vector)=(1,1,1,1)
+ _SourceView("Captured view detail",2D)="black"{}
+ _PlanarBase("Surface without reflection",2D)="black"{}
+ _PlanarOptics("Reflection offset and weight",2D)="black"{}
+ _PlanarViewBase("Captured surface detail without reflection",2D)="black"{}
+ _PlanarViewOptics("Captured reflection offset and weight",2D)="black"{}
+ [HideInInspector]_HasPlanarView("Captured reflection detail available",Float)=0
+ [HideInInspector]_PlanarReflectionTex("Current reflection",2D)="black"{}
+ [HideInInspector]_PlanarPlane("Local mirror plane",Vector)=(0,1,0,0)
+ [HideInInspector]_PlanarSourceEye("Source reflection viewpoint",Vector)=(0,0,0,1)
+ [HideInInspector]_PlanarFresnel("Source angular reflection curve",Vector)=(0,0,1,0)
+ _PlanarScale("Reflection resolution",Range(.1,1))=.5
+ [HideInInspector]_PlanarReady("Reflection available",Float)=0
+ [HideInInspector]_LiveGloss("Glossy reflection",Float)=0
+ [HideInInspector]_SourceViewX("Source projection X",Vector)=(0,0,0,0)
+ [HideInInspector]_SourceViewY("Source projection Y",Vector)=(0,0,0,0)
+ [HideInInspector]_SourceViewW("Source projection W",Vector)=(0,0,0,1)
+ [HideInInspector]_SourceEye("Source eye in mesh space",Vector)=(0,0,0,1)
+ _OpacityTex("Opacity (green)",2D)="white"{}
+ [HideInInspector]_OpacityU("Opacity U",Vector)=(1,0,0,0)
+ [HideInInspector]_OpacityV("Opacity V",Vector)=(0,1,0,0)
+ [HideInInspector]_OpacityOptions("Opacity sampling",Vector)=(1001,1001,0,0)
+ _NormalStrengthY("Normal strength Y",Float)=0
+ _NormalU("Normal texture U",Vector)=(1,0,0,0)
+ _NormalV("Normal texture V",Vector)=(0,1,0,0)
+ [Toggle]_FlatShading("Flat shading",Float)=0
+ [HideInInspector]_LinearData("Linear normal roughness metalness",Vector)=(0,0,0,0)
+ _NormalMap("Normal RGB",2D)="bump"{} _NormalStrength("Normal strength",Float)=0
+ _RoughMap("Roughness (green)",2D)="white"{} _Roughness("Roughness",Range(0,1))=.8
+ _MetalMap("Metalness (blue)",2D)="white"{} _Metallic("Metalness",Range(0,1))=0
+ _GlassTransmission("Transmission",Range(0,1))=0
+ _GlassIor("Index of refraction",Float)=1.5
+ _GlassThickness("Thickness",Float)=0
+ _GlassVolume("Attenuation color (linear)",Vector)=(1,1,1,1)
+ _GlassDistance("Attenuation distance (0 = infinity)",Float)=0
+ _GlassCoat("Clearcoat",Range(0,1))=0
+ _GlassCoatRoughness("Clearcoat roughness",Range(0,1))=0
+ _EmissionMap("Emission map",2D)="white"{} _Emission("Linear emission",Vector)=(0,0,0,1)
+ _Cutoff("Alpha cutoff",Range(0,1))=0 _UseColor("Use vertex colors",Float)=0
+ _Unlit("Unlit",Float)=0 _Flip("Flip V",Float)=0
+ _ShadowFraction("Direct light in sampled surface",Range(0,1))=0
+ [Toggle]_SunReceiver("Receive directional shadows",Float)=1
+ _CapturedSun("Captured direct radiance",Vector)=(0,0,0,0)
+ _EnvironmentSky("Environment upper radiance",Vector)=(0,0,0,0)
+ _EnvironmentGround("Environment lower radiance",Vector)=(0,0,0,0)
+ _EnvironmentEquator("Environment horizon radiance",Vector)=(0,0,0,0)
+ _EnvironmentProbe("Environment by direction and roughness",3D)=""{}
+ [HideInInspector]_HasEnvironmentProbe("Environment probe available",Float)=0
+ _HorizonX("Horizon X gradient",Vector)=(0,0,0,0)
+ _HorizonZ("Horizon Z gradient",Vector)=(0,0,0,0)
+ _HorizonAxes("Horizon axis contrast",Vector)=(0,0,0,0)
+ _GlossSky("Reflected upper radiance",Vector)=(0,0,0,0)
+ _GlossGround("Reflected lower radiance",Vector)=(0,0,0,0)
+ _GlossEquator("Reflected horizon radiance",Vector)=(0,0,0,0)
+ [Toggle]_UseFog("Scene fog",Float)=1
+ _Atmosphere("Source atmospheric scattering",3D)=""{}
+ [HideInInspector]_AtmosphereGrid("Atmosphere sample coordinates",Vector)=(0,0,0,0)
+ [Enum(Repeat,1000,Clamp,1001,Mirror,1002)]_WrapS("Albedo horizontal wrap",Float)=1000
+ [Enum(Repeat,1000,Clamp,1001,Mirror,1002)]_WrapT("Albedo vertical wrap",Float)=1000
+ _InstanceColor("Instance tint",Color)=(1,1,1,1)
+ [HideInInspector]_SpriteFrame("Pivot and roll",Vector)=(0,0,0,0)
+ [Toggle]_FixedSprite("Screen size",Float)=0
+ [Enum(UnityEngine.Rendering.CompareFunction)]_DepthMode("Depth test",Float)=4
+ [HideInInspector]_HasRoughMap("Has rough map",Float)=0 [HideInInspector]_HasMetalMap("Has metal map",Float)=0
+ [Enum(UnityEngine.Rendering.CullMode)]_Cull("Cull",Float)=2 [Toggle]_ZWrite("Depth write",Float)=1
+ [Enum(Off,0,RGBA,15)]_ColorMask("Color write",Float)=15
+ [Enum(UnityEngine.Rendering.BlendMode)]_SrcBlend("Source blend",Float)=1 [Enum(UnityEngine.Rendering.BlendMode)]_DstBlend("Dest blend",Float)=0
+}
+SubShader {
+ Tags {"RenderType"="Opaque"} LOD 200
+ ColorMask [_ColorMask]
+ Cull [_Cull] ZWrite [_ZWrite] ZTest [_DepthMode] Blend [_SrcBlend] [_DstBlend], One [_DstBlend]
+ CGPROGRAM
+ #pragma target 3.0
+ #pragma surface surf Standard fullforwardshadows vertex:vert finalcolor:finishColor nofog exclude_path:deferred addshadow keepalpha
+ #pragma multi_compile_fog
+ #pragma multi_compile_instancing
+ #pragma shader_feature_local __ THREE_SOURCE_VIEW
+ #pragma shader_feature_local __ THREE_LIVE_PLANAR
+ #pragma shader_feature_local __ THREE_NATIVE_SUN
+ #include "UnityCG.cginc"
+ #include "UnityStandardBRDF.cginc"
+ #include "AutoLight.cginc"
+ sampler2D _MainTex,_NormalMap,_EmissionMap,_MetalMap,_RoughMap;
+ float4 _Tint,_Emission,_OpacityU,_OpacityV,_OpacityOptions,_OpacityTex_TexelSize;
+ sampler2D _OpacityTex;float _NormalStrengthY,_FlatShading;
+ float4 _LinearData;
+ sampler2D _SourceView;
+ sampler2D _PlanarBase,_PlanarOptics,_PlanarReflectionTex;
+ sampler2D _PlanarViewBase,_PlanarViewOptics;
+ float4x4 _PlanarVP;
+ float4 _PlanarPlane,_PlanarFresnel,_PlanarSourceEye;
+ float _PlanarReady,_HasPlanarView,_LiveGloss;
+ float4 _SourceViewX,_SourceViewY,_SourceViewW,_SourceEye;
+ float _Flip,_WrapS,_WrapT,_UseFog,_Roughness,_Metallic,_NormalStrength,_Cutoff,_UseColor,_Unlit,_HasMetalMap,_HasRoughMap;
+ UNITY_INSTANCING_BUFFER_START(Props)
+ UNITY_DEFINE_INSTANCED_PROP(float4,_InstanceColor)
+ UNITY_INSTANCING_BUFFER_END(Props)
+ float4 _EnvironmentSky,_EnvironmentGround,_EnvironmentEquator;
+ sampler3D _EnvironmentProbe;
+ float _HasEnvironmentProbe;
+ float3 probeRadiance(float3 d,float roughness){
+     float2 coord=float2(atan2(-d.z,d.x)*.1591549431+.5,asin(clamp(d.y,-1.,1.))*.3183098862+.5);
+     return tex3Dlod(_EnvironmentProbe,float4(coord,(8*roughness+.5)/9.,0)).rgb;
+ }
+ float4 _HorizonX,_HorizonZ,_HorizonAxes;
+ float4 _NormalU,_NormalV;
+ float _EnvironmentDelta___IMPORT_ID__;
+ float4 _GlossSky,_GlossGround,_GlossEquator;
+ float _GlassTransmission,_GlassIor,_GlassThickness,_GlassDistance,_GlassCoat,_GlassCoatRoughness;
+ float4 _GlassVolume;
+ float _ShadowFraction,_Cull;
+ float4 _CapturedSun;
+ int _LocalLights___IMPORT_ID__Count;
+ float4 _LocalLights___IMPORT_ID__Pos[32],_LocalLights___IMPORT_ID__Dir[32],_LocalLights___IMPORT_ID__Color[32],_LocalLights___IMPORT_ID__Params[32];
+ float4x4 _LocalLights___IMPORT_ID__VP[2];
+ sampler2D _LocalLights___IMPORT_ID__Map0,_LocalLights___IMPORT_ID__Map1;
+ float4 _LocalLights___IMPORT_ID__Filter[2];
+ #if defined(THREE_NATIVE_SUN) && !defined(THREE_SOURCE_VIEW) && !defined(THREE_LIVE_PLANAR)
+ #define USE_SOURCE_SUN
+ float _SunReceiver;
+ float4 _SourceSun___IMPORT_ID__Color,_SourceSun___IMPORT_ID__Dir,_SourceSun___IMPORT_ID__Filter;
+ float4x4 _SourceSun___IMPORT_ID__VP;
+ sampler2D _SourceSun___IMPORT_ID__Map;
+ float visibility(float3 world,float3 n){
+     float amount=_SunReceiver*_SourceSun___IMPORT_ID__Color.a;
+     if(amount<=0)return 1;
+     float4 f=_SourceSun___IMPORT_ID__Filter;
+     float4 p=mul(_SourceSun___IMPORT_ID__VP,float4((world+n*f.w)*float3(1,1,-1),1));
+     float3 uv=p.xyz/max(1e-6,p.w);
+     if(any(uv<0)||any(uv>1))return 1;
+     float z=uv.z+f.z;
+     float sample0=step(z,tex2Dlod(_SourceSun___IMPORT_ID__Map,float4(uv.xy,0,0)).r);
+     if(f.x<=0)return lerp(1,sample0,amount);
+     // Compare depths before filtering. Offsets are in source-light texels,
+     // independent of the scene camera and the Unity cascade distances.
+     float sum=sample0;
+     [unroll] for(int k=0;k<8;k++){
+         float a=k*2.39996323;
+         float2 delta=float2(cos(a),sin(a))*sqrt((k+.5)/8.)*f.xy;
+         sum+=step(z,tex2Dlod(_SourceSun___IMPORT_ID__Map,float4(uv.xy+delta,0,0)).r);
+     }
+     return lerp(1,sum/9.,amount);
+ }
+ float3 directSun(float3 world,float3 n,float3 biasNormal,float3 baseColor,float metal,float roughness){
+     float3 l=_SourceSun___IMPORT_ID__Dir.xyz;
+     float nl=saturate(dot(n,l));
+     if(nl<=0)return 0;
+     float3 v=Unity_SafeNormalize(_WorldSpaceCameraPos-world);
+     float3 h=Unity_SafeNormalize(v+l);
+     float nh=saturate(dot(n,h)),nv=saturate(dot(n,v)),vh=saturate(dot(v,h));
+     float alpha=max(.0525,roughness);alpha*=alpha;
+     float a2=alpha*alpha;
+     float t=1+(a2-1)*nh*nh;
+     float D=a2/max(1e-12,t*t);
+     float V=.5/max(1e-6,nl*sqrt(a2+(1-a2)*nv*nv)+nv*sqrt(a2+(1-a2)*nl*nl));
+     float3 F0=lerp(.04,baseColor,metal);
+     float3 F=F0+(1-F0)*pow(1-vh,5);
+     return (baseColor*(1-metal)+F*(V*D))*nl*visibility(world,biasNormal)*_SourceSun___IMPORT_ID__Color.rgb;
+ }
+ #endif
+ float compareShadow(int slot,float2 uv,float depth){
+     float z=slot==0?tex2Dlod(_LocalLights___IMPORT_ID__Map0,float4(uv,0,0)).r:
+                     tex2Dlod(_LocalLights___IMPORT_ID__Map1,float4(uv,0,0)).r;
+     return step(depth,z);
+ }
+ float localShadow(int slot,float3 uv){
+     // Filter the visibility comparison, never the depth map itself.
+     float4 filterData=_LocalLights___IMPORT_ID__Filter[slot];
+     float covered;
+     if(filterData.z>.5){
+         float2 texel=filterData.xy;
+         float2 f=frac(uv.xy/max(texel,1e-6)-.5);
+         float2 p=uv.xy-f*texel;
+         float a=compareShadow(slot,p,uv.z);
+         float b=compareShadow(slot,p+float2(texel.x,0),uv.z);
+         float c=compareShadow(slot,p+float2(0,texel.y),uv.z);
+         float d=compareShadow(slot,p+texel,uv.z);
+         covered=lerp(lerp(a,b,f.x),lerp(c,d,f.x),f.y);
+     }else covered=compareShadow(slot,uv.xy,uv.z);
+     return lerp(1,covered,filterData.w);
+ }
+ float3 localLighting(float3 world,float3 n,float3 biasNormal,float3 baseColor,float metallic,float roughness){
+     float3 sum=0;
+     float3 v=Unity_SafeNormalize(_WorldSpaceCameraPos-world);
+     float NoV=saturate(dot(n,v));
+     float a=max(.0525,roughness);a*=a;
+     float a2=a*a;
+     float3 F0=lerp(.04,baseColor,metallic);
+     [loop] for(int j=0;j<min(32,_LocalLights___IMPORT_ID__Count);j++){
+         float4 p=_LocalLights___IMPORT_ID__Pos[j],d=_LocalLights___IMPORT_ID__Dir[j];
+         float4 c=_LocalLights___IMPORT_ID__Color[j],q=_LocalLights___IMPORT_ID__Params[j];
+         float3 ray=p.xyz-world;
+         float r2=max(.00000001,dot(ray,ray));
+         float u2=r2*p.w*p.w;
+         if(u2>=1 || dot(ray,n)<=0)continue;
+         float radius=sqrt(r2);ray/=radius;
+         float cone=d.w<0?1:smoothstep(d.w,max(d.w+.0001,c.w),dot(-ray,d.xyz));
+         float radial=1-u2*u2;
+         float NoL=saturate(dot(ray,n));
+         if(NoL<=0||cone<=0||radial<=0)continue;
+         float light=cone*radial*radial*NoL/max(.01,q.x==2?r2:pow(radius,q.x));
+         if(q.y>=0){
+             float4 proj=mul(_LocalLights___IMPORT_ID__VP[(int)q.y],float4((world+biasNormal*q.w)*float3(1,1,-1),1));
+             float3 uv=proj.xyz/max(.00001,proj.w);
+             if(proj.w>0&&all(uv>=0)&&all(uv<=1))
+                 light*=localShadow((int)q.y,float3(uv.xy,uv.z+q.z));
+         }
+         // The CPU supplies radiance divided by pi. Use correlated Smith
+         // visibility and GGX with the same pi factor removed.
+         float3 h=Unity_SafeNormalize(ray+v);
+         float NoH=saturate(dot(n,h)),VoH=saturate(dot(v,h));
+         float denom=1+(a2-1)*NoH*NoH;
+         float D=a2/max(1e-12,denom*denom);
+         float gv=NoL*sqrt(a2+(1-a2)*NoV*NoV);
+         float gl=NoV*sqrt(a2+(1-a2)*NoL*NoL);
+         float3 F=F0+(1-F0)*pow(1-VoH,5);
+         sum+=light*c.rgb*(baseColor*(1-metallic)+F*(.5*D/max(.00001,gv+gl)));
+     }
+     return sum;
+ }
+ float4 _MainTex_ST;
+ float4 _SpriteFrame;
+ float _FixedSprite;
+ struct Input {float4 dataTint;float3 worldPos;float2 sourceUV;float4 sceneNormal;};
+ void vert(inout appdata_full v,out Input o){
+     UNITY_INITIALIZE_OUTPUT(Input,o);UNITY_SETUP_INSTANCE_ID(v);
+     if(_SpriteFrame.w>.5){
+         float3 anchor=unity_ObjectToWorld._m03_m13_m23;
+         float2 scale=float2(length(unity_ObjectToWorld._m00_m10_m20),length(unity_ObjectToWorld._m01_m11_m21));
+         if(_FixedSprite>.5&&unity_OrthoParams.w==0)scale*=-mul(UNITY_MATRIX_V,float4(anchor,1)).z;
+         float2 d=(v.vertex.xy+.5-_SpriteFrame.xy)*scale;
+         float sn,cs;sincos(_SpriteFrame.z,sn,cs);
+         float3 p=anchor+UNITY_MATRIX_V._m00_m01_m02*(cs*d.x-sn*d.y)+UNITY_MATRIX_V._m10_m11_m12*(sn*d.x+cs*d.y);
+         v.vertex=mul(unity_WorldToObject,float4(p,1));
+     }
+     o.sourceUV=v.texcoord.xy;
+     o.sceneNormal=float4(UnityObjectToWorldNormal(v.normal),-UnityObjectToViewPos(v.vertex).z);
+     o.dataTint=lerp(float4(1,1,1,1),v.color,_UseColor)*UNITY_ACCESS_INSTANCED_PROP(Props,_InstanceColor);
+ }
+ float3 displayColor(float3 c){
+     #if defined(UNITY_COLORSPACE_GAMMA)
+     return LinearToGammaSpace(max(c,0));
+     #else
+     return c;
+     #endif
+ }
+ // Split-sum environment BRDF for a dielectric. The captured black probe
+ // used normal incidence and unit roughness, not the actual view angle.
+ float dielectricDFG(float roughness,float NoV){
+     float4 r=roughness*float4(-1,-.0275,-.572,.022)+float4(1,.0425,1.04,-.04);
+     float a=min(r.x*r.x,exp2(-9.28*NoV))*r.x+r.y;
+     float2 AB=float2(-1.04,1.04)*a+r.zw;
+     return max(0,.04*AB.x+AB.y);
+ }
+ float3 dataChannels(float3 c){
+     #if !defined(UNITY_COLORSPACE_GAMMA)
+     return LinearToGammaSpace(c);
+     #else
+     return c;
+     #endif
+ }
+ float wrapped(float u,float mode,float halfTexel){
+     if(mode==1001)return clamp(u,halfTexel,1-halfTexel);
+     if(mode==1002)return clamp(1-abs(frac(u*.5)*2-1),halfTexel,1-halfTexel);
+     return u;
+ }
+ float4 _MainTex_TexelSize;
+ float _ClipCount___IMPORT_ID__;
+ float4 _ClipPlanes___IMPORT_ID__[8];
+ void surf(Input i,inout SurfaceOutputStandard s){
+     #if !defined(UNITY_PASS_SHADOWCASTER)
+     if(_ClipCount___IMPORT_ID__>0){
+         float4 clipWorld=float4(i.worldPos,1);
+         [unroll] for(int plane=0;plane<8;plane++)
+             if(plane<_ClipCount___IMPORT_ID__)clip(dot(_ClipPlanes___IMPORT_ID__[plane],clipWorld));
+     }
+     #endif
+     float2 uv=TRANSFORM_TEX(i.sourceUV,_MainTex);
+     uv.y=lerp(uv.y,1-uv.y,_Flip);
+     float2 wrappedUV=float2(wrapped(uv.x,_WrapS,.5*_MainTex_TexelSize.x),wrapped(uv.y,_WrapT,.5*_MainTex_TexelSize.y));
+     float4 tex=tex2D(_MainTex,wrappedUV);
+     #if defined(THREE_SOURCE_VIEW)
+     float4 localPoint=mul(unity_WorldToObject,float4(i.worldPos,1));
+     float clipW=dot(_SourceViewW,localPoint);
+     float2 viewUV=float2(dot(_SourceViewX,localPoint),dot(_SourceViewY,localPoint))/max(0.0001,clipW)*0.5+0.5;
+     float2 edge=min(viewUV,1-viewUV);
+     float3 sourceEye=mul(unity_ObjectToWorld,_SourceEye).xyz;
+     float alignment=dot(normalize(sourceEye-i.worldPos),normalize(_WorldSpaceCameraPos-i.worldPos));
+     float coverage=step(0.0001,clipW)*saturate(min(edge.x,edge.y)*160)*smoothstep(.9,.995,alignment);
+     float4 detail=tex2D(_SourceView,saturate(viewUV));
+     tex.rgb=lerp(tex.rgb,detail.rgb,coverage*detail.a);
+     #endif
+     #if defined(THREE_LIVE_PLANAR)
+     if(_PlanarReady>.5){
+         float4 projected=mul(_PlanarVP,float4(i.worldPos,1));
+         float3 optics=tex2D(_PlanarOptics,wrappedUV).rgb;
+         float3 base=tex2D(_PlanarBase,wrappedUV).rgb;
+         #if defined(THREE_SOURCE_VIEW)
+         float viewWeight=coverage*detail.a*_HasPlanarView;
+         optics=lerp(optics,tex2D(_PlanarViewOptics,saturate(viewUV)).rgb,viewWeight);
+         base=lerp(base,tex2D(_PlanarViewBase,saturate(viewUV)).rgb,viewWeight);
+         #endif
+         float2 coord=projected.xy/max(.0001,projected.w)*.5+.5+(optics.rg-128./255.)*.25;
+         float3 reflection=tex2D(_PlanarReflectionTex,saturate(coord)).rgb;
+         if(_PlanarFresnel.w>.5){
+             float3 n=UnityObjectToWorldNormal(_PlanarPlane.xyz);
+             float3 srcEye=mul(unity_ObjectToWorld,_PlanarSourceEye).xyz;
+             float sampled=saturate(abs(dot(n,normalize(srcEye-i.worldPos))));
+             float current=saturate(abs(dot(n,normalize(_WorldSpaceCameraPos-i.worldPos))));
+             float oldFactor=_PlanarFresnel.x+_PlanarFresnel.y*pow(1-sampled,_PlanarFresnel.z);
+             float newFactor=_PlanarFresnel.x+_PlanarFresnel.y*pow(1-current,_PlanarFresnel.z);
+             optics.b=saturate(optics.b*newFactor/max(.001,oldFactor));
+         }
+         #if defined(UNITY_COLORSPACE_GAMMA)
+         base=GammaToLinearSpace(base);reflection=GammaToLinearSpace(reflection);
+         #endif
+         tex.rgb=displayColor(base+reflection*optics.b);
+     }
+     #endif
+     s.Alpha=tex.a*_Tint.a*i.dataTint.a;
+     if(_OpacityOptions.w>.5){
+         float3 coords=float3(i.sourceUV,1);
+         float2 a=float2(dot(_OpacityU.xyz,coords),dot(_OpacityV.xyz,coords));
+         if(_OpacityOptions.z>.5)a.y=1-a.y;
+         a=float2(wrapped(a.x,_OpacityOptions.x,.5*_OpacityTex_TexelSize.x),wrapped(a.y,_OpacityOptions.y,.5*_OpacityTex_TexelSize.y));
+         s.Alpha*=dataChannels(tex2D(_OpacityTex,a).rgb).g;
+     }
+     clip(s.Alpha-max(.00001,_Cutoff));
+     float3 color=tex.rgb*displayColor(i.dataTint.rgb*_Tint.rgb);
+     // Three applies shadowNormalBias in the vertex shader, before
+     // fragment normal mapping, flat shading or two-sided lighting.
+     float3 biasNormal=i.sceneNormal.xyz;
+     if(_FlatShading>.5){
+         float3 face=cross(ddy(i.worldPos),ddx(i.worldPos));
+         if(dot(face,face)>1e-20)
+             i.sceneNormal.xyz=normalize(face)*(dot(face,biasNormal)<0?-1:1);
+     }
+     if(_Cull==0&&dot(i.sceneNormal.xyz,_WorldSpaceCameraPos-i.worldPos)<0)
+         i.sceneNormal.xyz=-i.sceneNormal.xyz;
+     s.Albedo=color*(1-_Unlit);
+     s.Emission=color*_Unlit+displayColor(_Emission.rgb)*tex2D(_EmissionMap,uv).rgb;
+     bool detailedEnvironment=false;
+     #if defined(UNITY_PASS_FORWARDBASE) && !defined(THREE_LIVE_PLANAR) && !defined(THREE_SOURCE_VIEW)
+     detailedEnvironment=_HasEnvironmentProbe>.5&&_Unlit<.5&&_GlassTransmission<=0&&_LiveGloss<.5;
+     #endif
+     if(!detailedEnvironment && _EnvironmentSky.w>.5 && _Unlit<.5){
+         float3 axis=Unity_SafeNormalize(i.sceneNormal.xyz);
+         float2 h=axis.xz*rsqrt(max(1e-10,dot(axis.xz,axis.xz)));
+         float3 horizon=_EnvironmentEquator.rgb+h.x*_HorizonX.rgb+h.y*_HorizonZ.rgb+(h.x*h.x-h.y*h.y)*_HorizonAxes.rgb;
+         float3 hemi=lerp(max(0,horizon),axis.y<0?_EnvironmentGround.rgb:_EnvironmentSky.rgb,saturate(abs(axis.y)));
+         float3 ibl=hemi*lerp(1.,.04,_Metallic)*(1+_EnvironmentDelta___IMPORT_ID__);
+         #if defined(UNITY_COLORSPACE_GAMMA)
+         // Add the diffuse term in radiance space. ForwardAdd contains only direct light.
+         ibl=LinearToGammaSpace(ibl+.18)-LinearToGammaSpace(float3(.18,.18,.18));
+         #endif
+         s.Emission+=color*max(0,ibl);
+     }
+     float metalChannel=1,roughChannel=1;
+     if(_HasMetalMap>.5){
+         float3 m=tex2D(_MetalMap,uv).rgb;
+         metalChannel=_LinearData.z>.5?m.b:dataChannels(m).b;
+     }
+     if(_HasRoughMap>.5){
+         float3 r=tex2D(_RoughMap,uv).rgb;
+         roughChannel=_LinearData.y>.5?r.g:dataChannels(r).g;
+     }
+     s.Metallic=_Metallic*metalChannel*(1-_Unlit);
+     s.Smoothness=(1-saturate(_Roughness*roughChannel))*(1-_Unlit);
+     float2 normalUV=_NormalU.w>.5?float2(dot(_NormalU.xyz,float3(i.sourceUV,1)),dot(_NormalV.xyz,float3(i.sourceUV,1))):uv;
+     if(_NormalStrength!=0 || _NormalStrengthY!=0){
+         float2 sampleUV=normalUV;
+         if(_NormalV.w>.5)sampleUV.y=1-sampleUV.y;
+         float3 sampleNormal=tex2D(_NormalMap,sampleUV).rgb;
+         float3 n=(_LinearData.x>.5?sampleNormal:dataChannels(sampleNormal))*2-1;
+         s.Normal=normalize(float3(n.xy*float2(_NormalStrength,_NormalStrengthY),n.z));}
+     #if defined(UNITY_PASS_FORWARDBASE)
+     if(!detailedEnvironment && _GlossSky.a>.5 && _GlassTransmission<=0 && _Unlit<.5 && _LiveGloss<.5){
+         // A black dielectric probe already includes its .04 normal-incidence
+         // reflectance. Recolor only the metal fraction, and limit a noisy
+         // reconstructed metal lobe by the measured hemispherical radiance.
+         float3 normalWS=Unity_SafeNormalize(i.sceneNormal.xyz);
+         float3 eyeWS=Unity_SafeNormalize(_WorldSpaceCameraPos-i.worldPos);
+         float y=lerp(normalWS.y,reflect(-eyeWS,normalWS).y,s.Smoothness);
+         float3 gloss=lerp(_GlossEquator.rgb,y<0?_GlossGround.rgb:_GlossSky.rgb,saturate(abs(y)));
+         float3 diffuse=lerp(_EnvironmentEquator.rgb,y<0?_EnvironmentGround.rgb:_EnvironmentSky.rgb,saturate(abs(y)));
+         float3 metalColor=color;
+         #if defined(UNITY_COLORSPACE_GAMMA)
+         metalColor=GammaToLinearSpace(metalColor);
+         #endif
+         float3 metal=min(25*gloss,diffuse+gloss)*saturate(metalColor);
+         float k=dielectricDFG(1-s.Smoothness,saturate(dot(normalWS,eyeWS)));
+         // Limit the grazing-angle tail when the source PMREM was reduced
+         // to three bands. Color and intensity continue to come from the probe.
+         float3 dielectric=gloss*min(6,k/max(.0001,dielectricDFG(1,1)));
+         float3 reflected=max(0,lerp(dielectric,metal*(1+.25*s.Smoothness),s.Metallic))*(1+_EnvironmentDelta___IMPORT_ID__);
+         #if defined(UNITY_COLORSPACE_GAMMA)
+         s.Emission=LinearToGammaSpace(GammaToLinearSpace(max(0,s.Emission))+reflected);
+         #else
+         s.Emission+=reflected;
+         #endif
+     }
+     bool needsWorld=detailedEnvironment||_LocalLights___IMPORT_ID__Count>0;
+     #if defined(USE_SOURCE_SUN)
+     needsWorld=needsWorld||any(_SourceSun___IMPORT_ID__Color.rgb>0);
+     #endif
+     if(_Unlit<.5 && needsWorld){
+         float3 baseColor=color;
+         #if defined(UNITY_COLORSPACE_GAMMA)
+         baseColor=GammaToLinearSpace(baseColor);
+         #endif
+         float3 nWorld=normalize(i.sceneNormal.xyz);
+         if(_NormalStrength!=0 || _NormalStrengthY!=0){
+             // Recover the same cotangent frame for meshes with generated
+             // UVs. WorldNormalVector's internal data can be unavailable
+             // inside a surface function on the instanced forward path.
+             float3 px=ddx(i.worldPos),py=ddy(i.worldPos);
+             float3 tx=cross(py,nWorld),ty=cross(nWorld,px);
+             float2 u=ddx(normalUV),v=ddy(normalUV);
+             float3 t=tx*u.x+ty*v.x,b=tx*u.y+ty*v.y;
+             float scale=rsqrt(max(1e-20,max(dot(t,t),dot(b,b))));
+             // Both derivatives change orientation together across a mirrored
+             // coordinate basis or a flipped render target.
+             scale*=dot(cross(px,py),nWorld)<0?-1:1;
+             nWorld=normalize((t*s.Normal.x+b*s.Normal.y)*scale+nWorld*s.Normal.z);
+         }
+         #if !defined(THREE_LIVE_PLANAR) && !defined(THREE_SOURCE_VIEW)
+         if(detailedEnvironment){
+             float3 eye=Unity_SafeNormalize(_WorldSpaceCameraPos-i.worldPos);
+             float rough=max(.0525,1-s.Smoothness);
+             float3 ray=Unity_SafeNormalize(lerp(reflect(-eye,nWorld),nWorld,rough*rough));
+             float3 irradiance=probeRadiance(nWorld,1),radiance=probeRadiance(ray,rough);
+             float facing=saturate(dot(eye,nWorld));
+             float4 r=rough*float4(-1,-.0275,-.572,.022)+float4(1,.0425,1.04,-.04);
+             float a=min(r.x*r.x,exp2(-9.28*facing))*r.x+r.y;
+             float2 ab=float2(-1.04,1.04)*a+r.zw;
+             float3 f0=lerp(.04,baseColor,s.Metallic);
+             float3 single=f0*ab.x+ab.y;
+             float loss=1-ab.x-ab.y;
+             float3 average=f0+(1-f0)/21;
+             float3 multi=single*average*loss/max(.001,1-loss*average);
+             float3 sum=single+multi;
+             float3 diffuse=baseColor*(1-s.Metallic)*(1-saturate(max(max(sum.r,sum.g),sum.b)));
+             s.Emission+=displayColor((radiance*single+irradiance*(diffuse+multi))*(1+_EnvironmentDelta___IMPORT_ID__));
+         }
+         #endif
+         if(_LocalLights___IMPORT_ID__Count>0)
+             s.Emission+=displayColor(localLighting(i.worldPos,nWorld,biasNormal,baseColor,s.Metallic,1-s.Smoothness));
+         #if defined(USE_SOURCE_SUN)
+         s.Emission+=directSun(i.worldPos,nWorld,biasNormal,baseColor,s.Metallic,1-s.Smoothness);
+         #endif
+     }
+     #endif
+     #if !defined(UNITY_PASS_SHADOWCASTER)
+     if(_GlassTransmission>0){
+         // The framebuffer holds the opaque interior. Use its straight ray
+         // for transmission, without a second camera or screen copy.
+         float3 n=Unity_SafeNormalize(i.sceneNormal.xyz);
+         float3 eye=Unity_SafeNormalize(_WorldSpaceCameraPos-i.worldPos);
+         float facing=saturate(abs(dot(n,eye)));
+         float ior=max(1,_GlassIor);
+         float f0=(ior-1)/(ior+1);f0*=f0;
+         float angle=pow(1-facing,5);
+         float reflection=lerp(f0,1,angle);
+         float coat=_GlassCoat*lerp(.04,1,angle);
+         float travel=_GlassThickness*rsqrt(max(.0001,1-(1-facing*facing)/(ior*ior)));
+         float3 absorb=1;
+         if(_GlassDistance>0 && travel>0)
+             absorb=pow(max(.00001,saturate(_GlassVolume.rgb)),travel/_GlassDistance);
+         float through=_GlassTransmission*(1-s.Metallic)*(1-reflection)*(1-coat);
+         // Approximate wavelength-dependent extinction using scalar coverage
+         // plus the residual tint. Preserve the specular lobe at grazing angles.
+         float passLight=through*dot(absorb,float3(.2126,.7152,.0722));
+         float3 contribution=s.Alpha*((1-through)+through*max(0,absorb-dot(absorb,float3(.2126,.7152,.0722))));
+         s.Albedo*=contribution;
+         s.Emission*=contribution;
+         s.Smoothness=lerp(s.Smoothness,1-_GlassCoatRoughness,_GlassCoat*.5);
+         #if defined(UNITY_PASS_FORWARDBASE)
+         float h=reflect(-eye,n).y;
+         float3 env=lerp(_EnvironmentEquator.rgb,h<0?_EnvironmentGround.rgb:_EnvironmentSky.rgb,abs(h));
+         s.Emission+=displayColor(env*(reflection+coat*(1-reflection))*s.Smoothness*s.Alpha);
+         #endif
+         s.Alpha*=1-passLight;
+     }
+     #endif
+ }
+ sampler3D _Atmosphere;
+ float4 _AtmosphereGrid;
+ void finishColor(Input i,SurfaceOutputStandard s,inout fixed4 color){
+     #if defined(UNITY_PASS_FORWARDADD)
+     if(_Unlit>.5)color.rgb=0;
+     #else
+     if(_Unlit>.5)color.rgb=s.Emission;
+     #if defined(UNITY_PASS_FORWARDBASE)
+     if(_LiveGloss>.5&&_PlanarReady>.5&&_Unlit<.5){
+         float4 pr=mul(_PlanarVP,float4(i.worldPos,1));
+         float2 coord=pr.xy/max(pr.w,.00001)*.5+.5;
+         float3 reflected=tex2D(_PlanarReflectionTex,saturate(coord)).rgb;
+         float facing=saturate(abs(dot(normalize(i.sceneNormal.xyz),normalize(_WorldSpaceCameraPos-i.worldPos))));
+         float f=lerp(.04,1,saturate(_Metallic));
+         color.rgb=lerp(color.rgb,reflected,saturate((1-_Roughness)*lerp(f,1,pow(1-facing,2))));
+     }
+     if(_ShadowFraction>0){
+         float shadow=1;
+         #if defined(SHADOWS_SCREEN)
+         // A surface input only consumed by finalcolor can be zero-filled by
+         // the surface compiler. Reproject the actual world-space fragment.
+         float4 projectedShadow=ComputeScreenPos(UnityWorldToClipPos(i.worldPos));
+         projectedShadow.w=max(projectedShadow.w,1e-6);
+         shadow=UnityComputeForwardShadows(float2(0,0),i.worldPos,projectedShadow);
+         #endif
+         // The sampled texture contains both direct and indirect radiance.
+         // Change only the direct fraction when the main light changes.
+         float3 ratio=1;
+         if(_CapturedSun.a>.5){
+             float3 now=max(0,_LightColor0.rgb);
+             #if defined(UNITY_COLORSPACE_GAMMA)
+             now=GammaToLinearSpace(now/max(.00001,max(now.r,max(now.g,now.b))))*max(now.r,max(now.g,now.b));
+             #endif
+             ratio=lerp(1,min(8,now/max(_CapturedSun.rgb,.0001)),step(.0001,_CapturedSun.rgb));
+         }
+         float3 response=lerp(1,shadow*ratio,_ShadowFraction);
+         #if defined(UNITY_COLORSPACE_GAMMA)
+         response=pow(max(0,response),.454545);
+         #endif
+         color.rgb*=response;
+     }
+     #endif
+     #endif
+     if(_AtmosphereGrid.w>.5){
+         float3 ray=i.worldPos-_WorldSpaceCameraPos;
+         float distanceToEye=max(.00001,length(ray));ray/=distanceToEye;
+         float az=atan2(-ray.z,ray.x)*.1591549431;
+         float latitude=asin(clamp(ray.y,-1,1))*.6366197724;
+         if(_AtmosphereGrid.w>1.5)latitude=sign(latitude)*sqrt(abs(latitude));
+         float elevation=.5*(latitude+1);
+         float depth=saturate(log(1+distanceToEye)*_AtmosphereGrid.z);
+         float4 fog=tex3D(_Atmosphere,float3(az,elevation*(1-_AtmosphereGrid.x)+.5*_AtmosphereGrid.x,
+                                                depth*(1-_AtmosphereGrid.y)+.5*_AtmosphereGrid.y));
+         #if defined(UNITY_COLORSPACE_GAMMA)
+         color.rgb=GammaToLinearSpace(color.rgb);
+         #endif
+         color.rgb*=fog.a;
+         #if !defined(UNITY_PASS_FORWARDADD)
+         color.rgb+=fog.rgb;
+         #endif
+         #if defined(UNITY_COLORSPACE_GAMMA)
+         color.rgb=LinearToGammaSpace(color.rgb);
+         #endif
+     }
+     #if defined(FOG_LINEAR) || defined(FOG_EXP) || defined(FOG_EXP2)
+     if(_UseFog>.5){
+         UNITY_CALC_FOG_FACTOR_RAW(i.sceneNormal.w);
+         #if defined(FOG_LINEAR)
+         // Three's linear-distance fog interpolates with smoothstep.
+         unityFogFactor=smoothstep(0,1,unityFogFactor);
+         #endif
+         #if defined(UNITY_PASS_FORWARDADD)
+         color.rgb*=saturate(unityFogFactor);
+         #else
+         color.rgb=lerp(unity_FogColor.rgb,color.rgb,saturate(unityFogFactor));
+         #endif
+     }
+     #endif
+ }
+ ENDCG
+} FallBack "Diffuse"
+}

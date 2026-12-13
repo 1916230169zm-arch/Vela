@@ -1,0 +1,67 @@
+using UnityEngine;
+
+namespace __NAMESPACE__
+{
+    // Keep the light editable. Reuse the same source-space shadow map across
+    // cameras and consecutive frames whenever casters have not moved.
+    [DefaultExecutionOrder(850)]
+    public sealed class NativeDirectionalDepth : MonoBehaviour
+    {
+        public NativeShadowMap depth;
+        public float receiverBias,normalBias;
+        [Range(0,16)] public float radius=1;
+        public Renderer[] nonReceivers;
+        const string Prefix="_SourceSun___IMPORT_ID__";
+        int mask;
+        Light sun;
+        // Runtime assemblies can add meshes after import. Observe their
+        // shadow flags and prune recycled shapes before extending the cache.
+        public static void Register(Transform root){
+            if(!root)return;
+            var renderers=root.GetComponentsInChildren<Renderer>(true);
+            var batches=root.GetComponentsInChildren<CaptureInstances>(true);
+            foreach(var owner in Object.FindObjectsOfType<NativeDirectionalDepth>()){
+                if(!owner.depth||owner.gameObject.scene!=root.gameObject.scene)continue;
+                var d=owner.depth;
+                var rs=new System.Collections.Generic.List<Renderer>(d.casters);
+                var bs=new System.Collections.Generic.List<CaptureInstances>(d.instances);
+                rs.RemoveAll(x=>!x);bs.RemoveAll(x=>!x);
+                foreach(var r in renderers)if(r.shadowCastingMode!=UnityEngine.Rendering.ShadowCastingMode.Off&&!rs.Contains(r))rs.Add(r);
+                foreach(var b in batches)if(b.castShadow&&!bs.Contains(b))bs.Add(b);
+                if(rs.Count==d.casters.Length&&bs.Count==d.instances.Length&&
+                    !System.Array.Exists(d.casters,x=>!x)&&!System.Array.Exists(d.instances,x=>!x))continue;
+                d.casters=rs.ToArray();d.instances=bs.ToArray();d.InvalidateDepth();
+            }
+        }
+        void OnEnable(){
+            if(!depth||!depth.source||!depth.isActiveAndEnabled)return;
+            sun=depth.source;
+            mask=sun.cullingMask;sun.cullingMask=0;
+            var block=new MaterialPropertyBlock();
+            foreach(var r in nonReceivers??System.Array.Empty<Renderer>()){
+                if(!r)continue;
+                r.GetPropertyBlock(block);block.SetFloat("_SunReceiver",0);r.SetPropertyBlock(block);
+            }
+            Camera.onPreRender+=Bind;
+        }
+        void Bind(Camera eye){
+            if(!sun||!sun.isActiveAndEnabled||sun.intensity<=0){
+                Shader.SetGlobalVector(Prefix+"Color",Vector4.zero);return;
+            }
+            var c=sun.color.linear*NativeControlEffects.DecodeIntensity(sun,sun.intensity);
+            bool shadow=depth&&depth.isActiveAndEnabled&&depth.Depth&&sun.shadows!=LightShadows.None;
+            Shader.SetGlobalVector(Prefix+"Color",new Vector4(c.r,c.g,c.b,shadow?sun.shadowStrength:0));
+            Shader.SetGlobalVector(Prefix+"Dir",-sun.transform.forward);
+            if(!shadow)return;
+            Shader.SetGlobalMatrix(Prefix+"VP",depth.SourceVP);
+            Shader.SetGlobalTexture(Prefix+"Map",depth.Depth);
+            float size=sun.shadows==LightShadows.Soft?radius:0;
+            Shader.SetGlobalVector(Prefix+"Filter",new Vector4(size/depth.width,size/depth.height,receiverBias,normalBias));
+        }
+        void OnDisable(){
+            Camera.onPreRender-=Bind;
+            if(sun)sun.cullingMask=mask;
+            Shader.SetGlobalVector(Prefix+"Color",Vector4.zero);
+        }
+    }
+}

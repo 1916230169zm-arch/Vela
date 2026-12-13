@@ -1,0 +1,365 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.UIElements;
+using static __NAMESPACE__.NativeRuleVM;
+namespace __NAMESPACE__ {
+    public sealed partial class NativeRestartCamera {
+        [Serializable] public class PanelBindings {
+            public string pause,reset,pauseKey,resetKey,message,initial,title,body;
+            public PanelWidget[] active,paused,finish;
+            public MetricSlot[] slots;
+            public string glyphs;
+            public float unit;
+            public float[] widths;
+            public PanelFit[] samples;
+            public PanelFold[] folds;
+            public bool pauseOnBlur;
+        }
+        [Serializable] public class PanelFold { public string key;public PanelWidget[] open,closed; }
+        [Serializable] public class PanelFit { public float extent;public string heading;public bool wrap;public PanelWidget[] layout; }
+        [Serializable] public class PanelWidget {
+            public string key,text;
+            public bool display,enable,show,disabled,label,layout;
+            public float x,y,w,h;
+        }
+        [Serializable] public class MetricSlot {public int index;public string label,value,initialLabel,initialValue;}
+        public bool rulePaused;
+        object ruleUp,ruleMove,rulePress,ruleRelease,ruleGraphics;
+        NativeShadowMap[] stageShadows;
+        readonly HashSet<string> lastHeld=new HashSet<string>(StringComparer.Ordinal);
+        int rulePointerId;
+        string rulePointerType;
+        Vector2 rulePointerPosition;
+        string[] metricLabels,metricValues;
+        KeyCode pauseCode,resetCode;
+        void FitRulePanel(){
+            var cfg=profile.rules.ui;
+            if(cfg.samples==null||cfg.samples.Length==0||string.IsNullOrEmpty(ruleDetail))return;
+            float width=0;
+            foreach(char c in ruleDetail){
+                int i=cfg.glyphs.IndexOf(c);
+                width+=i<0?cfg.unit:cfg.widths[i];
+            }
+            PanelFit best=null;
+            foreach(var s in cfg.samples){
+                if(!string.IsNullOrEmpty(s.heading)&&s.heading!=ruleTitle)continue;
+                if(best==null||(s.heading==ruleTitle&&best.heading!=ruleTitle)||
+                   (s.heading==best.heading&&Mathf.Abs(width-s.extent)<Mathf.Abs(width-best.extent)))best=s;
+            }
+            if(best==null)return;
+            ApplyRuleUI(best.layout);
+            if(best.wrap&&!string.IsNullOrEmpty(cfg.title)&&ui.FindControl(cfg.title) is TextElement header)
+                header.style.whiteSpace=WhiteSpace.Normal;
+        }
+        void SyncRuleFolds(){
+            if(!running||profile?.rules?.ui?.folds==null||!ui)return;
+            foreach(var f in profile.rules.ui.folds)
+                if(ui.IsFolded(f.key))ApplyRuleUI(f.closed);
+            foreach(var f in profile.rules.ui.folds)
+                if(!ui.IsFolded(f.key))ApplyRuleUI(f.open);
+        }
+        static Quaternion RuleCameraRotation(object r){
+            var order=Read(r,"order") as string;
+            var q=Quaternion.identity;
+            foreach(char c in order??"XYZ")
+                q*=c=='X'?Quaternion.AngleAxis(-Scalar(r,"x")*Mathf.Rad2Deg,Vector3.right):
+                    c=='Y'?Quaternion.AngleAxis(-Scalar(r,"y")*Mathf.Rad2Deg,Vector3.up):Quaternion.AngleAxis(Scalar(r,"z")*Mathf.Rad2Deg,Vector3.forward);
+            return q;
+        }
+        void RuleElement(RuleTarget b){
+            if(!ui||string.IsNullOrEmpty(b.node))return;
+            if(Read(b.state,"textContent") is string s && s!=b.lastText){
+                RuleText(b.node,s);b.lastText=s;
+            }
+            if(Read(b.state,"hidden") is bool hide && hide!=b.lastHidden){
+                ui.SetSourceDisplay(b.node,hide,false);b.lastHidden=hide;
+            }
+            if(Read(b.state,"disabled") is bool disable && disable!=b.lastDisabled){
+                ui.FindControl(b.node)?.SetEnabled(!disable);b.lastDisabled=disable;
+            }
+        }
+        void RuleText(string key,string text){
+            if(string.IsNullOrEmpty(key)||!ui)return;
+            var container=ui.FindControl(key);
+            if(container==null)return;
+            var label=container as TextElement;
+            if(label==null){
+                label=container.Q<Label>("rule-text");
+                if(label==null){
+                    var first=container.Q<Label>();
+                    var n=new Label{name="rule-text",pickingMode=PickingMode.Ignore};
+                    foreach(var c in container.Children())c.style.display=DisplayStyle.None;
+                    var s=n.style;s.position=Position.Absolute;s.left=s.top=s.right=s.bottom=0;
+                    s.paddingLeft=s.paddingRight=s.paddingTop=s.paddingBottom=0;
+                    s.marginLeft=s.marginRight=s.marginTop=s.marginBottom=0;
+                    s.whiteSpace=WhiteSpace.Normal;s.unityTextAlign=TextAnchor.MiddleLeft;
+                    if(first!=null){s.unityFontDefinition=first.style.unityFontDefinition;s.fontSize=first.resolvedStyle.fontSize;s.color=first.resolvedStyle.color;}
+                    container.Add(n);label=n;
+                }
+            }
+            if(label.text!=text)label.text=text??"";
+        }
+        void ApplyRuleUI(PanelWidget[] list){
+            if(!ui||list==null)return;
+            foreach(var row in list){
+                var e=ui.FindControl(row.key);if(e==null)continue;
+                if(row.display){
+                    ui.SetSourceDisplay(row.key,!row.show,false);
+                    // SetSourceDisplay also respects a closed details/summary parent.
+                }
+                if(row.enable)e.SetEnabled(!row.disabled);
+                if(row.label)RuleText(row.key,row.text=="__tu_title__"?ruleTitle:row.text=="__tu_body__"?ruleDetail:row.text);
+                if(row.layout){
+                    var s=e.style;
+                    s.left=Length.Percent(100*row.x);s.top=Length.Percent(100*row.y);
+                    s.width=Length.Percent(100*row.w);s.height=Length.Percent(100*row.h);
+                }
+            }
+        }
+        object SetRuleMetrics(object[] args){
+            var panel=profile.rules.ui;
+            if(panel==null||args.Length==0||!(args[0] is object[] rows))return null;
+            bool dirty=false;
+            if(metricLabels==null||rows.Length!=metricLabels.Length){
+                metricLabels=new string[rows.Length];metricValues=new string[rows.Length];dirty=true;
+            }
+            foreach(var slot in panel.slots){
+                int i=slot.index;if(i<0||i>=rows.Length||!(rows[i] is object[] pair)||pair.Length<2)continue;
+                string label=Convert.ToString(pair[0],System.Globalization.CultureInfo.InvariantCulture);
+                string value=Convert.ToString(pair[1],System.Globalization.CultureInfo.InvariantCulture);
+                if(label!=metricLabels[i]){RuleText(slot.label,metricLabels[i]=label);dirty=true;}
+                if(value!=metricValues[i]){RuleText(slot.value,metricValues[i]=value);dirty=true;}
+            }
+            if(dirty){ruleLabel=string.Join("|",metricLabels);ruleValue=string.Join("|",metricValues);}
+            return null;
+        }
+        void StartPanelBindings(){
+            rulePaused=false;ruleHeld.Clear();lastHeld.Clear();
+            ruleVm.Set("isRunning",(Fn)(a=>running));
+            var panel=profile.rules.ui;if(panel==null)return;
+            pauseCode=string.IsNullOrEmpty(panel.pauseKey)?KeyCode.None:Parse(panel.pauseKey);
+            resetCode=string.IsNullOrEmpty(panel.resetKey)?KeyCode.None:Parse(panel.resetKey);
+            ApplyRuleUI(panel.active);
+            SyncRuleFolds();
+            SeedRuleMetrics(panel);
+            ruleVm.Set("announce",(Fn)(a=>{if(a.Length>0)RuleText(panel.message,ruleHint=a[0]?.ToString());return null;}));
+            ruleVm.Set("setHud",(Fn)SetRuleMetrics);
+        }
+        void SeedRuleMetrics(PanelBindings panel){
+            metricLabels=null;
+            foreach(var b in profile.rules.bindings)if(b.kind=="text"){b.lastText=null;b.lastDisabled=b.lastHidden=null;}
+            if(panel.slots?.Length>0){
+                int count=0;foreach(var slot in panel.slots)count=Math.Max(count,slot.index+1);
+                var initial=new object[count];
+                foreach(var slot in panel.slots)if(slot.index>=0&&slot.initialLabel!=null)
+                    initial[slot.index]=new object[]{slot.initialLabel,slot.initialValue};
+                SetRuleMetrics(new object[]{initial});
+            }
+            RuleText(panel.message,ruleHint=panel.initial);
+        }
+        object previewFn;
+        float previewElapsed;
+        bool panelPrepared;
+        readonly List<Action> panelEvents=new List<Action>();
+        void ClearPanelEvents(){
+            foreach(var unsubscribe in panelEvents)unsubscribe();
+            panelEvents.Clear();panelPrepared=false;previewFn=null;
+        }
+        void PrepareRulePanel(){
+            if(panelPrepared||!HasRules||profile.rules.ui==null||!ui)return;
+            panelPrepared=true;
+            var ids=new HashSet<string>(StringComparer.Ordinal);
+            foreach(var item in profile.rules.events??Array.Empty<RuleEvent>()){
+                if(item.type=="click"||string.IsNullOrEmpty(item.key)||!ids.Add(item.key))continue;
+                var el=ui.FindControl(item.key);if(el==null)continue;
+                string id=item.id;
+                EventCallback<PointerDownEvent> down=e=>{
+                    if(e.button!=0||!e.isPrimary||!running)return;
+                    bool handled=DispatchPanel(id,"pointerdown",e.pointerId,e.position,e.pointerType);
+                    if(e.pointerType=="mouse")handled|=DispatchPanel(id,"mousedown",e.pointerId,e.position,e.pointerType);
+                    if(handled&&!(el is Button))el.CapturePointer(e.pointerId);
+                };
+                EventCallback<PointerMoveEvent> move=e=>{
+                    if(!running||!e.isPrimary)return;
+                    DispatchPanel(id,"pointermove",e.pointerId,e.position,e.pointerType,e.deltaPosition,e.pressedButtons);
+                    if(e.pointerType=="mouse")DispatchPanel(id,"mousemove",e.pointerId,e.position,e.pointerType,e.deltaPosition,e.pressedButtons);
+                };
+                EventCallback<PointerUpEvent> up=e=>{
+                    if(!e.isPrimary)return;
+                    DispatchPanel(id,"pointerup",e.pointerId,e.position,e.pointerType);
+                    if(e.pointerType=="mouse")DispatchPanel(id,"mouseup",e.pointerId,e.position,e.pointerType);
+                    if(!(el is Button)&&el.HasPointerCapture(e.pointerId))el.ReleasePointer(e.pointerId);
+                };
+                EventCallback<PointerCancelEvent> cancel=e=>DispatchPanel(id,"pointercancel",e.pointerId,e.position,e.pointerType);
+                el.RegisterCallback(down,TrickleDown.TrickleDown);el.RegisterCallback(up,TrickleDown.TrickleDown);
+                el.RegisterCallback(cancel,TrickleDown.TrickleDown);
+                el.RegisterCallback(move,TrickleDown.TrickleDown);
+                panelEvents.Add(()=>{
+                    el.UnregisterCallback(down,TrickleDown.TrickleDown);el.UnregisterCallback(up,TrickleDown.TrickleDown);
+                    el.UnregisterCallback(cancel,TrickleDown.TrickleDown);
+                    el.UnregisterCallback(move,TrickleDown.TrickleDown);
+                });
+            }
+            if(profile.rules.preview&&!running&&!ended&&!rulePaused){
+                StartRules(true);
+                SeedRuleMetrics(profile.rules.ui);
+                previewFn=ruleVm.Get("preview");
+            }
+        }
+        bool DispatchPanel(string id,string type,int pointer,Vector2 pos,string pointerType,Vector2 delta=default(Vector2),int buttons=0){
+            if(!running||ruleVm==null||profile.rules.events==null)return false;
+            bool invoked=false;
+            foreach(var evt in profile.rules.events){
+                if(evt.id!=id||evt.type!=type)continue;
+                object callback=ruleVm.Get(evt.method);
+                if(callback==null)continue;
+                var data=new Dictionary<string,object>{
+                    {"type",type},{"pointerId",(double)pointer},{"button",0d},{"isPrimary",true},
+                    {"pointerType",pointerType},{"clientX",(double)pos.x},{"clientY",(double)pos.y},
+                    {"movementX",(double)delta.x},{"movementY",(double)delta.y},
+                    {"buttons",type=="pointerdown"||type=="mousedown"?1d:(double)buttons},
+                    {"preventDefault",(Fn)(a=>null)},{"stopPropagation",(Fn)(a=>null)}
+                };
+                ruleVm.Call(callback,data);invoked=true;
+            }
+            if(invoked)foreach(var b in profile.rules.bindings)RuleSync(b);
+            return invoked;
+        }
+        public void StepPreview(float dt){
+            if(!panelPrepared)PrepareRulePanel();
+            if(previewFn==null||ruleVm==null||running||ended||rulePaused||dt<=0)return;
+            try{
+                previewElapsed+=dt;
+                if(previewElapsed<profile.rules.previewInterval)return;
+                dt=previewElapsed;previewElapsed=0;
+                if(profile.rules.previewDelta>0)dt=Mathf.Min(dt,(float)profile.rules.previewDelta);
+                ruleVm.Call(previewFn,Math.Round((double)dt,7));
+                foreach(var b in profile.rules.bindings)if(b.kind!="text")RuleSync(b);
+            }catch(Exception e){previewFn=null;Debug.LogException(e,this);}
+        }
+        void BindRuleEvents(){
+            previewElapsed=0;previewFn=null;
+            ruleUp=ruleVm.Get("keyup");
+            ruleMove=ruleVm.Get("pointermove")??ruleVm.Get("mousemove");
+            rulePress=ruleVm.Get("pointerdown")??ruleVm.Get("mousedown");
+            ruleRelease=ruleVm.Get("pointerup")??ruleVm.Get("mouseup");
+            ruleGraphics=ruleVm.Get("graphics");
+            stageShadows=ruleGraphics==null?Array.Empty<NativeShadowMap>():FindObjectsOfType<NativeShadowMap>(true);
+        }
+        // Coordinates are CSS-style panel pixels with the origin at top left.
+        // Keep the same pointer captured while updates consume its state.
+        public void StepRulePointer(string type,string pointerType,int pointerId,Vector2 position){
+            if(!running||ruleVm==null)return;
+            bool down=type=="pointerdown",move=type=="pointermove",cancel=type=="pointercancel";
+            if(down){
+                if(dragging)return;
+                dragging=true;rulePointerType=pointerType;rulePointerId=pointerId;rulePointerPosition=position;
+            }else if(!dragging||pointerId!=rulePointerId||pointerType!=rulePointerType||!move&&!cancel&&type!="pointerup")return;
+            var delta=position-rulePointerPosition;
+            rulePointerPosition=position;
+            if(!down&&!move)dragging=false;
+            var handler=down?rulePress:move?ruleMove:cancel?ruleVm.Get("pointercancel")??ruleVm.Get("cancelInput"):ruleRelease;
+            if(handler==null)return;
+            ruleVm.Call(handler,new Dictionary<string,object>{
+                {"type",type},{"pointerId",(double)pointerId},{"pointerType",pointerType},{"isPrimary",true},
+                {"button",move?-1d:0d},{"buttons",dragging?1d:0d},
+                {"clientX",(double)position.x},{"clientY",(double)position.y},
+                {"movementX",(double)delta.x},{"movementY",(double)delta.y}
+            });
+        }
+        void RuleDrag(float x,float y){
+            // Public Drag represents a complete synthetic mouse gesture.
+            if(dragging)return;
+            var delta=new Vector2(x,y);
+            StepRulePointer("pointerdown","mouse",1,Vector2.zero);
+            StepRulePointer("pointermove","mouse",1,delta);
+            StepRulePointer("pointerup","mouse",1,delta);
+            foreach(var b in profile.rules.bindings)if(b.kind=="camera")RuleSync(b);
+        }
+        void OnApplicationFocus(bool focus){
+            if(focus||!HasRules)return;
+            if(dragging)StepRulePointer("pointercancel",rulePointerType,rulePointerId,rulePointerPosition);
+            if(running&&profile.rules.ui?.pauseOnBlur==true)HandleRuleControl(profile.rules.ui.pause);
+        }
+        void OnApplicationPause(bool paused){
+            if(paused)OnApplicationFocus(false);
+        }
+        void SampleRulePointer(string kind,int id,Vector2 screen,bool down,bool released,bool canceled){
+            if(!dragging&&(!down||ui.OverControl(screen)||viewport&&!viewport.TryPointer(screen,out _)))return;
+            if(dragging&&(rulePointerType!=kind||id!=rulePointerId))return;
+            var position=new Vector2(screen.x,Screen.height-screen.y);
+            var panel=ui.MainCanvas?.panel;
+            if(panel!=null)position=RuntimePanelUtils.ScreenToPanel(panel,position);
+            if(!dragging)StepRulePointer("pointerdown",kind,id,position);
+            if(!canceled&&position!=rulePointerPosition)StepRulePointer("pointermove",kind,id,position);
+            if(released||canceled)StepRulePointer(canceled?"pointercancel":"pointerup",kind,id,position);
+        }
+        bool PollRuleTouch(){
+            bool seen=false,active=false;
+#if ENABLE_INPUT_SYSTEM && !ENABLE_LEGACY_INPUT_MANAGER
+            var device=UnityEngine.InputSystem.Touchscreen.current;
+            if(device!=null)foreach(var touch in device.touches){
+                bool down=touch.press.wasPressedThisFrame,up=touch.press.wasReleasedThisFrame;
+                bool cancel=touch.phase.ReadValue()==UnityEngine.InputSystem.TouchPhase.Canceled;
+                if(!down&&!up&&!cancel&&!touch.press.isPressed)continue;
+                int id=touch.touchId.ReadValue();
+                seen=true;
+                SampleRulePointer("touch",id,touch.position.ReadValue(),down,up,cancel);
+                active|=dragging&&rulePointerId==id;
+            }
+#else
+            for(int i=0;i<Input.touchCount;i++){
+                var touch=Input.GetTouch(i);
+                seen=true;
+                SampleRulePointer("touch",touch.fingerId,touch.position,touch.phase==UnityEngine.TouchPhase.Began,
+                    touch.phase==UnityEngine.TouchPhase.Ended,touch.phase==UnityEngine.TouchPhase.Canceled);
+                active|=dragging&&rulePointerId==touch.fingerId;
+            }
+#endif
+            if(dragging&&rulePointerType=="touch"&&!active){
+                StepRulePointer("pointercancel","touch",rulePointerId,rulePointerPosition);
+                return true;
+            }
+            return seen;
+        }
+        bool HandleRuleControl(string id){
+            var cfg=profile?.rules?.ui;
+            if(cfg==null||string.IsNullOrEmpty(id))return false;
+            if(id==cfg.reset){Restart();return true;}
+            if(id==profile.start&&previewFn!=null&&!running&&!rulePaused&&!ended){
+                previewFn=null;running=true;dragging=false;
+                EnableRulePanel();
+                return true;
+            }
+            if((id==cfg.pause&&(running||rulePaused))||(rulePaused&&id==profile.start)){
+                if(!rulePaused && ruleVm.Get("cancelInput") is object cancel)ruleVm.Call(cancel);
+                rulePaused=!rulePaused;running=!rulePaused;
+                dragging=false;ruleHeld.Clear();
+                ApplyRuleUI(rulePaused?cfg.paused:cfg.active);
+                SyncRuleFolds();
+                if(!rulePaused)foreach(var b in profile.rules.bindings)if(b.kind=="text"){
+                    b.lastHidden=b.lastDisabled=null;RuleElement(b);
+                }
+                return true;
+            }
+            return DispatchPanel(id,"click",0,Vector2.zero,"mouse");
+        }
+        public bool RuleShortcut(KeyCode key){
+            if(key==KeyCode.None||profile?.rules?.ui==null)return false;
+            if(running&&key==resetCode){Restart();return true;}
+            return key==pauseCode&&HandleRuleControl(profile.rules.ui.pause);
+        }
+        bool RulePanelInput(){
+            if(profile.rules.ui==null)return false;
+            if(resetCode!=KeyCode.None&&NativeSceneInput.Down(resetCode)&&RuleShortcut(resetCode))return true;
+            if(pauseCode!=KeyCode.None&&NativeSceneInput.Down(pauseCode)&&RuleShortcut(pauseCode))return true;
+            if(!running||ruleMove==null&&rulePress==null&&ruleRelease==null)return false;
+            // Legacy input can synthesize mouse clicks from the first touch.
+            if((!dragging||rulePointerType=="touch")&&PollRuleTouch())return false;
+            bool down=NativeOrbitControls.MouseDown(0);
+            if(down||dragging)SampleRulePointer("mouse",1,NativeSceneInput.Pointer(),down,!NativeOrbitControls.MouseHeld(0),false);
+            return false;
+        }
+    }
+}

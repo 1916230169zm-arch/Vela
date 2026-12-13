@@ -1,0 +1,441 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.UIElements;
+using static __NAMESPACE__.NativeRuleVM;
+
+namespace __NAMESPACE__ {
+    public sealed partial class NativeRestartCamera {
+        [Serializable] public class RuleController {
+            public Program program;
+            public RuleTarget[] bindings;
+            public RuleEvent[] events;
+            public bool preview;
+            public float maxDelta,previewDelta,previewInterval;
+            public RuleField[] fields;
+            public TimeBar progress;
+            public string again,againKey,panel,overlay;
+            public Outcome win,loss,winTall,lossTall;
+            public float environment,background;
+            public float[] backdrop;
+            public RuleFlex flex;
+            public PanelBindings ui;
+        }
+        [Serializable] public class RuleEvent {
+            public string key,id,type,method;
+        }
+        [Serializable] public class RuleFlex {
+            public string host,line,chars;
+            public float[] widths;
+            public FlexSample[] samples;
+        }
+        [Serializable] public class FlexSample {
+            public float extent,height;
+            public Box[] boxes;
+        }
+        [Serializable] public class RuleTarget {
+            public string node,key,kind,property;
+            public int size;
+            public bool isClock;
+            public Transform target;
+            [NonSerialized] public object state;
+            [NonSerialized] public Light light;
+            [NonSerialized] public NativeShadowMap shadow;
+            [NonSerialized] public Renderer surface;
+            [NonSerialized] public MeshFilter filter;
+            [NonSerialized] public Mesh mesh,original;
+            [NonSerialized] public MeshTopology topology;
+            [NonSerialized] public Vector3[] vertices;
+            [NonSerialized] public int[] indices;
+            [NonSerialized] public Transform[] instances;
+            [NonSerialized] public NativeInstanceClock clock;
+            [NonSerialized] public float uniformValue;
+            [NonSerialized] public string lastText;
+            [NonSerialized] public bool? lastHidden,lastDisabled;
+        }
+        [Serializable] public class RuleField {
+            public string key,owner;
+            public float font,x,y,w,h;
+            public bool bold,right;
+            public float[] color;
+            [NonSerialized] public TextElement text;
+        }
+        public string ruleLabel,ruleValue,ruleHint,ruleTitle,ruleDetail;
+        public float ruleProgress;
+        bool HasRules=>profile?.rules?.program?.nodes?.Length>0;
+        NativeRuleVM ruleVm;
+        object ruleUpdate,ruleDown;
+        double ruleTime;
+        const string EnvironmentDelta="_EnvironmentDelta___IMPORT_ID__",BackgroundDelta="_BackgroundDelta___IMPORT_ID__";
+        FlexSample previousFlex;
+        readonly HashSet<string> ruleHeld=new HashSet<string>(StringComparer.Ordinal);
+        static float Scalar(object d,string k,float fallback=0)=>Read(d,k) is double x?(float)x:fallback;
+        static Vector3 RuleVector(object d)=>new Vector3(Scalar(d,"x"),Scalar(d,"y"),-Scalar(d,"z"));
+        static Color RuleColor(object d)=>new Color(Scalar(d,"r"),Scalar(d,"g"),Scalar(d,"b"));
+        static Quaternion RuleRotation(object d)=>Quaternion.AngleAxis(-Scalar(d,"x")*Mathf.Rad2Deg,Vector3.right)*
+            Quaternion.AngleAxis(-Scalar(d,"y")*Mathf.Rad2Deg,Vector3.up)*Quaternion.AngleAxis(Scalar(d,"z")*Mathf.Rad2Deg,Vector3.forward);
+        static Vector3 RuleScale(object d)=>new Vector3(Scalar(d,"x",1),Scalar(d,"y",1),Scalar(d,"z",1));
+        static float Arg(object[] args,int k)=>k<args.Length&&args[k] is double x?(float)x:0;
+
+#if UNITY_EDITOR
+        void BindRules(Dictionary<string,Transform> map){
+            if(!HasRules)return;
+            foreach(var b in profile.rules.bindings)if(!string.IsNullOrEmpty(b.node))map.TryGetValue(b.node,out b.target);
+        }
+#endif
+        void ReleaseRules(){
+            ruleVm=null;ruleUpdate=ruleDown=null;
+            if(!HasRules)return;
+            Shader.SetGlobalFloat(EnvironmentDelta,0);
+            Shader.SetGlobalFloat(BackgroundDelta,0);
+            previousFlex=null;
+            foreach(var b in profile.rules.bindings){
+                b.state=null;
+                if(b.mesh){if(b.filter)b.filter.sharedMesh=b.original;Destroy(b.mesh);b.mesh=null;}
+                if(b.instances!=null)foreach(var tr in b.instances)if(tr)Destroy(tr.gameObject);
+                b.instances=null;
+            }
+        }
+        void StartRules(bool preview=false){
+            ReleaseRules();
+            var cfg=profile.rules;
+            ended=won=false;ruleTime=0;ruleTitle=ruleDetail="";
+            ruleVm=new NativeRuleVM(cfg.program);
+            ruleVm.Set("keys",new Dictionary<string,object>{{"has",(Fn)(a=>a.Length>0&&a[0] is string s&&ruleHeld.Contains(s))}});
+            ruleVm.Set("hud",(Fn)RuleHud);
+            ruleVm.Set("finish",(Fn)RuleFinish);
+            // Context aliases are resolved at Init. Defer panel updates during
+            // preview without losing the references held by game callbacks.
+            ruleVm.Set("isRunning",(Fn)(a=>running));
+            ruleVm.Set("setHud",(Fn)(a=>running?SetRuleMetrics(a):null));
+            ruleVm.Set("announce",(Fn)(a=>{
+                if(running&&cfg.ui!=null&&a.Length>0)RuleText(cfg.ui.message,ruleHint=a[0]?.ToString());
+                return null;
+            }));
+            foreach(var b in cfg.bindings){
+                var d=b.state=ruleVm.Get(b.key);
+                if(b.kind=="camera"){
+                    Write(d,"lookAt",(Fn)(a=>{Write(d,"#focus",a.Length==1?RuleVector(a[0]):new Vector3(Arg(a,0),Arg(a,1),-Arg(a,2)));return null;}));
+                }
+                if(b.kind=="transform"){
+                    Write(d,"matrix",d);
+                    Write(d,"updateMatrix",(Fn)(a=>null));
+                    if(b.target&&Scalar(d,"capacity")>0&&b.target.TryGetComponent(out MeshRenderer prototype)&&
+                       !prototype.enabled&&b.target.TryGetComponent(out MeshFilter model)){
+                        b.instances=new Transform[Mathf.Clamp((int)Scalar(d,"capacity"),0,4096)];
+                        Write(d,"setMatrixAt",(Fn)(a=>{
+                            int index=(int)Arg(a,0);
+                            if(index<0||index>=b.instances.Length||a.Length<2)return null;
+                            var instance=b.instances[index];
+                            if(!instance){
+                                var obj=new GameObject("Instance "+index);
+                                instance=b.instances[index]=obj.transform;instance.SetParent(b.target,false);
+                                obj.AddComponent<MeshFilter>().sharedMesh=model.sharedMesh;
+                                var mr=obj.AddComponent<MeshRenderer>();mr.sharedMaterials=prototype.sharedMaterials;
+                                mr.shadowCastingMode=UnityEngine.Rendering.ShadowCastingMode.Off;
+                            }
+                            ApplyRulePose(instance,a[1]);return null;
+                        }));
+                    }
+                }
+                if(b.target){
+                    if(b.kind=="light"){
+                        b.light=b.target.GetComponent<Light>();
+                        if(b.light&&b.light.type==LightType.Directional){
+                            b.shadow=Array.Find(FindObjectsOfType<NativeShadowMap>(),x=>x.source==b.light&&x.cacheDirectional);
+                            if(b.shadow)b.shadow.RequestRefresh();
+                        }
+                    }
+                    if(b.kind=="material"||b.kind=="uniform"){
+                        b.surface=b.target.GetComponent<Renderer>();
+                        b.uniformValue=float.NaN;
+                        if(b.kind=="uniform"&&(b.isClock||Read(d,"clock") is bool clock&&clock))
+                            b.clock=b.target.GetComponent<NativeInstanceClock>();
+                    }
+                    if(b.kind=="attribute"&&b.target.TryGetComponent(out b.filter)&&b.filter.sharedMesh&&
+                        b.filter.sharedMesh.subMeshCount==1&&Scalar(d,"itemSize")==3){
+                        b.topology=b.filter.sharedMesh.GetTopology(0);
+                        if(b.topology!=MeshTopology.Points&&b.topology!=MeshTopology.LineStrip&&b.topology!=MeshTopology.Lines)continue;
+                        b.original=b.filter.sharedMesh;b.mesh=b.filter.mesh;b.mesh.MarkDynamic();
+                        b.vertices=b.mesh.vertices;b.indices=b.mesh.GetIndices(0);
+                        Write(d,"setXYZ",(Fn)(a=>{
+                            int start=(int)Arg(a,0)*3;
+                            var buffer=Read(d,"array");
+                            if(buffer is float[] data&&start>=0&&start+2<data.Length&&a.Length>=4){
+                                data[start]=Arg(a,1);data[start+1]=Arg(a,2);data[start+2]=Arg(a,3);
+                            }else if(buffer is object[] v&&start>=0&&start+2<v.Length&&a.Length>=4){
+                                v[start]=a[1];v[start+1]=a[2];v[start+2]=a[3];
+                            }
+                            return d;
+                        }));
+                    }
+                }
+            }
+            foreach(var b in cfg.bindings)if(b.kind=="geometry"&&b.target){
+                var attr=Array.Find(cfg.bindings,x=>x.target==b.target&&x.mesh);
+                if(attr==null)continue;
+                var range=Read(b.state,"drawRange");
+                Write(b.state,"setDrawRange",(Fn)(a=>{
+                    Write(range,"start",(double)Arg(a,0));
+                    Write(range,"count",(double)Arg(a,1));
+                    return null;
+                }));
+                b.filter=attr.filter;b.indices=attr.indices;b.topology=attr.topology;
+                SyncDrawRange(b);
+            }
+            ruleVm.Init();
+            BindRuleEvents();
+            ruleUpdate=ruleVm.Get("update");ruleDown=ruleVm.Get("keydown");
+            if(!preview)EnableRulePanel();
+        }
+        static void SyncDrawRange(RuleTarget b){
+            if(!b.filter||!b.filter.sharedMesh||b.indices==null)return;
+            var range=Read(b.state,"drawRange");
+            int first=(int)Mathf.Clamp(Scalar(range,"start"),0,b.indices.Length);
+            int count=(int)Mathf.Clamp(Scalar(range,"count",b.indices.Length),0,b.indices.Length-first);
+            if(b.topology==MeshTopology.Lines)count-=count%2;
+            if(b.topology==MeshTopology.LineStrip&&count<2)count=0;
+            var mesh=b.filter.sharedMesh;
+            if(count==mesh.GetIndexCount(0)&&first==Scalar(b.state,"#first"))return;
+            mesh.SetIndices(b.indices,first,count,b.topology,0,false);
+            Write(b.state,"#first",(double)first);
+        }
+        void EnableRulePanel(){
+            var cfg=profile.rules;
+            StartPanelBindings();
+            foreach(var field in cfg.fields){
+                var el=string.IsNullOrEmpty(field.key)?null:ui.FindControl(field.key);
+                if(el==null||field.text!=null)continue;
+                field.text=el as TextElement;
+                if(field.text==null){
+                    var label=new Label{name="native-rule-label",pickingMode=PickingMode.Ignore};
+                    foreach(var child in el.Children()){
+                        child.style.display=DisplayStyle.None;
+                        if(child is TextElement)label.style.unityFontDefinition=child.style.unityFontDefinition;
+                    }
+                    var s=label.style;s.position=Position.Absolute;s.left=s.top=s.right=s.bottom=0;
+                    el.Add(label);field.text=label;
+                }
+                var style=field.text.style;style.fontSize=field.font;
+                style.whiteSpace=WhiteSpace.Normal;style.color=ColorOf(field.color,Color.white);
+                style.unityTextAlign=field.right?TextAnchor.MiddleRight:TextAnchor.MiddleLeft;
+                style.marginLeft=style.marginRight=style.marginTop=style.marginBottom=0;
+                style.paddingLeft=style.paddingRight=style.paddingTop=style.paddingBottom=0;
+                var font=field.text.style.unityFontDefinition.value.fontAsset;
+                if(field.bold)style.unityFontStyleAndWeight=font&&font.faceInfo.styleName.IndexOf("bold",StringComparison.OrdinalIgnoreCase)>=0?FontStyle.Normal:FontStyle.Bold;
+            }
+            CreateProgress(cfg.progress);
+            if(cfg.ui==null)StepRules(0,Array.Empty<string>(),Array.Empty<string>());
+            else foreach(var b in cfg.bindings)RuleSync(b);
+        }
+        object RuleHud(object[] args){
+            if(args.Length==0)return null;
+            var d=args[0];
+            var lastValue=ruleValue;float old=ruleProgress;
+            ruleLabel=Read(d,"label") as string;ruleValue=Read(d,"value") as string;ruleHint=Read(d,"hint") as string;
+            ruleProgress=Mathf.Clamp01(Scalar(d,"progress"));
+            if(timeFill!=null&&(previousFlex==null||Mathf.RoundToInt(old*100)!=Mathf.RoundToInt(ruleProgress*100)))
+                timeFill.style.width=Length.Percent(Mathf.Round(ruleProgress*100));
+            var fields=profile.rules.fields;
+            for(int i=0;i<fields.Length&&i<3;i++){
+                var label=fields[i].text;
+                var message=i==0?ruleLabel:i==1?ruleValue:ruleHint;
+                if(label!=null&&label.text!=message)label.text=message;
+            }
+            if(lastValue!=ruleValue||previousFlex==null)LayoutRuleFields();
+            return null;
+        }
+        static void SetPixels(VisualElement el,Box b){
+            if(el==null||b==null)return;
+            var s=el.style;s.left=b.x;s.top=b.y;s.width=b.w;s.height=b.h;
+        }
+        void LayoutRuleFields(){
+            var f=profile.rules.flex;
+            var fields=profile.rules.fields;
+            if(!ui||!ui.Document||ui.Document.rootVisualElement==null||!(f?.samples?.Length>0)||
+               fields?.Length!=3||string.IsNullOrEmpty(ruleValue)||string.IsNullOrEmpty(f.host))return;
+            var host=ui.FindControl(f.host);
+            if(host==null||host.panel==null)return;
+            float width=0;
+            foreach(char c in ruleValue){
+                var i=f.chars.IndexOf(c);
+                width+=i>=0?f.widths[i]:fields[1].font;
+            }
+            FlexSample sample=null;
+            foreach(var x in f.samples)if(sample==null||Mathf.Abs(width-x.extent)<Mathf.Abs(width-sample.extent))sample=x;
+            if(sample==previousFlex)return;
+            previousFlex=sample;
+            var boxes=sample.boxes;
+            host.style.height=sample.height;
+            SetPixels(ui.FindControl(f.line),boxes[0]);
+            for(int i=0;i<3;i++)if(!string.IsNullOrEmpty(fields[i].key))SetPixels(ui.FindControl(fields[i].key),boxes[i==2?4:i+1]);
+            SetPixels(timeFill?.parent,boxes[3]);
+        }
+        object RuleFinish(object[] a){
+            if(profile.rules.ui!=null&&a.Length==2){
+                ended=true;running=false;rulePaused=false;
+                ruleTitle=a[0] as string;ruleDetail=a[1] as string;
+                ApplyRuleUI(profile.rules.ui.finish);FitRulePanel();
+                return null;
+            }
+            if(a.Length<3)return null;
+            ended=true;running=false;won=a[0] is bool success&&success;
+            ruleTitle=a[1] as string;ruleDetail=a[2] as string;
+            var c=profile.rules;var outcome=won?c.win:c.loss;
+            var tall=won?c.winTall:c.lossTall;
+            if(tall?.labels?.Length>0&&ruleDetail!=null&&outcome?.labels!=null){
+                var detail=Array.Find(outcome.labels,b=>b.text=="__detail__");
+                if(detail!=null){
+                    float advance=0;
+                    foreach(char x in ruleDetail)advance+=x>255?detail.font:detail.font*.55f;
+                    if(advance>detail.w*outcome.w*(ui.FindControl(c.overlay)?.parent?.layout.width??Screen.width))outcome=tall;
+                }
+            }
+            RenderPanel(outcome,c.overlay,c.panel,c.againKey);
+            if(results!=null){
+                var layer=ui.FindControl(c.overlay);
+                var panel=ui.FindControl(c.panel);
+                // DOM rects include the border. UI Toolkit absolute positions are relative to its inside.
+                if(panel!=null){
+                    var r=panel.resolvedStyle;
+                    results.style.top=-r.borderTopWidth;results.style.left=-r.borderLeftWidth;
+                    results.style.bottom=-r.borderBottomWidth;results.style.right=-r.borderRightWidth;
+                }
+                if(layer!=null&&QualitySettings.activeColorSpace==ColorSpace.Linear){
+                    // CSS composites translucent panels in display space.
+                    var bg=ColorOf(c.backdrop,Color.clear);
+                    if(bg.a>0&&bg.a<1){bg.a=1-Mathf.Pow(1-bg.a,1.8f);layer.style.backgroundColor=bg;}
+                }
+            }
+            if(results!=null)foreach(var box in outcome.labels)
+                TextBox(box,box.text=="__title__"?ruleTitle:box.text=="__detail__"?ruleDetail:box.text);
+            return null;
+        }
+        static void ApplyRulePose(Transform tr,object d){
+            tr.localPosition=RuleVector(Read(d,"position"));
+            tr.localRotation=RuleCameraRotation(Read(d,"rotation"));
+            tr.localScale=RuleScale(Read(d,"scale"));
+        }
+        static readonly int RuleEmissionId=Shader.PropertyToID("_Emission");
+        static readonly int RuleTintId=Shader.PropertyToID("_Tint");
+        static bool WriteVectorIfChanged(MaterialPropertyBlock block,int id,Vector4 value){
+            if(block.HasVector(id)&&block.GetVector(id).Equals(value))return false;
+            block.SetVector(id,value);
+            return true;
+        }
+        void RuleSync(RuleTarget b){
+            var d=b.state;
+            if(b.kind=="text"){RuleElement(b);return;}
+            if(b.kind=="geometry"){SyncDrawRange(b);return;}
+            if(b.kind=="uniform"&&b.surface){
+                var prop=string.IsNullOrEmpty(b.property)?Read(d,"property") as string:b.property;
+                if(b.size>1&&!string.IsNullOrEmpty(prop)){
+                    var source=Read(d,"value");
+                    var value=Read(source,"r") is double?
+                        new Vector4(Scalar(source,"r"),Scalar(source,"g"),Scalar(source,"b"),1):
+                        new Vector4(Scalar(source,"x"),Scalar(source,"y"),Scalar(source,"z"),Scalar(source,"w"));
+                    if(properties==null)properties=new MaterialPropertyBlock();
+                    b.surface.GetPropertyBlock(properties);
+                    if(WriteVectorIfChanged(properties,Shader.PropertyToID(prop),value))b.surface.SetPropertyBlock(properties);
+                    return;
+                }
+                float v=Scalar(d,"value");
+                if(v==b.uniformValue)return;
+                b.uniformValue=v;
+                if(b.clock){b.clock.paused=true;b.clock.Apply(v);}
+                else if(!string.IsNullOrEmpty(prop)){
+                    if(properties==null)properties=new MaterialPropertyBlock();
+                    b.surface.GetPropertyBlock(properties);
+                    properties.SetFloat(prop,v);b.surface.SetPropertyBlock(properties);
+                }
+                return;
+            }
+            if(b.kind=="scene"){
+                var cfg=profile.rules;
+                if(cfg.environment>0)Shader.SetGlobalFloat(EnvironmentDelta,Scalar(d,"environmentIntensity",cfg.environment)/cfg.environment-1);
+                if(cfg.background>0&&Read(Read(d,"background"),"isTexture") is bool textured&&textured)
+                    Shader.SetGlobalFloat(BackgroundDelta,Scalar(d,"backgroundIntensity",cfg.background)/cfg.background-1);
+                var bg=Read(d,"background");
+                if(Read(bg,"r") is double)NativePipeline.SetBackground(eye,RuleColor(bg).gamma);
+                var fog=Read(d,"fog");if(fog==null)return;
+                RenderSettings.fogDensity=Scalar(fog,"density",RenderSettings.fogDensity);
+                RenderSettings.fogColor=RuleColor(Read(fog,"color")).gamma;
+                return;
+            }
+            if(!b.target)return;
+            if(b.kind=="attribute"&&b.mesh&&Read(d,"needsUpdate") is bool dirty&&dirty&&Read(d,"array") is Array data){
+                if(data is float[] numbers){
+                    for(int i=0,k=0;i<b.vertices.Length&&k+2<numbers.Length;i++,k+=3)
+                        b.vertices[i]=new Vector3(numbers[k],numbers[k+1],-numbers[k+2]);
+                }else if(data is object[] vertices){
+                    for(int i=0,k=0;i<b.vertices.Length&&k+2<vertices.Length;i++,k+=3)
+                        b.vertices[i]=new Vector3((float)(double)vertices[k],(float)(double)vertices[k+1],-(float)(double)vertices[k+2]);
+                }
+                b.mesh.vertices=b.vertices;b.mesh.RecalculateBounds();Write(d,"needsUpdate",false);
+            }else if(b.kind=="material"&&b.surface){
+                if(properties==null)properties=new MaterialPropertyBlock();
+                b.surface.GetPropertyBlock(properties);
+                bool changed=false;
+                if(Read(d,"emissive") is object glow){
+                    Color c=RuleColor(glow)*Scalar(d,"emissiveIntensity",1);
+                    changed|=WriteVectorIfChanged(properties,RuleEmissionId,new Vector4(c.r,c.g,c.b,1));
+                }
+                if(Read(d,"color") is object tint){
+                    Color c=RuleColor(tint);
+                    changed|=WriteVectorIfChanged(properties,RuleTintId,new Vector4(c.r,c.g,c.b,Scalar(d,"opacity",1)));
+                }
+                if(changed)b.surface.SetPropertyBlock(properties);
+            }else if(b.kind=="transform"||b.kind=="camera"||b.kind=="light"){
+                var tr=b.target;
+                if(Read(d,"visible") is bool show&&tr.gameObject.activeSelf!=show)tr.gameObject.SetActive(show);
+                if(b.kind=="transform")ApplyRulePose(tr,d);
+                else{
+                    tr.localPosition=RuleVector(Read(d,"position"));
+                    if(b.kind=="camera"){
+                        eye.fieldOfView=Scalar(d,"fov",eye.fieldOfView);
+                        if(Read(d,"#focus") is Vector3 focus)tr.LookAt(focus);
+                        else if(Read(d,"rotation") is object r)tr.localRotation=RuleCameraRotation(r);
+                    }else if(b.light){
+                        b.light.color=RuleColor(Read(d,"color")).gamma;
+                        b.light.intensity=NativeControlEffects.LightIntensity(b.light,Scalar(d,"intensity"),Scalar(d,"decay"));
+                        if(Read(d,"target") is object aim)tr.LookAt(RuleVector(Read(aim,"position")));
+                        var shadow=Read(d,"shadow");
+                        if(b.shadow&&Read(shadow,"needsUpdate") is bool refresh&&refresh){
+                            b.shadow.RequestRefresh();Write(shadow,"needsUpdate",false);
+                        }
+                    }
+                }
+            }
+        }
+        public void StepRules(float dt,string[] held,string[] down){
+            if(!running||ruleVm==null)return;
+            try{
+                if(ruleUp!=null){lastHeld.Clear();lastHeld.UnionWith(ruleHeld);}
+                ruleHeld.Clear();
+                foreach(var k in profile.keys){
+                    bool shift=string.Equals(k.code,"Shift",StringComparison.OrdinalIgnoreCase);
+                    bool enter=string.Equals(k.code,"Enter",StringComparison.OrdinalIgnoreCase);
+                    if(held==null?NativeSceneInput.Held(k.key)||(shift&&NativeSceneInput.Held(KeyCode.RightShift))||(enter&&NativeSceneInput.Held(KeyCode.KeypadEnter)):
+                        Array.IndexOf(held,k.source)>=0||Array.IndexOf(held,k.code)>=0||Array.IndexOf(held,k.key.ToString())>=0)ruleHeld.Add(k.source);
+                    if(down==null?NativeSceneInput.Down(k.key)||(shift&&NativeSceneInput.Down(KeyCode.RightShift))||(enter&&NativeSceneInput.Down(KeyCode.KeypadEnter)):
+                        Array.IndexOf(down,k.source)>=0||Array.IndexOf(down,k.code)>=0||Array.IndexOf(down,k.key.ToString())>=0)ruleVm.Call(ruleDown,k.source,null);
+                }
+                if(ruleUp!=null)foreach(var name in lastHeld)if(!ruleHeld.Contains(name))ruleVm.Call(ruleUp,name,null);
+                // Preserve a source loop's single capped integration step. A
+                // split step changes inertia, animation and threshold timing.
+                var cap=profile.rules.maxDelta;
+                double seconds=Math.Round(Math.Min(cap>0?cap:.18,Math.Max(0,dt)),7);
+                int count=cap>0?1:Math.Max(1,(int)Math.Ceiling(seconds/.034));
+                for(int i=0;i<count&&running;i++){
+                    ruleTime+=seconds/count;
+                    ruleVm.Call(ruleUpdate,seconds/count,ruleTime);
+                }
+                foreach(var b in profile.rules.bindings)RuleSync(b);
+                if(Read(ruleGraphics,"#requestShadow") is bool dirtyShadow&&dirtyShadow){
+                    foreach(var target in stageShadows)if(target)target.RequestRefresh();
+                    Write(ruleGraphics,"#requestShadow",false);
+                }
+            }catch(Exception e){running=false;Debug.LogException(e,this);}
+        }
+    }
+}

@@ -1,0 +1,142 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+namespace __NAMESPACE__
+{
+    [Serializable] public sealed class NativeWalkProfile {
+        [Serializable] public sealed class Limb {
+            public string node;
+            public Transform joint;
+            public Quaternion[] frames;
+            [NonSerialized] public Quaternion rest;
+        }
+        public string node,marker;
+        public Transform actor,indicator;
+        public Vector3 origin,zero,follow;
+        public Vector2Int[] cells;
+        public float pitch,speed,response,turn,heading,step;
+        public Limb[] limbs;
+    }
+
+    // The walkable lattice comes from the source application's pick results.
+    // Do all graph searches on input only, and keep the per-frame path allocation-free.
+    [DefaultExecutionOrder(450)]
+    public sealed class NativePointNavigation : MonoBehaviour
+    {
+        public NativeWalkProfile profile;
+        public NativeOrbitControls orbit;
+        readonly HashSet<Vector2Int> allowed=new HashSet<Vector2Int>();
+        readonly List<Vector3> route=new List<Vector3>();
+        Vector3 focus;
+        float phase,age;
+        bool moving;
+        int index;
+        public bool Walking=>index<route.Count;
+        public Vector3 Destination=>route.Count>0?route[route.Count-1]:profile.actor.position;
+        void Start(){
+            if(profile==null||!profile.actor||!orbit||profile.cells==null||profile.pitch<=0){enabled=false;return;}
+            foreach(var c in profile.cells)allowed.Add(c);
+            foreach(var limb in profile.limbs)if(limb.joint)limb.rest=limb.joint.localRotation;
+            focus=orbit.settings.target;
+            if(profile.indicator)profile.indicator.gameObject.SetActive(false);
+        }
+        Vector3 World(Vector2Int c)=>profile.zero+new Vector3(c.x,0,c.y)*profile.pitch;
+        Vector2Int Nearest(Vector3 p){
+            var best=profile.cells[0];float distance=float.PositiveInfinity;
+            foreach(var c in profile.cells){
+                float d=(World(c)-p).sqrMagnitude;
+                if(d<distance){distance=d;best=c;}
+            }
+            return best;
+        }
+        bool Clear(Vector2Int a,Vector2Int b){
+            int count=Mathf.CeilToInt(Vector2Int.Distance(a,b)*3);
+            Vector2Int last=a;
+            for(int i=1;i<=count;i++){
+                var cell=Vector2Int.RoundToInt(Vector2.Lerp((Vector2)a,(Vector2)b,(float)i/count));
+                if(!allowed.Contains(cell)||!Edge(last,cell))return false;
+                last=cell;
+            }
+            return true;
+        }
+        bool Edge(Vector2Int a,Vector2Int b)=>a.x==b.x||a.y==b.y||
+            (allowed.Contains(new Vector2Int(a.x,b.y))&&allowed.Contains(new Vector2Int(b.x,a.y)));
+        public bool PickViewport(Vector2 uv){
+            var ray=GetComponent<Camera>().ViewportPointToRay(uv);
+            var ground=new Plane(Vector3.up,profile.origin);
+            return ground.Raycast(ray,out float distance)&&MoveTo(ray.GetPoint(distance));
+        }
+        public void StopWalking(){
+            route.Clear();index=0;ResetPose();
+            if(profile.indicator)profile.indicator.gameObject.SetActive(false);
+        }
+        public bool MoveTo(Vector3 point){
+            if(allowed.Count==0)return false;
+            var start=Nearest(profile.actor.position);var end=Nearest(point);
+            var open=new List<Vector2Int>{start};
+            var cost=new Dictionary<Vector2Int,float>{{start,0}};
+            var from=new Dictionary<Vector2Int,Vector2Int>();
+            var closed=new HashSet<Vector2Int>();
+            while(open.Count!=0){
+                int best=0;float score=float.PositiveInfinity;
+                for(int i=0;i<open.Count;i++){
+                    float f=cost[open[i]]+Vector2Int.Distance(open[i],end);
+                    if(f<score){score=f;best=i;}
+                }
+                var a=open[best];open.RemoveAt(best);
+                if(a==end)break;
+                closed.Add(a);
+                for(int y=1;y>=-1;y--)for(int x=-1;x<=1;x++){
+                    var b=a+new Vector2Int(x,y);
+                    if(!allowed.Contains(b)||closed.Contains(b)||!Edge(a,b))continue;
+                    float next=cost[a]+Vector2Int.Distance(a,b);
+                    bool known=cost.TryGetValue(b,out float old);
+                    if(known&&old<=next)continue;
+                    from[b]=a;cost[b]=next;
+                    if(!known)open.Add(b);
+                }
+            }
+            if(!cost.ContainsKey(end))return false;
+            var reversed=new List<Vector2Int>();
+            for(var a=end;a!=start;a=from[a])reversed.Add(a);
+            route.Clear();index=0;
+            for(int i=reversed.Count-1;i>=0;i--){
+                while(i>0&&Clear(start,reversed[i-1]))i--;
+                start=reversed[i];route.Add(World(start));
+            }
+            if(profile.indicator){
+                var marker=profile.indicator;var p=World(end);p.y=marker.position.y;
+                marker.position=p;marker.gameObject.SetActive(true);age=0;
+            }
+            if(!Walking)ResetPose();
+            return true;
+        }
+        void ResetPose(){
+            if(!moving)return;
+            moving=false;
+            foreach(var limb in profile.limbs)if(limb.joint)limb.joint.localRotation=limb.rest;
+        }
+        void LateUpdate(){
+            var p=profile;float dt=Time.deltaTime;
+            if(Walking){
+                var a=p.actor;var delta=route[index]-a.position;
+                float yaw=Mathf.Atan2(delta.x,-delta.z)*Mathf.Rad2Deg+p.heading;
+                a.rotation=Quaternion.Slerp(a.rotation,Quaternion.Euler(0,-yaw,0),p.turn>0?1-Mathf.Exp(-p.turn*dt):1);
+                a.position=Vector3.MoveTowards(a.position,route[index],dt*p.speed);
+                if((a.position-route[index]).sqrMagnitude<1e-8f)index++;
+                phase+=dt/Mathf.Max(.001f,p.step);
+                moving=true;
+                foreach(var limb in p.limbs){
+                    if(!limb.joint||limb.frames.Length==0)continue;
+                    int n=limb.frames.Length;
+                    int k=(int)phase%n;
+                    limb.joint.localRotation=Quaternion.Slerp(limb.frames[k],limb.frames[(k+1)%n],phase-(int)phase);
+                }
+            }else ResetPose();
+            if(p.indicator&&p.indicator.gameObject.activeSelf&&(age+=dt)>1.4f)p.indicator.gameObject.SetActive(false);
+            var goal=focus+Vector3.Scale(p.follow,p.actor.position-p.origin);
+            var change=(goal-orbit.settings.target)*(p.response>0?1-Mathf.Exp(-p.response*dt):1);
+            orbit.settings.target+=change;transform.position+=change;
+        }
+    }
+}

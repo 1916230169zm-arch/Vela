@@ -1,0 +1,262 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace __NAMESPACE__
+{
+    public enum ObservedProperty { Position, Quaternion, Scale, Radiance, Aim, Power, Visibility, Tint, Opacity }
+    public enum ObservedMode { LinearRate, RotationRate, Loop, Hold, PingPong, Harmonic }
+    [Serializable] public sealed class ObservedWave {
+        [Serializable] public struct Term {public double w,a,b;}
+        public double @base;
+        public Term[] terms;
+        public float Evaluate(double t){
+            double sum=@base;
+            foreach(var p in terms)sum+=p.a*Math.Cos(t*p.w)+p.b*Math.Sin(t*p.w);
+            return (float)sum;
+        }
+    }
+
+    [Serializable]
+    public sealed class ObservedTransformTrack
+    {
+        public Transform target;
+        public ObservedProperty property;
+        public ObservedMode mode;
+        public ObservedWave wave;
+        public ObservedWave[] axes;
+        [Tooltip("局部坐标的每秒变化，旋转使用局部轴向量（弧度/秒）。")]
+        public Vector3 rate;
+        public bool absolute;
+        public float loopStart;
+        public Vector3 loopAxis;
+        public float degreesPerLoop;
+        public int[] steps;
+        public float[] times;
+        public Vector3[] vectors;
+        public Quaternion[] rotations;
+        public Light emitter;
+        public Renderer surface;
+        public float powerScale=1;
+        [NonSerialized] internal Vector3 origin;
+        [NonSerialized] internal Quaternion orientation;
+        [NonSerialized] internal double phase;
+        [NonSerialized] internal float speed=1;
+    }
+
+    public sealed class NativeObservedMotion : MonoBehaviour
+    {
+        public ObservedTransformTrack[] tracks;
+        public string startControl;
+        private bool started;
+        private MaterialPropertyBlock materialValues;
+        private static readonly int TintId=Shader.PropertyToID("_Tint");
+        private double elapsed;
+        public double Elapsed { get { return elapsed; } }
+        private readonly HashSet<Transform> controlled=new HashSet<Transform>();
+        public bool paused;
+        public void TakeControl(Transform target){
+            if(target)controlled.Add(target);
+        }
+        public void ReleaseControl(Transform target){if(target)controlled.Remove(target);}
+        public void SetRate(Transform target,float rate){
+            foreach(var track in tracks)if(track.target==target)track.speed=rate;
+        }
+
+        private void Awake()
+        {
+            materialValues=new MaterialPropertyBlock();
+            started=string.IsNullOrEmpty(startControl);
+            foreach(var track in tracks ?? Array.Empty<ObservedTransformTrack>()) {
+                if(!track.target)continue;
+                track.origin=track.property==ObservedProperty.Scale?track.target.localScale:track.target.localPosition;
+                track.orientation=track.target.localRotation;
+            }
+        }
+        private void OnEnable() {
+            NativeInteractionUI.ControlInvoked+=Activate; NativeInteractionUI.CanvasStarted+=Activate;
+        }
+        private void OnDisable() {
+            NativeInteractionUI.ControlInvoked-=Activate; NativeInteractionUI.CanvasStarted-=Activate;
+        }
+        private void Activate(NativeInteractionUI ui,string control) {
+            if(ui.gameObject.scene!=gameObject.scene||control!=startControl)return;
+            if(started&&!string.IsNullOrEmpty(startControl)){
+                elapsed=0;
+                foreach(var track in tracks)track.phase=0;
+            }
+            started=true;
+        }
+        private void Update() { Advance(Time.deltaTime); }
+        public void RestartPlayback(){
+            started=true;paused=false;elapsed=0;
+            foreach(var track in tracks)track.phase=0;
+            Advance(0.000001f);
+        }
+        public void Advance(float seconds)
+        {
+            if(!started || paused || seconds<=0)return;
+            this.elapsed+=seconds;
+            foreach(var track in tracks) {
+                if(!track.target)continue;
+                var elapsed=track.phase+=seconds*track.speed;
+                if(track.property!=ObservedProperty.Scale&&controlled.Contains(track.target))continue;
+                if(track.mode==ObservedMode.RotationRate){
+                    float angle=(float)((elapsed*track.rate.magnitude*Mathf.Rad2Deg)%360.0);
+                    track.target.localRotation=track.orientation*Quaternion.AngleAxis(angle,track.rate.normalized);
+                    continue;
+                }
+                Vector3 offset;
+                if(track.mode==ObservedMode.LinearRate)offset=track.rate*(float)elapsed;
+                else {
+                    int last=track.times.Length-1;
+                    double length=track.times[last];
+                    double cursor = Math.Min(elapsed,length);
+                    if(track.mode==ObservedMode.Loop && elapsed>=length){
+                        double start=track.loopStart>=0 && track.loopStart<length?track.loopStart:0;
+                        cursor=start+(elapsed-start)%(length-start);
+                    }
+                    if(track.mode==ObservedMode.PingPong)cursor=length-Math.Abs(elapsed%(2*length)-length);
+                    float time=(float)cursor;
+                    int i=Array.BinarySearch(track.times,time);
+                    i=Mathf.Clamp(i>=0?i:~i-1,0,last-1);
+                    float blend=Mathf.InverseLerp(track.times[i],track.times[i+1],time);
+                    if(track.steps!=null && Array.BinarySearch(track.steps,i)>=0)blend=0;
+                    if(track.property==ObservedProperty.Visibility){
+                        bool visible=track.vectors[time>=length?last:i].x>.5f;
+                        if(track.target.gameObject.activeSelf!=visible)track.target.gameObject.SetActive(visible);
+                        continue;
+                    }
+                    if(track.property==ObservedProperty.Quaternion){
+                        Quaternion sample=Quaternion.Slerp(track.rotations[i],track.rotations[i+1],blend);
+                        if(track.degreesPerLoop!=0 && elapsed>=length && length>track.loopStart){
+                            double count=Math.Floor((elapsed-track.loopStart)/(length-track.loopStart));
+                            sample*=Quaternion.AngleAxis((float)((count*track.degreesPerLoop)%360),track.loopAxis);
+                        }
+                        track.target.localRotation=track.absolute?sample:track.orientation*Quaternion.Inverse(track.rotations[0])*sample;
+                        continue;
+                    }
+                    var sampleValue=Vector3.Lerp(track.vectors[i],track.vectors[i+1],blend);
+                    if(track.mode==ObservedMode.Harmonic && track.axes?.Length==3){
+                        sampleValue=new Vector3(track.axes[0].Evaluate(elapsed),track.axes[1].Evaluate(elapsed),track.axes[2].Evaluate(elapsed));
+                        if(track.property==ObservedProperty.Position)sampleValue.z=-sampleValue.z;
+                    }
+                    if(track.property==ObservedProperty.Opacity&&elapsed>length&&track.wave?.terms?.Length>0)
+                        sampleValue.x=Mathf.Clamp01(track.wave.Evaluate(elapsed));
+                    if(track.property==ObservedProperty.Tint||track.property==ObservedProperty.Opacity){
+                        var surface=track.surface;
+                        if(!surface||!surface.sharedMaterial)continue;
+                        surface.GetPropertyBlock(materialValues);
+                        Vector4 tint=materialValues.HasVector(TintId)?materialValues.GetVector(TintId):surface.sharedMaterial.GetVector(TintId);
+                        if(track.property==ObservedProperty.Tint)tint=new Vector4(sampleValue.x,sampleValue.y,sampleValue.z,tint.w);
+                        else tint.w=sampleValue.x;
+                        materialValues.SetVector(TintId,tint);
+                        surface.SetPropertyBlock(materialValues);
+                        continue;
+                    }
+                    if(track.emitter){
+                        if(track.property==ObservedProperty.Power){track.emitter.intensity=NativeControlEffects.EncodeIntensity(track.emitter,Mathf.Max(0,sampleValue.x*track.powerScale));continue;}
+                        if(track.property==ObservedProperty.Radiance){track.emitter.color=new Color(sampleValue.x,sampleValue.y,sampleValue.z).gamma;continue;}
+                        if(track.property==ObservedProperty.Aim){
+                            sampleValue.z=-sampleValue.z;
+                            if(sampleValue.sqrMagnitude>.0001f)track.target.rotation=Quaternion.LookRotation(sampleValue,Mathf.Abs(sampleValue.y)>.99999f?Vector3.forward:Vector3.up);
+                            continue;
+                        }
+                    }
+                    offset=track.absolute?sampleValue-track.origin:sampleValue-track.vectors[0];
+                }
+                if(track.property==ObservedProperty.Scale)track.target.localScale=track.origin+offset;
+                else track.target.localPosition=track.origin+offset;
+            }
+        }
+    }
+
+#if UNITY_EDITOR
+    [Serializable] public sealed class ObservedTrackData {
+        public string node,property,mode;
+        public ObservedWave wave;
+        public ObservedWave[] axes;
+        public float decay;
+        public bool absolute;
+        public float loopStart;
+        public int[] steps;
+        public float[] rate,times,values,baseRotation,loopTurn;
+    }
+    public static class NativeObservedMotionBuilder
+    {
+        // The controller compiler has priority if it owns the same transform channel.
+        private static bool Driven(NativeMotionPlayback controller,Transform target,ObservedProperty property) {
+            if(!controller || (property!=ObservedProperty.Position&&property!=ObservedProperty.Quaternion))return false;
+            int i=Array.FindIndex(controller.tracks,t=>t.target==target);
+            if(i<0)return false;
+            var track=controller.tracks[i];
+            bool translation=property==ObservedProperty.Position;
+            if(translation?track.positions?.Length>0:track.rotations?.Length>0)return true;
+            foreach(var binding in controller.bindings)foreach(var e in binding.effects) {
+                if(e.track!=i)continue;
+                if(translation?(e.setPosition||e.translation.sqrMagnitude>0||e.orbitAroundPivot||e.pulsePositions?.Length>0):
+                    (e.setRotation||e.rotation.sqrMagnitude>0))return true;
+            }
+            return false;
+        }
+        public static void Install(ObservedTrackData[] input,string startControl,Dictionary<string,Transform> nodes) {
+            if(input==null||input.Length==0)return;
+            var controllers=new List<NativeMotionPlayback>();
+            foreach(var root in UnityEngine.SceneManagement.SceneManager.GetActiveScene().GetRootGameObjects())
+                controllers.AddRange(root.GetComponentsInChildren<NativeMotionPlayback>(true));
+            var tracks=new List<ObservedTransformTrack>();
+            foreach(var data in input){
+                if(!nodes.TryGetValue(data.node,out var target)||!Enum.TryParse(data.property,true,out ObservedProperty property)||
+                    !Enum.TryParse(data.mode,true,out ObservedMode mode)||controllers.Exists(c=>Driven(c,target,property)))continue;
+                var t=new ObservedTransformTrack{target=target,property=property,mode=mode,absolute=data.absolute,steps=data.steps,loopStart=data.loopStart,wave=data.wave};
+                if(mode==ObservedMode.Harmonic){
+                    if(data.axes?.Length!=3||Array.Exists(data.axes,w=>w==null||w.terms==null))continue;
+                    t.axes=data.axes;
+                }
+                var turn=data.loopTurn;
+                if(mode==ObservedMode.Loop&&property==ObservedProperty.Quaternion&&turn?.Length==4){
+                    var increment=new Quaternion(-turn[0],-turn[1],turn[2],turn[3]).normalized;
+                    increment.ToAngleAxis(out t.degreesPerLoop,out t.loopAxis);
+                }
+                if(property==ObservedProperty.Power||property==ObservedProperty.Aim||property==ObservedProperty.Radiance){
+                    if(!target.TryGetComponent(out t.emitter)||data.values==null||data.values.Length<3)continue;
+                    if(property==ObservedProperty.Power)t.powerScale=mode==ObservedMode.Harmonic?NativeControlEffects.LightIntensity(t.emitter,1,data.decay):
+                        data.values[0]>.0001f?NativeControlEffects.DecodeIntensity(t.emitter,t.emitter.intensity)/data.values[0]:
+                        NativeControlEffects.LightIntensity(t.emitter,1,2);
+                }
+                if(property==ObservedProperty.Tint||property==ObservedProperty.Opacity){
+                    if(!target.TryGetComponent(out t.surface)){
+                        // NativeSprite billboards carry their renderer on a dedicated visual child.
+                        foreach(Transform visual in target)if(visual.GetComponent<NativeSprite>()&&visual.TryGetComponent(out t.surface))break;
+                    }
+                    if(!t.surface||!t.surface.sharedMaterial||!t.surface.sharedMaterial.HasProperty("_Tint"))continue;
+                }
+                if(mode==ObservedMode.LinearRate||mode==ObservedMode.RotationRate){
+                    var r=data.rate;
+                    if(r==null||r.Length!=3)continue;
+                    var q=data.baseRotation;
+                    if(mode==ObservedMode.RotationRate&&q?.Length==4)
+                        target.localRotation=new Quaternion(-q[0],-q[1],q[2],q[3]).normalized;
+                    t.rate=property==ObservedProperty.Quaternion?new Vector3(-r[0],-r[1],r[2]):
+                        new Vector3(r[0],r[1],property==ObservedProperty.Position?-r[2]:r[2]);
+                }else{
+                    int stride=property==ObservedProperty.Quaternion?4:(property==ObservedProperty.Visibility||property==ObservedProperty.Opacity)?1:3;
+                    if(data.times==null||data.times.Length<2||data.times[data.times.Length-1]<=0||data.values==null||data.values.Length!=data.times.Length*stride)continue;
+                    t.times=data.times;
+                    if(stride==4)t.rotations=new Quaternion[t.times.Length];else t.vectors=new Vector3[t.times.Length];
+                    for(int j=0;j<t.times.Length;j++){
+                        int k=j*stride;var v=data.values;
+                        if(stride==4)t.rotations[j]=new Quaternion(-v[k],-v[k+1],v[k+2],v[k+3]).normalized;
+                        else if(stride==1)t.vectors[j]=new Vector3(v[k],0,0);
+                        else t.vectors[j]=new Vector3(v[k],v[k+1],property==ObservedProperty.Position?-v[k+2]:v[k+2]);
+                    }
+                }
+                tracks.Add(t);
+            }
+            if(tracks.Count==0)return;
+            var player=new GameObject("原作自动运动").AddComponent<NativeObservedMotion>();
+            player.tracks=tracks.ToArray();player.startControl=startControl;
+        }
+    }
+#endif
+}

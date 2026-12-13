@@ -1,0 +1,71 @@
+using System;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace __NAMESPACE__
+{
+    [Serializable]
+    public sealed class NativeBillboard
+    {
+        public float rotation;
+        public float[] center;
+    }
+
+    [ExecuteAlways]
+    public sealed class NativeSprite : MonoBehaviour
+    {
+        public Vector2 pivot = new Vector2(.5f,.5f);
+        public float rotationDegrees;
+        MaterialPropertyBlock properties;
+        Renderer surface;
+
+        public static GameObject CreateVisual(GameObject source, NativeBillboard sprite)
+        {
+            var visual = new GameObject("Sprite");
+            visual.layer = source.layer;
+            visual.transform.SetParent(source.transform,false);
+            var billboard = visual.AddComponent<NativeSprite>();
+            billboard.rotationDegrees = sprite.rotation * Mathf.Rad2Deg;
+            if (sprite.center != null && sprite.center.Length >= 2)
+                billboard.pivot = new Vector2(sprite.center[0],sprite.center[1]);
+            return visual;
+        }
+
+        void OnEnable()
+        {
+            Camera.onPreCull += FaceCamera;
+            RenderPipelineManager.beginCameraRendering += FacePipelineCamera;
+        }
+
+        void OnDisable()
+        {
+            Camera.onPreCull -= FaceCamera;
+            RenderPipelineManager.beginCameraRendering -= FacePipelineCamera;
+        }
+
+        void FacePipelineCamera(ScriptableRenderContext context, Camera camera) { FaceCamera(camera); }
+
+        void FaceCamera(Camera camera)
+        {
+            var anchor = transform.parent;
+            if (!anchor || !camera) return;
+            if(!surface)surface=GetComponent<Renderer>();
+            if(surface&&surface.sharedMaterial&&surface.sharedMaterial.HasProperty("_SpriteFrame")){
+                // A rotated child under a stretched anchor introduces shear.
+                // The shader projects the original two axis lengths directly.
+                transform.localPosition=Vector3.zero;
+                transform.localRotation=Quaternion.identity;
+                if(properties==null)properties=new MaterialPropertyBlock();
+                surface.GetPropertyBlock(properties);
+                properties.SetVector("_SpriteFrame",new Vector4(pivot.x,pivot.y,rotationDegrees*Mathf.Deg2Rad,1));
+                surface.SetPropertyBlock(properties);
+                return;
+            }
+            var facing = camera.transform.rotation * Quaternion.AngleAxis(rotationDegrees, Vector3.forward);
+            var matrix = anchor.localToWorldMatrix;
+            var offset = new Vector3((.5f-pivot.x)*matrix.GetColumn(0).magnitude,
+                                     (.5f-pivot.y)*matrix.GetColumn(1).magnitude,0);
+            transform.SetPositionAndRotation(anchor.position + facing*offset, facing);
+        }
+    }
+}

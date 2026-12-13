@@ -1,0 +1,322 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+
+namespace __NAMESPACE__ {
+    public sealed partial class NativeRuleVM {
+        readonly Random random = new Random();
+        static readonly string[] XYZ = { "x", "y", "z", "w" };
+        static readonly string[] RGB = { "r", "g", "b" };
+
+        static object Arg(object[] args, int i) => i < args.Length ? args[i] : null;
+        static double Val(object[] args, int i, double fallback = 0) => i < args.Length ? Num(args[i]) : fallback;
+        static double Clamp(double x, double low, double high) => Math.Max(low, Math.Min(high, x));
+        static double Lerp(double x, double y, double alpha) => x + (y - x) * alpha;
+        static double Linear(double srgb) => srgb <= 0.04045 ? srgb / 12.92 : Math.Pow((srgb + .055) / 1.055, 2.4);
+        static void SetColor(Dictionary<string,object> obj, object value) {
+            if (value is Dictionary<string,object> source) {
+                foreach (string name in RGB) obj[name] = Read(source, name);
+                return;
+            }
+            int rgb;
+            if (value is string s) {
+                if (s.StartsWith("#", StringComparison.Ordinal)) s = s.Substring(1);
+                if (s.Length == 3) s = new string(new[]{ s[0], s[0], s[1], s[1], s[2], s[2] });
+                if (s.Length != 6 || !int.TryParse(s, NumberStyles.HexNumber, Inv, out rgb)) return;
+            } else rgb = Int(Num(value));
+            obj["r"] = Linear(((rgb >> 16) & 255) / 255.0);
+            obj["g"] = Linear(((rgb >> 8) & 255) / 255.0);
+            obj["b"] = Linear((rgb & 255) / 255.0);
+        }
+
+        static object Vector(object[] a, int dimensions) {
+            var obj = new Dictionary<string,object>(dimensions);
+            for (int i = 0; i < dimensions; i++) obj[XYZ[i]] = Val(a, i, i == 3 ? 1 : 0);
+            return obj;
+        }
+        static object Color(object[] a) {
+            var obj = new Dictionary<string,object>{ ["r"] = 1d, ["g"] = 1d, ["b"] = 1d };
+            if (a.Length == 1) SetColor(obj, a[0]);
+            if (a.Length >= 3) for (int i = 0; i < 3; ++i) obj[RGB[i]] = Val(a, i);
+            return obj;
+        }
+
+        void Builtins() {
+            Set("Infinity", double.PositiveInfinity);
+            Set("NaN", double.NaN);
+            Set("Number", (Fn)(a => Val(a, 0)));
+            Set("Boolean", (Fn)(a => Bool(Truth(Arg(a, 0)))));
+            Set("String", (Fn)(a => a.Length == 0 ? "" : Text(a[0])));
+            Set("Set", (Fn)(a => {
+                var set=new ValueSet();
+                if(Arg(a,0) is object[] data){var list=Items(data);Limit(list.Count);set.UnionWith(list);}
+                else if(Arg(a,0) is ValueSet other)set.UnionWith(other);
+                else if(Arg(a,0) is string text)set.UnionWith(StringItems(text));
+                else if(Arg(a,0) is float[] numbers){Limit(numbers.Length);foreach(var x in numbers)set.Add(Box(x));}
+                return set;
+            }));
+            Set("isNaN", (Fn)(a => Bool(double.IsNaN(Val(a, 0, double.NaN)))));
+            Set("isFinite", (Fn)(a => Bool(!double.IsNaN(Val(a, 0, double.NaN)) && !double.IsInfinity(Val(a, 0)))));
+            var math = new Dictionary<string,object> {
+                ["PI"] = Math.PI, ["E"] = Math.E, ["SQRT2"] = Math.Sqrt(2),
+                ["SQRT1_2"] = Math.Sqrt(.5), ["LN2"] = Math.Log(2), ["LN10"] = Math.Log(10)
+            };
+            var ops = new [] { "abs", "ceil", "floor", "round", "trunc", "sign", "sqrt", "exp", "log", "sin",
+                               "cos", "tan", "asin", "acos", "atan", "atan2", "pow", "hypot", "min", "max", "random", "imul" };
+            foreach (string name in ops) math[name] = (Fn)(a => MathValue(name, a));
+            Set("Math", math);
+            var utils = new Dictionary<string,object> {
+                ["clamp"] = (Fn)(a => Clamp(Val(a, 0), Val(a, 1), Val(a, 2))),
+                ["smoothstep"] = (Fn)(a => {
+                    double x=Val(a,0),lo=Val(a,1),hi=Val(a,2);
+                    if(x<=lo)return Box(0);
+                    if(x>=hi)return Box(1);
+                    double t=(x-lo)/(hi-lo);return t*t*(3-2*t);
+                }),
+                ["lerp"] = (Fn)(a => Lerp(Val(a, 0), Val(a, 1), Val(a, 2))),
+                ["inverseLerp"] = (Fn)(a => Val(a, 1) == Val(a, 0) ? 0 : (Val(a, 2) - Val(a, 0)) / (Val(a, 1) - Val(a, 0))),
+                ["damp"] = (Fn)(a => Lerp(Val(a, 0), Val(a, 1), 1 - Math.Exp(-Val(a, 2) * Val(a, 3)))),
+                ["degToRad"] = (Fn)(a => Val(a, 0) * Math.PI / 180),
+                ["radToDeg"] = (Fn)(a => Val(a, 0) * 180 / Math.PI),
+                ["DEG2RAD"] = Math.PI / 180, ["RAD2DEG"] = 180 / Math.PI,
+                ["euclideanModulo"] = (Fn)(a => (Val(a, 0) % Val(a, 1) + Val(a, 1)) % Val(a, 1)),
+                ["randFloat"] = (Fn)(a => Lerp(Val(a, 0), Val(a, 1), random.NextDouble())),
+                ["randInt"] = (Fn)(a => Math.Floor(Lerp(Val(a, 0), Val(a, 1) + 1, random.NextDouble())))
+            };
+            Set("THREE", new Dictionary<string,object> {
+                ["MathUtils"] = utils, ["Vector2"] = (Fn)(a => Vector(a, 2)),
+                ["Vector3"] = (Fn)(a => Vector(a, 3)), ["Vector4"] = (Fn)(a => Vector(a, 4)), ["Color"] = (Fn)Color
+            });
+        }
+        double MathValue(string op, object[] a) {
+            double x = Val(a, 0, double.NaN), y = Val(a, 1, double.NaN);
+            switch (op) {
+                case "abs": return Math.Abs(x);
+                case "ceil": return Math.Ceiling(x);
+                case "floor": return Math.Floor(x);
+                case "round": return Math.Floor(x + .5);
+                case "trunc": return Math.Truncate(x);
+                case "sign": return double.IsNaN(x) ? x : Math.Sign(x);
+                case "sqrt": return Math.Sqrt(x);
+                case "exp": return Math.Exp(x);
+                case "log": return Math.Log(x);
+                case "sin": return Math.Sin(x);
+                case "cos": return Math.Cos(x);
+                case "tan": return Math.Tan(x);
+                case "asin": return Math.Asin(x);
+                case "acos": return Math.Acos(x);
+                case "atan": return Math.Atan(x);
+                case "atan2": return Math.Atan2(x, y);
+                case "pow": return Math.Pow(x, y);
+                case "random": return random.NextDouble();
+                case "imul": return unchecked(Int(x) * Int(y));
+                case "hypot": {
+                    double sum = 0;
+                    foreach (object item in a) { double v = Num(item); sum += v * v; }
+                    return Math.Sqrt(sum);
+                }
+                case "min": {
+                    double min = double.PositiveInfinity;
+                    foreach (object item in a) min = Math.Min(min, Num(item));
+                    return min;
+                }
+                case "max": {
+                    double max = double.NegativeInfinity;
+                    foreach (object item in a) max = Math.Max(max, Num(item));
+                    return max;
+                }
+                default: return double.NaN;
+            }
+        }
+
+        object Method(object self, string key, object[] a) {
+            if(self is ValueSet set){
+                object value=Arg(a,0);
+                switch(key){
+                    case "has":return Bool(set.Contains(value));
+                    case "add":if(set.Add(value))Limit(set.Count);return set;
+                    case "delete":return Bool(set.Remove(value));
+                    case "clear":set.Clear();return null;
+                    default:return null;
+                }
+            }
+            if (self is float[] numbers) {
+                Limit(numbers.Length);
+                if(key=="copyWithin"){
+                    CopyRange(numbers.Length,a,out int from,out int to,out int n);
+                    Array.Copy(numbers,from,numbers,to,n);
+                    return numbers;
+                }
+                var values=new object[numbers.Length];
+                for(int j=0;j<numbers.Length;j++)values[j]=Box(numbers[j]);
+                return ArrayMethod(values,key,a);
+            }
+            if (self is object[] data) return ArrayMethod(data, key, a);
+            if (self is string s) {
+                switch (key) {
+                    case "toLowerCase": return s.ToLowerInvariant();
+                    case "toUpperCase": return s.ToUpperInvariant();
+                    case "trim": return s.Trim();
+                    case "includes": return Bool(s.Contains(Text(Arg(a, 0))));
+                    case "indexOf": return Box(s.IndexOf(Text(Arg(a,0)),(int)Clamp(Val(a,1),0,s.Length),StringComparison.Ordinal));
+                    case "startsWith": return Bool(s.StartsWith(Text(Arg(a, 0)), StringComparison.Ordinal));
+                    case "endsWith": return Bool(s.EndsWith(Text(Arg(a, 0)), StringComparison.Ordinal));
+                }
+            }
+            if (key == "toString") return Text(self);
+            if (key == "toFixed" && self is double d) return d.ToString("F" + (int)Clamp(Val(a, 0), 0, 20), Inv);
+            if (!(self is Dictionary<string,object> obj)) return null;
+            if(key=="querySelector")return ReadAt(Read(obj,"#query"),Arg(a,0));
+            if(key=="requestShadow" && obj.ContainsKey("#requestShadow")){
+                obj["#requestShadow"]=Yes;
+                return null;
+            }
+            bool color = obj.ContainsKey("r") || obj.ContainsKey("isColor");
+            string[] axes = color ? RGB : XYZ;
+            int count = color ? 3 : obj.ContainsKey("w") ? 4 : obj.ContainsKey("z") ? 3 : 2;
+            if (key == "clone") return new Dictionary<string,object>(obj);
+            if (key == "set" && obj.ContainsKey("order") && Arg(a,3) is string order)obj["order"]=order;
+            if (key == "setX" || key == "setY" || key == "setZ" || key == "setW") {
+                obj[key.Substring(3).ToLowerInvariant()] = Arg(a,0); return obj;
+            }
+            if (color && (key == "setHex" || key == "set" && a.Length == 1)) {
+                SetColor(obj, Arg(a, 0));
+                return obj;
+            }
+            object other = Arg(a, 0);
+            double factor = Val(a, 1), sum = 0;
+            for (int i = 0; i < count; ++i) {
+                string name = axes[i];
+                double x = Num(Read(obj, name)), y;
+                switch (key) {
+                    case "set": case "setRGB": if (i < a.Length) obj[name] = a[i]; break;
+                    case "setScalar": obj[name] = other; break;
+                    case "copy": obj[name] = Read(other, name); break;
+                    case "lerp": obj[name] = Lerp(x, Num(Read(other, name)), factor); break;
+                    case "add": obj[name] = x + Num(Read(other, name)); break;
+                    case "sub": obj[name] = x - Num(Read(other, name)); break;
+                    case "multiply": obj[name] = x * Num(Read(other, name)); break;
+                    case "addScaledVector": obj[name] = x + Num(Read(other, name)) * factor; break;
+                    case "multiplyScalar": obj[name] = x * Num(other); break;
+                    case "divideScalar": obj[name] = x / Num(other); break;
+                    case "dot": sum += x * Num(Read(other, name)); break;
+                    case "distanceTo": case "distanceToSquared":
+                        y = x - Num(Read(other, name)); sum += y * y; break;
+                    case "length": case "lengthSq": case "normalize": sum += x * x; break;
+                    default: return null;
+                }
+            }
+            if (key == "distanceTo" || key == "length") return Math.Sqrt(sum);
+            if (key == "dot" || key == "distanceToSquared" || key == "lengthSq") return sum;
+            if (key == "normalize" && sum > 0) {
+                double scale = 1 / Math.Sqrt(sum);
+                for (int i = 0; i < count; ++i) obj[axes[i]] = Num(Read(obj, axes[i])) * scale;
+            }
+            return obj;
+        }
+
+        void CopyRange(int count,object[] a,out int from,out int to,out int n){
+            int Bound(double value){
+                if(double.IsNaN(value))return 0;
+                double index=Math.Truncate(value);
+                return (int)Clamp(index<0?count+index:index,0,count);
+            }
+            to=Bound(Val(a,0));from=Bound(Val(a,1));
+            n=Math.Max(0,Math.Min(Bound(Val(a,2,count))-from,count-to));
+            if((steps-=n)<0)throw new InvalidOperationException("Native rule collection budget exceeded.");
+        }
+        object ArrayMethod(object[] source, string key, object[] a) {
+            var data=Items(source);
+            int count = data.Count;
+            object first = Arg(a, 0);
+            if(key=="push"){
+                Limit(count+a.Length);
+                Mutable(source).AddRange(a);
+                return Box(count+a.Length);
+            }
+            if(key=="pop"){
+                if(count==0)return null;
+                object last=data[count-1];
+                Mutable(source).RemoveAt(count-1);
+                return last;
+            }
+            if(key=="copyWithin"){
+                CopyRange(count,a,out int from,out int to,out int n);
+                if(from<to)for(int j=n-1;j>=0;j--)data[to+j]=data[from+j];
+                else for(int j=0;j<n;j++)data[to+j]=data[from+j];
+                return source;
+            }
+            if (key == "at") {
+                int index = (int)Val(a, 0);
+                if (index < 0) index += count;
+                return (uint)index < (uint)count ? data[index] : null;
+            }
+            Limit(count);
+            if ((steps -= count) < 0) throw new InvalidOperationException("Native rule collection budget exceeded.");
+            if (key == "join") {
+                var sep = a.Length==0?",":Text(first);
+                var text = new System.Text.StringBuilder();
+                for(int j=0;j<count;j++) {
+                    var item = data[j]==null?"":Text(data[j]);
+                    if(text.Length + item.Length + (j==0?0:sep.Length)>MaxString)
+                        throw new InvalidOperationException("Native rule string limit exceeded.");
+                    if(j!=0)text.Append(sep);
+                    text.Append(item);
+                }
+                return text.ToString();
+            }
+            if (key == "entries") {
+                object[] entries = new object[count];
+                for (int j = 0; j < count; ++j) entries[j] = new object[] { Box(j), data[j] };
+                return entries;
+            }
+            if(key=="reduce"||key=="reduceRight"){
+                bool reverse=key=="reduceRight";
+                int i=reverse?count-1:0,step=reverse?-1:1;
+                if(count==0&&a.Length<2)throw new InvalidOperationException("Empty reduction requires an initial value.");
+                object result=a.Length>=2?a[1]:data[i];
+                if(a.Length<2)i+=step;
+                var callback=new object[]{null,null,null,source};
+                for(;(uint)i<(uint)count;i+=step){
+                    if(i>=data.Count)continue;
+                    callback[0]=result;callback[1]=data[i];callback[2]=Box(i);
+                    result=Invoke(first,callback,null);
+                }
+                return result;
+            }
+            if (key == "includes" || key == "indexOf") {
+                int index = (int)Val(a, 1);
+                if (index < 0) index = Math.Max(0, count + index);
+                for (int j = index; j < count; ++j)
+                    if (Same(data[j], first)) return key == "includes" ? Yes : (object)(double)j;
+                return key == "includes" ? No : (object)(-1d);
+            }
+            if (key != "some" && key != "every" && key != "find" && key != "findIndex" &&
+                key != "forEach" && key != "filter" && key != "map") return null;
+            var output = key == "filter" || key == "map" ? new List<object>() : null;
+            object[] args = new object[] { null, null, source };
+            bool wantIndex = !(first is Function fn) || fn.node.keys.Length >= 2;
+            for (int i = 0; i < count; ++i) {
+                if(i>=data.Count)continue;
+                object value = data[i];
+                args[0] = value;
+                if (wantIndex) args[1] = Box(i);
+                object result = Invoke(first, args, Arg(a, 1));
+                bool hit = Truth(result);
+                switch (key) {
+                    case "some": if (hit) return Yes; break;
+                    case "every": if (!hit) return No; break;
+                    case "find": if (hit) return value; break;
+                    case "findIndex": if (hit) return (double)i; break;
+                    case "filter": if (hit) output.Add(value); break;
+                    case "map": output.Add(result); break;
+                }
+            }
+            if (output != null) return output.ToArray();
+            if (key == "some") return No;
+            if (key == "every") return Yes;
+            if (key == "findIndex") return -1d;
+            return null;
+        }
+    }
+}

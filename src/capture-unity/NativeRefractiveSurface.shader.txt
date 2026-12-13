@@ -1,0 +1,108 @@
+Shader "Three to Unity/__IMPORT_ID__/Refractive Surface" {
+Properties {
+ _MainTex("Captured surface",2D)="white"{}
+ _SourceView("Captured source view",2D)="black"{}
+ _PlanarBase("Captured base",2D)="black"{} _PlanarViewBase("Captured view base",2D)="black"{}
+ _PlanarOptics("Reflection optics",2D)="black"{} _PlanarViewOptics("Source-view reflection optics",2D)="black"{}
+ _Scatter("Surface scattering",2D)="black"{} _ViewScatter("Source-view scattering",2D)="black"{}
+ _Transmission("Scene color transmission",2D)="black"{} _ViewTransmission("Source-view transmission",2D)="black"{}
+ _RefractOffset("Refracted ray offset",2D)="gray"{} _ViewRefractOffset("Source-view ray offset",2D)="gray"{}
+ [HideInInspector]_HasPlanarView("Reflection view",Float)=0 [HideInInspector]_HasRefractView("Refraction view",Float)=0
+ [HideInInspector]_PlanarReflectionTex("Real-time reflection",2D)="black"{}
+ [HideInInspector]_PlanarPlane("Local mirror plane",Vector)=(0,1,0,0)
+ [HideInInspector]_PlanarSourceEye("Source viewpoint",Vector)=(0,0,0,1)
+ [HideInInspector]_PlanarFresnel("Source Fresnel",Vector)=(0,0,1,0)
+ _PlanarScale("Reflection resolution",Range(.1,1))=.5 [HideInInspector]_PlanarReady("Reflection ready",Float)=0
+ [HideInInspector]_SourceViewX("Source projection X",Vector)=(0,0,0,0) [HideInInspector]_SourceViewY("Source projection Y",Vector)=(0,0,0,0)
+ [HideInInspector]_SourceViewW("Source projection W",Vector)=(0,0,0,1) [HideInInspector]_SourceEye("Source eye",Vector)=(0,0,0,1)
+ _Atmosphere("Source atmospheric scattering",3D)=""{} [HideInInspector]_AtmosphereGrid("Atmosphere grid",Vector)=(0,0,0,0)
+ [Toggle]_UseFog("Scene fog",Float)=1 _Flip("Flip V",Float)=0 _Cutoff("Alpha cutoff",Range(0,1))=0
+ [Enum(UnityEngine.Rendering.CullMode)]_Cull("Cull",Float)=2 [Toggle]_ZWrite("Depth write",Float)=0
+ [Enum(Off,0,RGBA,15)]_ColorMask("Color write",Float)=15
+ [Enum(UnityEngine.Rendering.BlendMode)]_SrcBlend("Source blend",Float)=5 [Enum(UnityEngine.Rendering.BlendMode)]_DstBlend("Destination blend",Float)=10
+}
+SubShader {
+ Tags {"Queue"="Transparent" "RenderType"="Transparent"}
+ GrabPass {"_ThreeSceneColor__IMPORT_ID__"}
+ Pass {
+ Cull [_Cull] ZWrite [_ZWrite] Blend [_SrcBlend] [_DstBlend]
+ ColorMask [_ColorMask]
+ CGPROGRAM
+ #pragma target 3.0
+ #pragma vertex vert
+ #pragma fragment frag
+ #pragma multi_compile_fog
+ #include "UnityCG.cginc"
+ sampler2D _MainTex,_SourceView,_PlanarOptics,_PlanarViewOptics,_PlanarReflectionTex;
+ sampler2D _Scatter,_ViewScatter,_Transmission,_ViewTransmission,_RefractOffset,_ViewRefractOffset,_ThreeSceneColor__IMPORT_ID__;
+ UNITY_DECLARE_DEPTH_TEXTURE(_CameraDepthTexture);
+ sampler3D _Atmosphere;
+ float4 _MainTex_ST,_SourceViewX,_SourceViewY,_SourceViewW,_SourceEye,_PlanarPlane,_PlanarSourceEye,_PlanarFresnel,_AtmosphereGrid;
+ float4x4 _PlanarVP;
+ float _Flip,_HasRefractView,_HasPlanarView,_PlanarReady,_Cutoff,_UseFog;
+ struct Raster {float4 pos:SV_POSITION;float2 uv:TEXCOORD0;float3 world:TEXCOORD1;float4 grab:TEXCOORD2;float4 depthScreen:TEXCOORD3;UNITY_FOG_COORDS(4)};
+ Raster vert(appdata_base v){
+    Raster o;o.pos=UnityObjectToClipPos(v.vertex);o.uv=TRANSFORM_TEX(v.texcoord,_MainTex);o.world=mul(unity_ObjectToWorld,v.vertex).xyz;
+    o.grab=ComputeGrabScreenPos(o.pos);o.depthScreen=ComputeScreenPos(o.pos);o.depthScreen.z=-UnityObjectToViewPos(v.vertex).z;
+    UNITY_TRANSFER_FOG(o,o.pos);return o;
+ }
+ float3 linearColor(float3 c){
+    #if defined(UNITY_COLORSPACE_GAMMA)
+    return GammaToLinearSpace(c);
+    #else
+    return c;
+    #endif
+ }
+ float4 frag(Raster i):SV_Target {
+    float2 uv=i.uv;uv.y=lerp(uv.y,1-uv.y,_Flip);
+    float4 original=tex2D(_MainTex,uv);
+    float4 localSurface=mul(unity_WorldToObject,float4(i.world,1));
+    float clipW=dot(_SourceViewW,localSurface);
+    float2 viewUV=float2(dot(_SourceViewX,localSurface),dot(_SourceViewY,localSurface))/max(.0001,clipW)*.5+.5;
+    float2 edge=min(viewUV,1-viewUV);viewUV=saturate(viewUV);
+    float3 eye=mul(unity_ObjectToWorld,_SourceEye).xyz;
+    float3 ray=normalize(_WorldSpaceCameraPos-i.world);
+    float coverage=step(.0001,clipW)*saturate(min(edge.x,edge.y)*160)*smoothstep(.9,.995,dot(normalize(eye-i.world),ray));
+    float4 detail=tex2D(_SourceView,viewUV);float visible=coverage*detail.a;
+    float alpha=lerp(original.a,detail.a,visible*_HasRefractView);clip(alpha-max(.00001,_Cutoff));
+    float mixView=visible*_HasRefractView;
+    float3 scatter=lerp(linearColor(tex2D(_Scatter,uv).rgb),linearColor(tex2D(_ViewScatter,viewUV).rgb),mixView);
+    float3 transmission=lerp(tex2D(_Transmission,uv).rgb,tex2D(_ViewTransmission,viewUV).rgb,mixView);
+    float2 refractShift=(lerp(tex2D(_RefractOffset,uv).rg,tex2D(_ViewRefractOffset,viewUV).rg,mixView)-128./255.)*.25;
+    float2 depthUV=i.depthScreen.xy/i.depthScreen.w;
+    float2 shiftedDepth=depthUV+refractShift*float2(1,_ProjectionParams.x);
+    float behind=LinearEyeDepth(SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture,saturate(shiftedDepth)));
+    if(behind<i.depthScreen.z || any(shiftedDepth<0) || any(shiftedDepth>1))refractShift=0;
+    #if UNITY_UV_STARTS_AT_TOP
+    refractShift.y=-refractShift.y;
+    #endif
+    float3 scene=linearColor(tex2D(_ThreeSceneColor__IMPORT_ID__,saturate(i.grab.xy/i.grab.w+refractShift)).rgb);
+    float3 optics=lerp(tex2D(_PlanarOptics,uv).rgb,tex2D(_PlanarViewOptics,viewUV).rgb,visible*_HasPlanarView);
+    float4 mirror=mul(_PlanarVP,float4(i.world,1));
+    float2 mirrorUV=mirror.xy/max(.0001,mirror.w)*.5+.5+(optics.rg-128./255.)*.25;
+    float3 reflection=linearColor(tex2D(_PlanarReflectionTex,saturate(mirrorUV)).rgb);
+    float underGain=1;
+    if(_PlanarFresnel.w>.5){
+       float3 n=UnityObjectToWorldNormal(_PlanarPlane.xyz),src=mul(unity_ObjectToWorld,_PlanarSourceEye).xyz;
+       float oldF=_PlanarFresnel.x+_PlanarFresnel.y*pow(1-saturate(abs(dot(n,normalize(src-i.world)))),_PlanarFresnel.z);
+       float newF=_PlanarFresnel.x+_PlanarFresnel.y*pow(1-saturate(abs(dot(n,ray))),_PlanarFresnel.z);
+       optics.b=saturate(optics.b*newF/max(.001,oldF));
+       underGain=min((1-newF)/max(.001,1-oldF),16.);
+    }
+    float3 c=_PlanarReady>.5?scatter+scene*saturate(transmission*underGain)+reflection*optics.b:linearColor(lerp(original.rgb,detail.rgb,visible));
+    if(_AtmosphereGrid.w>.5){float3 dir=-ray;float len=distance(i.world,_WorldSpaceCameraPos);
+       float latitude=asin(clamp(dir.y,-1,1))*.6366197724;
+       if(_AtmosphereGrid.w>1.5)latitude=sign(latitude)*sqrt(abs(latitude));
+       float3 coord=float3(atan2(-dir.z,dir.x)*.1591549431,latitude*.5+.5,saturate(log(1+len)*_AtmosphereGrid.z));
+       coord.yz=coord.yz*(1-_AtmosphereGrid.xy)+.5*_AtmosphereGrid.xy;
+       float4 fog=tex3D(_Atmosphere,coord);c=c*fog.a+fog.rgb;
+    }
+    #if defined(UNITY_COLORSPACE_GAMMA)
+    c=LinearToGammaSpace(max(c,0));
+    #endif
+    float4 outColor=float4(c,alpha);if(_UseFog>.5){UNITY_APPLY_FOG(i.fogCoord,outColor);}return outColor;
+ }
+ ENDCG
+ }
+}
+}

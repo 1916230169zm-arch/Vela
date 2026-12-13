@@ -1,0 +1,34 @@
+using UnityEngine;
+
+namespace __NAMESPACE__
+{
+    [DisallowMultipleComponent, RequireComponent(typeof(MeshRenderer))]
+    public sealed class NativeInstanceClock : MonoBehaviour
+    {
+        public float startTime;
+        public float speed=1;
+        public bool paused;
+        public float Elapsed { get; private set; }
+
+        static readonly int SourceTime=Shader.PropertyToID("_SourceTime");
+        MaterialPropertyBlock properties;
+        MeshRenderer surface;
+
+        void Awake() { Apply(startTime); }
+
+        void Update()
+        {
+            if(!paused)Apply(Elapsed+speed*Time.deltaTime);
+        }
+
+        public void Apply(float seconds)
+        {
+            if(!surface)surface=GetComponent<MeshRenderer>();
+            if(properties==null)properties=new MaterialPropertyBlock();
+            Elapsed=seconds;
+            surface.GetPropertyBlock(properties);
+            properties.SetFloat(SourceTime,seconds);
+            surface.SetPropertyBlock(properties);
+        }
+    }
+}

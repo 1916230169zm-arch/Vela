@@ -1,0 +1,129 @@
+using System;
+using UnityEngine;
+using UnityEngine.UIElements;
+
+namespace __NAMESPACE__ {
+    public sealed partial class NativeRestartCamera {
+        Label gridHint;
+        VisualElement nextHost;
+        Button nextButton;
+        StyleLength[] hostBox,buttonBox;
+        void GridProperty(Renderer r,string property,Vector4 value){
+            if(properties==null)properties=new MaterialPropertyBlock();
+            r.GetPropertyBlock(properties);properties.SetVector(property,value);
+            r.SetPropertyBlock(properties);
+        }
+        void GridMarkers(bool pulseOnly=false){
+            foreach(var n in board.nodes){
+                if(n.number<=0)continue;
+                bool invalid=n.number==gridBlocked;
+                if(pulseOnly&&!invalid)continue;
+                if(n.ring){
+                    var color=ColorOf(invalid?grid.invalid:n==gridHover?grid.hover:n.kind>=0?grid.placed:grid.empty,Color.white).linear;
+                    if(invalid&&grid.blinkRate>0){
+                        float wave=Mathf.Sin(elapsed*grid.blinkRate);
+                        color.a=grid.blinkBase+grid.blinkRange*wave*wave;
+                    }
+                    GridProperty(n.ring,"_Tint",color);
+                }
+                if(!pulseOnly&&n.marker){
+                    var color=n.marker.sharedMaterial.GetVector("_Tint");
+                    if(gridWalking)color.w=grid.walkingAlpha;
+                    GridProperty(n.marker,"_Tint",color);
+                }
+            }
+        }
+        void GridStatus(string hint,int number=0,int count=-1){
+            bool inMotion=count>=0;
+            int used=inMotion?count:gridUsed;
+            int total=inMotion?gridGoals-1:board.budget;
+            if(ui.FindControl(grid.labelKey) is TextElement title){
+                title.style.width=Length.Percent(75);
+                title.text=inMotion?board.walkLabel:board.label;
+            }
+            if(ui.FindControl(grid.valueKey) is TextElement value){
+                value.style.left=Length.Percent(75);value.style.width=Length.Percent(25);
+                value.style.unityTextAlign=TextAnchor.MiddleRight;
+                var format=string.IsNullOrEmpty(grid.valueFormat)?"{used} / {total}":grid.valueFormat;
+                value.text=format.Replace("{used}",used.ToString()).Replace("{total}",total.ToString());
+            }
+            if(timeFill!=null)
+                timeFill.style.width=Length.Percent(total<=0?0:Mathf.Round(100f*used/total));
+            if(string.IsNullOrEmpty(hint)||!(ui.FindControl(grid.hintKey) is VisualElement host))return;
+            if(gridHint==null||gridHint.parent!=host){
+                gridHint=new Label{name="native-grid-instructions",pickingMode=PickingMode.Ignore};
+                var style=gridHint.style;
+                style.position=Position.Absolute;
+                style.left=style.right=style.top=style.bottom=0;
+                style.unityTextAlign=TextAnchor.MiddleLeft;style.whiteSpace=WhiteSpace.Normal;
+                bool styled=false;
+                foreach(var child in host.Children()){
+                    if(!styled&&child is TextElement){
+                        style.fontSize=child.style.fontSize;style.color=child.style.color;
+                        style.unityFontStyleAndWeight=child.style.unityFontStyleAndWeight;
+                        style.unityFontDefinition=child.style.unityFontDefinition;
+                        styled=true;
+                    }
+                    child.style.display=DisplayStyle.None;
+                }
+                host.Add(gridHint);
+            }
+            gridHint.text=hint.Replace("{n}",number.ToString());
+        }
+        static StyleLength[] ReadGridRect(VisualElement el){
+            var s=el.style;
+            var bounds=el.layout;
+            var parent=el.parent;
+            var box=parent.resolvedStyle;
+            float width=parent.layout.width-box.borderLeftWidth-box.borderRightWidth;
+            float height=parent.layout.height-box.borderTopWidth-box.borderBottomWidth;
+            return new[]{Placement(s.left,bounds.x-box.borderLeftWidth,width),
+                Placement(s.top,bounds.y-box.borderTopWidth,height),
+                Placement(s.width,bounds.width,width),Placement(s.height,bounds.height,height)};
+        }
+        static void ResetGridRect(VisualElement el,StyleLength[] saved){
+            if(el==null||saved==null)return;
+            var s=el.style;
+            s.left=saved[0];s.top=saved[1];s.width=saved[2];s.height=saved[3];
+        }
+        void RestoreGridButton(){
+            ResetGridRect(nextHost,hostBox);ResetGridRect(nextButton,buttonBox);
+            nextHost=null;nextButton=null;hostBox=buttonBox=null;
+        }
+        // Restore authoring bounds before the viewport stores them. The single
+        // advance control must never become the saved multi-action toolbar.
+        bool PrepareGridResize(){
+            if(grid==null||nextHost==null)return false;
+            RestoreGridButton();
+            return true;
+        }
+        void GridControls(){
+            bool next=gridClear&&gridStage+1<grid.stages.Length;
+            for(int i=0;i<grid.actions.Length;i++){
+                var action=grid.actions[i];
+                if(!(ui.FindControl(action.key) is Button b))continue;
+                var s=b.style;
+                // Preserve layout measurements for all buttons across resizes.
+                s.display=DisplayStyle.Flex;
+                s.visibility=next&&i!=0?Visibility.Hidden:Visibility.Visible;
+                if(next&&i!=0)continue;
+                b.text=next?board.next.label:action.label;
+                bool selected=next||(gridRemoving?action.op=="remove":action.op=="select"&&gridKind==action.kind);
+                var css=selected?grid.selected:grid.normal;
+                if(css!=null){
+                    s.backgroundColor=ColorOf(css.bg,Color.clear);
+                    s.color=ColorOf(css.color,Color.white);
+                    s.borderTopColor=s.borderBottomColor=s.borderLeftColor=s.borderRightColor=ColorOf(css.border,Color.clear);
+                }
+                if(next&&b.parent!=null&&board.next.w>0&&board.next.h>0){
+                    nextHost=b.parent;nextButton=b;
+                    hostBox=ReadGridRect(nextHost);buttonBox=ReadGridRect(b);
+                    var host=nextHost.style;
+                    host.left=Length.Percent(100*board.next.x);host.top=Length.Percent(100*board.next.y);
+                    host.width=Length.Percent(100*board.next.w);host.height=Length.Percent(100*board.next.h);
+                    s.left=s.top=0;s.width=s.height=Length.Percent(100);
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,286 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.UIElements;
+
+namespace __NAMESPACE__ {
+    // Measurements describe forces, local surfaces and transitions only.
+    // No recorded route is needed. The scene's Transforms drive collisions.
+    public sealed partial class NativeRestartCamera {
+        [Serializable] public class Inertia {
+            public string pivotNode,goalNode,pulseNode,brake,reset;
+            public Transform pivot,goal,pulseTarget;
+            public float[] pulse;
+            public float rate,smoothing,acceleration,damping,braking,angle,radius,margin,rebound;
+            public float[] drop,sink;
+            public float dropTime,sinkTime,dropEnd,sinkEnd;
+            public TimeBar progress;
+            public string again,againKey,panel,overlay;
+            public Outcome win;
+            public SurfaceStage[] stages;
+        }
+        [Serializable] public class SurfaceStage {
+            public string node,hintKey,completed,fallSuffix;
+            public Transform root;
+            public float[] start,goal;
+            public float distance,progress;
+            public SurfaceBox[] pads,walls;
+            public SurfaceSwitch[] switches;
+            public SurfaceText[] labels;
+            public string[] hints;
+        }
+        [Serializable] public class SurfaceBox {
+            public string node;
+            public Transform target;
+            public float width,depth;
+            public bool gate;
+            public float[] lower;
+            [NonSerialized] public float origin;
+            [NonSerialized] public bool saved;
+        }
+        [Serializable] public class SurfaceSwitch {
+            public string node,activeNode;
+            public float range;
+            public Renderer target;
+            public Material active;
+            [NonSerialized] public Material original;
+            [NonSerialized] public bool on;
+        }
+        [Serializable] public class SurfaceText {
+            public string key,text;
+        }
+        public int falls;
+        Inertia inertia=>profile?.actor?.inertia?.stages?.Length>0?profile.actor.inertia:null;
+        SurfaceStage surface=>inertia.stages[stageIndex];
+        KeyCode brakeKey,resetKey;
+        double tiltX,tiltZ,speedX,speedZ,rollX,rollZ,transitionTime,gateTime;
+        enum RollMode { Free, Falling, Finishing }
+        RollMode rolling;
+        string surfaceHint;
+
+#if UNITY_EDITOR
+        void BindInertia(Dictionary<string,Transform> map){
+            var data=inertia;
+            if(data==null)return;
+            Transform Node(string id){
+                if(string.IsNullOrEmpty(id)||!map.TryGetValue(id,out var t))
+                    throw new InvalidOperationException("Missing surface node "+id);
+                return t;
+            }
+            void BindBox(SurfaceBox b){
+                b.target=Node(b.node);
+                var scale=b.target.localScale;
+                b.width/=Mathf.Max(1e-6f,Mathf.Abs(scale.x));
+                b.depth/=Mathf.Max(1e-6f,Mathf.Abs(scale.z));
+            }
+            data.pivot=Node(data.pivotNode);
+            data.goal=Node(data.goalNode);
+            if(!string.IsNullOrEmpty(data.pulseNode))data.pulseTarget=Node(data.pulseNode);
+            if(data.radius<=0||data.rate<=0)throw new InvalidOperationException("Invalid rolling radius or rate");
+            foreach(var s in data.stages){
+                s.root=Node(s.node);
+                foreach(var p in s.pads)BindBox(p);
+                foreach(var w in s.walls??Array.Empty<SurfaceBox>())BindBox(w);
+                foreach(var item in s.switches??Array.Empty<SurfaceSwitch>()){
+                    item.target=Node(item.node).GetComponent<Renderer>();
+                    var alternate=Node(item.activeNode).GetComponent<Renderer>();
+                    if(!item.target||!alternate||!alternate.sharedMaterial)
+                        throw new InvalidOperationException("Missing switch material "+item.activeNode);
+                    item.active=alternate.sharedMaterial;
+                }
+            }
+        }
+#endif
+        void StartInertia(){
+            var data=inertia;
+            ended=won=waiting=false;falls=0;
+            resetKey=Parse(data.reset);brakeKey=Parse(data.brake);
+            CreateProgress(data.progress);
+            OpenSurface(0);
+            UpdatePulse();
+        }
+        void OpenSurface(int index){
+            stageIndex=index;
+            var s=surface;
+            foreach(var board in inertia.stages)board.root.gameObject.SetActive(board==s);
+            inertia.goal.localPosition=V3(s.goal);
+            gateTime=0;collected=0;
+            foreach(var wall in s.walls??Array.Empty<SurfaceBox>()){
+                if(!wall.gate)continue;
+                if(!wall.saved){wall.origin=wall.target.localPosition.y;wall.saved=true;}
+                SetHeight(wall.target,wall.origin);
+            }
+            foreach(var item in s.switches??Array.Empty<SurfaceSwitch>()){
+                if(item.on)item.target.sharedMaterial=item.original;
+                item.on=false;
+            }
+            surfaceHint="";
+            foreach(var entry in s.labels??Array.Empty<SurfaceText>()){
+                if(entry.key==s.hintKey)surfaceHint=entry.text;
+                else if(ui.FindControl(entry.key) is TextElement label)label.text=entry.text;
+            }
+            if(timeFill!=null)timeFill.style.width=Length.Percent(100*s.progress);
+            ResetRoll();
+        }
+        void ShowSurfaceHint(){
+            var s=surface;
+            if(ui.FindControl(s.hintKey) is TextElement label)
+                label.text=surfaceHint+(falls>0?s.fallSuffix?.Replace("{count}",falls.ToString()):"");
+        }
+        void ResetRoll(){
+            // A respawn retains activated switches and angular orientation.
+            tiltX=tiltZ=speedX=speedZ=transitionTime=0;
+            rolling=RollMode.Free;
+            var p=V3(surface.start);
+            rollX=p.x;rollZ=p.z;
+            profile.actor.target.localPosition=p;
+            inertia.pivot.localRotation=Quaternion.identity;
+            ShowSurfaceHint();
+        }
+        static void SetHeight(Transform tr,float y){
+            var position=tr.localPosition;
+            position.y=y;tr.localPosition=position;
+        }
+        static float Height(float[] samples,double frame,float initial,double endFrame=0,float endY=0){
+            if(samples==null||samples.Length==0)return initial;
+            int count=samples.Length;
+            if(frame>=count){
+                if(endFrame<=count)return samples[count-1];
+                return Mathf.Lerp(samples[count-1],endY,(float)((frame-count)/(endFrame-count)));
+            }
+            int i=(int)frame;
+            float t=(float)(frame-i),a=i==0?initial:samples[i-1],b=samples[i];
+            // Retain measured acceleration between samples at different frame
+            // rates. Discontinuities use linear interpolation or a clamped ramp.
+            if(count>=4){
+                int j=Mathf.Clamp(i-2,0,count-4);
+                float v0=samples[j+1]-samples[j],v1=samples[j+2]-samples[j+1],v2=samples[j+3]-samples[j+2];
+                if(Mathf.Abs((v2-v1)-(v1-v0))<.00001f){
+                    float x=(float)(frame-j-1);
+                    return samples[j]+x*v0+.5f*x*(x-1)*(v1-v0);
+                }
+                if(i>=3&&(i==count-1||samples[i+1]==b)){
+                    float speed=a-samples[i-2];
+                    if(Mathf.Abs(speed-(samples[i-2]-samples[i-3]))<.00001f&&Mathf.Abs(speed)>=Mathf.Abs(b-a))
+                        return Mathf.Clamp(a+t*speed,Mathf.Min(a,b),Mathf.Max(a,b));
+                }
+            }
+            return Mathf.Lerp(a,b,t);
+        }
+        void AdvanceTransition(double dt){
+            bool ending=rolling==RollMode.Finishing;
+            var track=ending?inertia.sink:inertia.drop;
+            transitionTime+=dt;
+            double frame=transitionTime*inertia.rate;
+            double end=(ending?inertia.sinkTime:inertia.dropTime)*inertia.rate;
+            if(frame+.00001<(end>0?end:(track?.Length??0)+1)){
+                SetHeight(profile.actor.target,Height(track,frame,surface.start[1],end,ending?inertia.sinkEnd:inertia.dropEnd));
+            }else if(!ending)ResetRoll();
+            else if(stageIndex+1<inertia.stages.Length)OpenSurface(stageIndex+1);
+            else{
+                running=false;ended=won=true;
+                var data=inertia;
+                RenderPanel(data.win,data.overlay,data.panel,data.againKey);
+                if(results!=null)foreach(var b in data.win.labels??Array.Empty<Box>())
+                    TextBox(b,b.text?.Replace("{count}",falls.ToString()));
+            }
+        }
+        // Solve in the pivot's horizontal plane. Preserve local precision for
+        // unedited geometry, but honor translated, resized and rotated objects.
+        bool Touches(SurfaceBox[] boxes,double x,double z,bool barrier,bool open){
+            if(boxes==null)return false;
+            foreach(var b in boxes){
+                if(!b.target||!b.target.gameObject.activeInHierarchy||(open&&b.gate))continue;
+                var t=b.target;
+                var origin=t.localPosition;
+                var size=t.localScale;
+                var rot=t.localRotation;
+                double dx=x-origin.x,dz=z-origin.z;
+                double w=.5*b.width*Math.Abs(size.x),d=.5*b.depth*Math.Abs(size.z);
+                var parent=t.parent;
+                if(parent!=inertia.pivot&&(parent!=surface.root||parent.localPosition!=Vector3.zero||
+                    parent.localScale!=Vector3.one||parent.localRotation!=Quaternion.identity)){
+                    var m=inertia.pivot.worldToLocalMatrix*t.localToWorldMatrix;
+                    dx=x-m.m03;dz=z-m.m23;
+                    w=.5*b.width*m.GetColumn(0).magnitude;d=.5*b.depth*m.GetColumn(2).magnitude;
+                    rot=m.rotation;
+                }
+                if(rot!=Quaternion.identity){
+                    var dir=Quaternion.Inverse(rot)*new Vector3((float)dx,0,(float)dz);
+                    dx=dir.x;dz=dir.z;
+                }
+                if(barrier){
+                    if(Math.Abs(dx)<w+inertia.margin&&Math.Abs(dz)<d+inertia.margin)return true;
+                }else if(Math.Abs(dx)<=w&&Math.Abs(dz)<=d)return true;
+            }
+            return false;
+        }
+        bool Within(Transform other,float distance){
+            var v=other.parent==inertia.pivot?other.localPosition:inertia.pivot.InverseTransformPoint(other.position);
+            double dx=rollX-v.x,dz=rollZ-v.z;
+            return dx*dx+dz*dz<distance*distance;
+        }
+        void Roll(Vector2 input,bool brake,double dt){
+            var data=inertia;
+            var s=surface;
+            var tr=profile.actor.target;
+            // Respect independent input axes, velocity retention and the
+            // source's X-then-Z collision order, even during diagonal movement.
+            double blend=1-Math.Exp(-data.smoothing*dt);
+            tiltX+=(input.x-tiltX)*blend;
+            tiltZ+=(input.y-tiltZ)*blend;
+            data.pivot.localRotation=Quaternion.AngleAxis((float)(tiltZ*data.angle*Mathf.Rad2Deg),Vector3.right)
+                *Quaternion.AngleAxis((float)(-tiltX*data.angle*Mathf.Rad2Deg),Vector3.forward);
+            double damping=Math.Exp(-(brake?data.braking:data.damping)*dt);
+            speedX=(speedX+tiltX*data.acceleration*dt)*damping;
+            speedZ=(speedZ+tiltZ*data.acceleration*dt)*damping;
+            double dx=speedX*dt,dz=speedZ*dt;
+            int total=s.switches?.Length??0;
+            if(Touches(s.walls,rollX+dx,rollZ,true,collected==total))speedX*=-data.rebound;
+            else rollX+=dx;
+            if(Touches(s.walls,rollX,rollZ+dz,true,collected==total))speedZ*=-data.rebound;
+            else rollZ+=dz;
+            tr.localPosition=new Vector3((float)rollX,s.start[1],(float)rollZ);
+            // Rotation follows attempted displacement on both axes even at impact.
+            tr.localRotation=Quaternion.AngleAxis((float)(dz/data.radius*Mathf.Rad2Deg),Vector3.right)
+                *Quaternion.AngleAxis((float)(-dx/data.radius*Mathf.Rad2Deg),Vector3.forward)*tr.localRotation;
+            if(!Touches(s.pads,rollX,rollZ,false,false)){
+                rolling=RollMode.Falling;transitionTime=0;falls++;return;
+            }
+            foreach(var item in s.switches??Array.Empty<SurfaceSwitch>()){
+                if(item.on||!item.target||!item.target.gameObject.activeInHierarchy||!Within(item.target.transform,item.range))continue;
+                item.original=item.target.sharedMaterial;
+                item.target.sharedMaterial=item.active;item.on=true;
+                collected++;
+                if(s.hints?.Length>=collected)surfaceHint=s.hints[collected-1];
+                ShowSurfaceHint();
+            }
+            if(collected!=total)return;
+            gateTime+=dt;
+            foreach(var wall in s.walls??Array.Empty<SurfaceBox>())
+                if(wall.gate)SetHeight(wall.target,Height(wall.lower,gateTime*data.rate,wall.origin));
+            if(!Within(data.goal,s.distance))return;
+            var p=data.goal.localPosition;
+            tr.localPosition=new Vector3(p.x,s.start[1],p.z);
+            rolling=RollMode.Finishing;transitionTime=0;surfaceHint=s.completed;
+            ShowSurfaceHint();
+        }
+        void UpdatePulse(){
+            var wave=inertia.pulse;
+            if(inertia.pulseTarget&&wave?.Length==4)
+                inertia.pulseTarget.localScale=Vector3.one*(wave[0]+wave[1]*(float)Math.Sin(wave[2]*actorTime+wave[3]));
+        }
+        void StepInertia(float dt,Vector2 input,bool brake){
+            int slices=Mathf.Clamp(Mathf.CeilToInt(dt/.034f),1,64);
+            double ms=Math.Round(dt*1000.0);
+            double part=(Math.Abs(dt*1000.0-ms)<.00001?ms*.001:dt)/slices;
+            for(int i=0;i<slices&&running;i++){
+                TickClock((float)part);
+                UpdatePulse();
+                if(rolling==RollMode.Free)Roll(input,brake,part);
+                else AdvanceTransition(part);
+            }
+            ApplyClocks();
+        }
+    }
+}

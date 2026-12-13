@@ -1,0 +1,78 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using UnityEngine;
+using UnityEngine.UIElements;
+
+namespace __NAMESPACE__
+{
+    [Serializable] public class NativePngLayout
+    {
+        [Serializable] public class Piece { public string text,field,worker; }
+        [Serializable] public class Glyph { public string symbol; public int left,up,width,height,top; public float advance; }
+        [Serializable] public class Row { public float x,y; public string align; public Piece[] pieces; public Glyph[] glyphs; }
+        public string footer,atlas;
+        public Row[] rows;
+        public Piece[] file;
+
+        static Texture2D Decode(string png,List<Texture2D> temporary){
+            var result=new Texture2D(2,2,TextureFormat.RGBA32,false);temporary.Add(result);
+            if(!result.LoadImage(Convert.FromBase64String(png)))throw new FormatException("Invalid PNG layout");
+            return result;
+        }
+        string Value(Piece piece,NativeInteractionUI ui){
+            if(!string.IsNullOrEmpty(piece.worker)){
+                foreach(var worker in ui.GetComponents<NativeWorkerCanvas>())if(worker.workerUrl==piece.worker)
+                    return worker.StrokeCount.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            }
+            if(!string.IsNullOrEmpty(piece.field)){
+                var binding=Array.Find(ui.bindings,b=>b.id==piece.field);
+                var el=binding==null?null:ui.Document.rootVisualElement.Q(binding.elementName);
+                if(el is TextField field)return field.value;
+                if(el is Slider slider)return slider.value.ToString("G7",System.Globalization.CultureInfo.InvariantCulture);
+            }
+            return piece.text;
+        }
+        public string Filename(NativeInteractionUI ui,string fallback){
+            if(file==null||file.Length==0)return fallback;
+            var text=new StringBuilder();foreach(var piece in file)text.Append(Value(piece,ui));
+            var bad=System.IO.Path.GetInvalidFileNameChars();for(int i=0;i<text.Length;i++)if(Array.IndexOf(bad,text[i])>=0)text[i]='_';
+            return text.ToString();
+        }
+        static void Paint(Color32[] page,int w,int h,Color32[] atlas,int aw,int ah,Glyph glyph,float x,float y){
+            int left=Mathf.RoundToInt(x)+glyph.left,top=Mathf.RoundToInt(y)+glyph.up;
+            for(int dy=0;dy<glyph.height;dy++){
+                int py=h-1-top-dy,ay=ah-1-glyph.top-dy;
+                if(py<0||py>=h||ay<0||ay>=ah)continue;
+                for(int dx=0;dx<glyph.width&&dx<aw;dx++){
+                    int px=left+dx;if(px<0||px>=w)continue;
+                    var ink=atlas[ay*aw+dx];if(ink.a==0)continue;
+                    int i=py*w+px;var bg=page[i];float a=ink.a/255f,back=(bg.a/255f)*(1-a),total=a+back;
+                    page[i]=new Color32((byte)Mathf.RoundToInt((ink.r*a+bg.r*back)/total),(byte)Mathf.RoundToInt((ink.g*a+bg.g*back)/total),(byte)Mathf.RoundToInt((ink.b*a+bg.b*back)/total),(byte)Mathf.RoundToInt(255*total));
+                }
+            }
+        }
+        public Texture2D Compose(RenderTexture frame,NativeInteractionUI ui,List<Texture2D> temporary){
+            var strip=Decode(footer,temporary);var letters=Decode(atlas,temporary);
+            var page=strip.GetPixels32();var pixels=letters.GetPixels32();
+            foreach(var row in rows){
+                var run=new List<Glyph>();float width=0;
+                foreach(var piece in row.pieces){
+                    var value=Value(piece,ui)??piece.text;var glyph=Array.Find(row.glyphs,g=>g.symbol==value);
+                    if(glyph!=null){run.Add(glyph);width+=glyph.advance;continue;}
+                    foreach(var ch in value){glyph=Array.Find(row.glyphs,g=>g.symbol==ch.ToString());if(glyph!=null){run.Add(glyph);width+=glyph.advance;}}
+                }
+                float x=row.x;if(row.align=="right"||row.align=="end")x-=width;else if(row.align=="center")x-=width/2;
+                foreach(var glyph in run){Paint(page,strip.width,strip.height,pixels,letters.width,letters.height,glyph,x,row.y);x+=glyph.advance;}
+            }
+            int h=Mathf.Max(1,Mathf.RoundToInt(strip.height*(float)frame.width/strip.width));
+            var composite=new Texture2D(frame.width,frame.height+h,TextureFormat.RGBA32,false);temporary.Add(composite);
+            if(strip.width==frame.width)composite.SetPixels32(0,0,frame.width,h,page);
+            else{
+                var scaled=new Color32[frame.width*h];for(int y=0;y<h;y++)for(int x=0;x<frame.width;x++)scaled[y*frame.width+x]=page[(y*strip.height/h)*strip.width+x*strip.width/frame.width];
+                composite.SetPixels32(0,0,frame.width,h,scaled);
+            }
+            composite.ReadPixels(new Rect(0,0,frame.width,frame.height),0,h,false);composite.Apply();return composite;
+        }
+    }
+}

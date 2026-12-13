@@ -1,0 +1,144 @@
+using System;
+using UnityEngine;
+
+namespace __NAMESPACE__ {
+    public sealed partial class NativeRestartCamera {
+        // A looping joint often follows a scene-wide clock, not the instant the
+        // user presses a button. Infer that phase only if every sample agrees.
+        // Preserve stationary intervals, endpoints and all unrecognized tracks.
+        static double GridAngle(Quaternion q,int axis)=>2*Math.Atan2(q[axis],q.w);
+        static bool PhaseJoint(GridTrack t,int count,double delta,out float[] oldWave,out float[] newWave){
+            oldWave=newWave=null;
+            var s=t.samples;
+            Quaternion basis=Q4(s,3),inverse=Quaternion.Inverse(basis);
+            int axis=0;
+            var first=Q4(s,10)*inverse;
+            for(int j=1;j<3;j++)if(Math.Abs(first[j])>Math.Abs(first[axis]))axis=j;
+            double[] angles=new double[count+1];
+            for(int i=1;i<=count;i++){
+                var q=Q4(s,i*7+3)*inverse;
+                if(Math.Abs(q[(axis+1)%3])>.0001||Math.Abs(q[(axis+2)%3])>.0001)return false;
+                angles[i]=GridAngle(q,axis);
+            }
+            // Least squares for x[n+1]+x[n-1] = 2 cos(w) x[n].
+            double xy=0,xx=0;
+            int limit=Math.Min(40,count-1);
+            for(int i=2;i<limit;i++){
+                xy+=angles[i]*(angles[i-1]+angles[i+1]);
+                xx+=2*angles[i]*angles[i];
+            }
+            if(xx<.001||Math.Abs(xy)>=xx)return false;
+            double w=Math.Acos(xy/xx);
+            double a=angles[1],b=(angles[2]-a*Math.Cos(w))/Math.Sin(w);
+            double amplitude=Math.Sqrt(a*a+b*b);
+            if(amplitude<.005||w*count<Math.PI*2)return false;
+            double phase=Math.Atan2(a,b);
+            var old=new float[count+1];var active=new float[count+1];
+            var data=(float[])s.Clone();
+            Vector3 direction=Vector3.zero;direction[axis]=1;
+            for(int i=1;i<=count;i++){
+                double p=phase+w*(i-1);
+                if(Math.Abs(angles[i]-amplitude*Math.Sin(p))>.00015){
+                    if(i==count&&Math.Abs(angles[i])<.0001){
+                        old[i]=(float)Math.Sin(p);active[i]=(float)Math.Sin(p+w*delta);
+                        continue;
+                    }
+                    if(i==1||Math.Abs(angles[i]-angles[i-1])>.000005)return false;
+                    old[i]=old[i-1];active[i]=active[i-1];
+                }else{
+                    old[i]=(float)Math.Sin(p);
+                    active[i]=(float)Math.Sin(p+w*delta);
+                }
+                var adjusted=Quaternion.AngleAxis((float)amplitude*active[i]*Mathf.Rad2Deg,direction)*basis;
+                for(int j=0;j<4;j++)data[i*7+3+j]=adjusted[j];
+            }
+            oldWave=old;newWave=active;t.playback=data;return true;
+        }
+        // Detect a vertical offset from another object following the same
+        // horizontal path. Solve lift = bias + scale * |sin(phase)|.
+        static bool PhaseLift(GridTrack body,GridTrack reference,int count,float[] old,float[] active){
+            var s=body.samples;var r=reference.samples;
+            double x=0,y=0,xx=0,xy=0;
+            for(int i=1;i<count;i++){
+                int k=i*7;
+                if(Math.Abs(s[k]-r[k])>.0001||Math.Abs(s[k+2]-r[k+2])>.0001)return false;
+                double u=Math.Abs(old[i]),v=s[k+1]-r[k+1];
+                x+=u;y+=v;xx+=u*u;xy+=u*v;
+            }
+            int n=count-1;
+            if(n*xx-x*x<.001)return false;
+            double scale=(n*xy-x*y)/(n*xx-x*x),bias=(y-scale*x)/n;
+            if(scale<.0001)return false;
+            for(int i=1;i<count;i++)
+                if(Math.Abs(s[i*7+1]-r[i*7+1]-bias-scale*Math.Abs(old[i]))>.0001)return false;
+            // The final pose can reset the joints while retaining body lift.
+            if(Math.Abs(s[count*7+1]-r[count*7+1]-bias-scale*Math.Abs(old[count]))>.0001)return false;
+            var data=(float[])s.Clone();
+            for(int i=1;i<=count;i++)data[i*7+1]=r[i*7+1]+(float)(bias+scale*Math.Abs(active[i]));
+            body.playback=data;return true;
+        }
+        // Fit a first-order follow filter with constant offset. Counteract
+        // phase changes using the same filter on the deltas alone.
+        static float[] FollowLift(float[] data,int stride,GridTrack body,int count){
+            var s=body.samples;var b=body.playback;
+            if(data?.Length!=(count+1)*stride)return null;
+            double x=0,y=0,xx=0,xy=0;int n=0;
+            bool Hold(int k)=>s[k]==s[k-7]&&s[k+1]==s[k-6]&&s[k+2]==s[k-5];
+            for(int i=2;i<=count;i++){
+                int k=i*7,j=i*stride+1;
+                if(Hold(k))continue;
+                double u=s[k+1]-data[j-stride],v=data[j]-data[j-stride];
+                x+=u;y+=v;xx+=u*u;xy+=u*v;n++;
+            }
+            if(n<6||n*xx-x*x<.000001)return null;
+            double rate=(n*xy-x*y)/(n*xx-x*x),bias=(y-rate*x)/n;
+            if(rate<=0||rate>1.0001)return null;
+            double delta=0;
+            var adjusted=(float[])data.Clone();
+            for(int i=1;i<=count;i++){
+                int k=i*7,j=i*stride+1;
+                if(!Hold(k)){
+                    if(i>1&&Math.Abs(data[j]-data[j-stride]-bias-rate*(s[k+1]-data[j-stride]))>.0001)return null;
+                    delta+=rate*((b[k+1]-s[k+1])-delta);
+                }
+                adjusted[j]+=(float)delta;
+            }
+            return adjusted;
+        }
+        static void PhaseGridMotion(GridRoute route,double now){
+            int count=route.frames;
+            if(count<12)return;
+            foreach(var t in route.tracks)t.playback=null;
+            double delta=(now-route.startTime)*40.0;
+            float[] old=null,active=null;
+            GridTrack view=null;
+            foreach(var t in route.tracks){
+                if(string.IsNullOrEmpty(t.node)){view=t;continue;}
+                if(!PhaseJoint(t,count,delta,out var before,out var after)||old!=null)continue;
+                old=before;active=after;
+            }
+            if(old==null)return;
+            foreach(var body in route.tracks){
+                if(body.playback!=null||body==view)continue;
+                foreach(var r in route.tracks){
+                    if(r==body||r==view||r.playback!=null||!PhaseLift(body,r,count,old,active))continue;
+                    if(view==null)return;
+                    var camera=FollowLift(view.samples,7,body,count);
+                    if(camera==null)return;
+                    view.playback=camera;
+                    var look=FollowLift(view.focus,3,body,count);
+                    if(look==null)return;
+                    for(int i=1;i<=count;i++){
+                        int j=i*7,k=i*3;
+                        var v=new Vector3(look[k]-camera[j],look[k+1]-camera[j+1],look[k+2]-camera[j+2]);
+                        if(v.sqrMagnitude<1e-8f)continue;
+                        var q=Quaternion.LookRotation(v);
+                        if(Math.Abs(Quaternion.Dot(q,Q4(camera,j+3)))<.999f)continue;
+                        for(int a=0;a<4;a++)camera[j+3+a]=q[a];
+                    }
+                    return;
+                }
+            }
+        }
+    }
+}

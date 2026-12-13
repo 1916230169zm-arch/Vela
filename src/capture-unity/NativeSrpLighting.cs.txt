@@ -1,0 +1,77 @@
+using System;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace __NAMESPACE__
+{
+    // Supply live Unity lights to the forward material in source units. Each
+    // import has a separate uniform namespace, including the edit-mode preview.
+    [ExecuteAlways,DisallowMultipleComponent]
+    public sealed class NativeSrpLighting : MonoBehaviour
+    {
+        [Serializable] public struct Emitter {
+            public Light light;
+            public float decay;
+            public bool finiteRange;
+        }
+        public Emitter[] emitters;
+        public Texture3D grade;
+        public Mesh panoramaCube;
+        public float gradeRange;
+        public NativeShadowMap shadow;
+        public float bias,normalBias;
+        const int MaxLights=32;
+        const string Prefix="_NativeSrp___IMPORT_ID__";
+        readonly Vector4[] positions=new Vector4[MaxLights],directions=new Vector4[MaxLights],
+            colors=new Vector4[MaxLights],parameters=new Vector4[MaxLights];
+        void OnEnable(){RenderPipelineManager.beginCameraRendering+=Bind;}
+        void OnDisable(){RenderPipelineManager.beginCameraRendering-=Bind;}
+        void Bind(ScriptableRenderContext context,Camera eye)
+        {
+            if(!eye||eye.cameraType==CameraType.Preview||
+               eye.cameraType!=CameraType.SceneView&&eye.gameObject.scene!=gameObject.scene)return;
+            // HDRP ignores RenderSettings.skybox. Submit the source panorama
+            // only for the original view and omit the UI clear/detail cameras.
+            if(panoramaCube&&RenderSettings.skybox&&RenderSettings.skybox.HasProperty("_Panorama")&&
+               (eye.gameObject==gameObject||eye.cameraType==CameraType.SceneView)){
+                float extent=eye.orthographic?Mathf.Max(eye.orthographicSize*eye.aspect,eye.orthographicSize)*2.1f:eye.farClipPlane;
+                var matrix=Matrix4x4.TRS(eye.transform.position,Quaternion.identity,Vector3.one*extent);
+                Graphics.DrawMesh(panoramaCube,matrix,RenderSettings.skybox,gameObject.layer,eye,0,null,
+                    ShadowCastingMode.Off,false,null,LightProbeUsage.Off);
+            }
+            Shader.SetGlobalVector(Prefix+"Sky",RenderSettings.ambientSkyColor.linear);
+            Shader.SetGlobalVector(Prefix+"Ground",RenderSettings.ambientGroundColor.linear);
+            Shader.SetGlobalVector(Prefix+"Middle",RenderSettings.ambientEquatorColor.linear);
+            Shader.SetGlobalVector(Prefix+"Fog",new Vector4(RenderSettings.fog?(int)RenderSettings.fogMode:0,
+                RenderSettings.fogDensity,RenderSettings.fogStartDistance,RenderSettings.fogEndDistance));
+            Shader.SetGlobalVector(Prefix+"FogColor",RenderSettings.fogColor.linear);
+            Shader.SetGlobalVector(Prefix+"Domain",grade?new Vector4(gradeRange,grade.width,0,0):Vector4.zero);
+            if(grade)Shader.SetGlobalTexture(Prefix+"Grade",grade);
+            int count=0;
+            foreach(var entry in emitters??Array.Empty<Emitter>()){
+                var l=entry.light;
+                if(!l||!l.isActiveAndEnabled||l.intensity<=0||(l.cullingMask&eye.cullingMask)==0)continue;
+                bool sun=l.type==LightType.Directional,spot=l.type==LightType.Spot;
+                var p=l.transform.position;var d=l.transform.forward;
+                var c=l.color.linear*(l.intensity/Mathf.PI);
+                positions[count]=new Vector4(p.x,p.y,p.z,entry.finiteRange?1/Mathf.Max(.001f,l.range):0);
+                directions[count]=new Vector4(d.x,d.y,d.z,spot?Mathf.Cos(.5f*l.spotAngle*Mathf.Deg2Rad):-1);
+                colors[count]=new Vector4(c.r,c.g,c.b,spot?Mathf.Cos(.5f*l.innerSpotAngle*Mathf.Deg2Rad):0);
+                bool casts=shadow&&shadow.source==l&&shadow.isActiveAndEnabled&&shadow.Depth&&l.shadows!=LightShadows.None;
+                if(casts){
+                    Shader.SetGlobalTexture(Prefix+"Shadow",shadow.Depth);
+                    Shader.SetGlobalMatrix(Prefix+"VP",shadow.SourceVP);
+                    Shader.SetGlobalVector(Prefix+"Filter",new Vector4(1f/shadow.width,1f/shadow.height,bias,normalBias));
+                }
+                parameters[count]=new Vector4(Mathf.Max(0,entry.decay),sun?1:0,casts?l.shadowStrength:0,l.shadows==LightShadows.Soft?1:0);
+                if(++count==MaxLights)break;
+            }
+            Shader.SetGlobalInt(Prefix+"Count",count);
+            if(count==0)return;
+            Shader.SetGlobalVectorArray(Prefix+"Positions",positions);
+            Shader.SetGlobalVectorArray(Prefix+"Directions",directions);
+            Shader.SetGlobalVectorArray(Prefix+"Colors",colors);
+            Shader.SetGlobalVectorArray(Prefix+"Params",parameters);
+        }
+    }
+}

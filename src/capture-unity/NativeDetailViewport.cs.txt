@@ -1,0 +1,120 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.UIElements;
+
+namespace __NAMESPACE__
+{
+    // Model and camera belong to the scene. The UI window contains only the live
+    // render target, so geometry, material and projection remain editable.
+    public sealed class NativeDetailViewport : MonoBehaviour
+    {
+        [Serializable] public class Binding { public string canvas,camera; }
+        [Serializable] public class Source {
+            public string root,camera;
+            public float[] background,target;
+            public int mouse;
+            public bool rightRotate;
+            public GameObject model;
+            public Camera view;
+        }
+        public NativeInteractionUI ui;
+        public Source[] views;
+        Source active;
+        public Camera CurrentView => active?.view;
+        public void ResetView(){
+            if(orbit&&active?.target?.Length==3){
+                orbit.settings.target=new Vector3(active.target[0],active.target[1],active.target[2]);
+                orbit.Home();
+            }
+        }
+        VisualElement canvas;
+        Image image;
+        RenderTexture texture;
+        NativeOrbitControls orbit;
+        Vector2 last;
+        int pointer=-1;
+#if UNITY_EDITOR
+        public void Install(NativeInteractionUI document,Camera main,Source[] sources,Dictionary<string,Transform> nodes)
+        {
+            ui=document;views=sources;
+            int layer=31;
+            while(layer>7&&!String.IsNullOrEmpty(LayerMask.LayerToName(layer)))layer--;
+            if(layer<=7){Debug.LogWarning("没有可用的独立相机图层，无法启用附加视口。",this);return;}
+            main.cullingMask&=~(1<<layer);
+            foreach(var item in sources){
+                if(!nodes.TryGetValue(item.root,out var model)||!nodes.TryGetValue(item.camera,out var camera))continue;
+                item.model=model.gameObject;item.view=camera.GetComponent<Camera>();
+                if(!item.view)continue;
+                foreach(var child in model.GetComponentsInChildren<Transform>(true))child.gameObject.layer=layer;
+                var view=item.view;
+                view.enabled=false;view.cullingMask=1<<layer;view.clearFlags=CameraClearFlags.SolidColor;
+                if(item.background?.Length==3)NativePipeline.SetBackground(view,new Color(item.background[0],item.background[1],item.background[2]).gamma);
+                if(main.TryGetComponent(out NativeComposite grade))view.gameObject.AddComponent<NativeComposite>().grade=grade.grade;
+                if(item.target?.Length==3){
+                    var controls=view.gameObject.AddComponent<NativeOrbitControls>();
+                    controls.settings.target=new Vector3(item.target[0],item.target[1],item.target[2]);
+                    controls.settings.homePosition=view.transform.position;
+                    controls.enabled=false;
+                }
+            }
+        }
+#endif
+        void OnDisable(){Show(null);}
+        public void Show(Binding selected)
+        {
+            pointer=-1;
+            var item=String.IsNullOrEmpty(selected?.canvas)||!ui||views==null?null:Array.Find(views,v=>v.camera==selected.camera);
+            var next=item==null||!item.view||!item.model?null:ui.FindControl(selected.canvas);
+            if(active!=null){
+                if(active.view){active.view.enabled=false;active.view.targetTexture=null;}
+                if(active.model)active.model.SetActive(false);
+                if(image!=null)image.RemoveFromHierarchy();
+                if(texture&&next==null){texture.Release();Destroy(texture);texture=null;}
+                image=null;active=null;canvas=null;orbit=null;
+            }
+            if(next==null)return;
+            canvas=next;
+            active=item;active.model.SetActive(true);
+            orbit=active.view.GetComponent<NativeOrbitControls>();
+            ResetView();
+            image=new Image{name="native-detail-camera",scaleMode=ScaleMode.StretchToFill};
+            image.style.position=Position.Absolute;
+            image.style.left=image.style.top=image.style.right=image.style.bottom=0;
+            image.RegisterCallback<PointerDownEvent>(e=>{
+                if(!orbit||pointer>=0||e.button!=(item.mouse==0?0:1)&&!(item.rightRotate&&e.button==1))return;
+                last=e.position;pointer=e.pointerId;image.CapturePointer(pointer);e.StopPropagation();
+            });
+            image.RegisterCallback<PointerMoveEvent>(e=>{
+                if(!orbit||pointer!=e.pointerId)return;
+                var now=(Vector2)e.position;
+                orbit.Drag(0,now-last,canvas.worldBound.height);last=now;e.StopPropagation();
+            });
+            image.RegisterCallback<PointerUpEvent>(e=>{
+                if(e.pointerId==pointer){image.ReleasePointer(pointer);pointer=-1;}
+            });
+            image.RegisterCallback<PointerCaptureOutEvent>(e=>pointer=-1);
+            image.RegisterCallback<WheelEvent>(e=>{
+                if(!orbit)return;orbit.Wheel(e.delta.y*30,e.mousePosition);e.StopPropagation();
+            });
+            canvas.hierarchy.Insert(0,image);
+        }
+        void LateUpdate()
+        {
+            if(active==null||!active.view||canvas?.panel==null)return;
+            var area=canvas.worldBound;
+            if(!(area.width>0&&area.height>0)){active.view.enabled=false;return;}
+            int w=Mathf.Clamp(Mathf.RoundToInt(area.width),1,4096),h=Mathf.Clamp(Mathf.RoundToInt(area.height),1,4096);
+            if(!texture||texture.width!=w||texture.height!=h){
+                var previous=texture;
+                texture=new RenderTexture(w,h,24){name="Detail viewport",hideFlags=HideFlags.DontSave};
+                texture.Create();
+                if(previous){previous.Release();Destroy(previous);}
+            }
+            if(active.view.targetTexture!=texture){active.view.targetTexture=texture;active.view.aspect=(float)w/h;}
+            if(image.image!=texture)image.image=texture;
+            active.view.enabled=true;
+            if(orbit)orbit.Step(Time.deltaTime,false);
+        }
+    }
+}

@@ -1,0 +1,190 @@
+using UnityEngine;
+namespace __NAMESPACE__
+{
+    [ExecuteAlways, RequireComponent(typeof(Camera)), AddComponentMenu("Three to Unity/Source Color Grade")]
+    public sealed class NativeComposite : MonoBehaviour
+    {
+        public Material grade;
+        public Material display;
+        [HideInInspector] public string colorSampler,haloSampler;
+        Material liveDisplay;
+        public Texture2D highlightCurve,highlightBlend;
+        [Min(0)] public float intensity;
+        [Min(.001f)] public float range;
+        [Tooltip("从细到宽各级光晕的权重。")] public float[] weights;
+        [Tooltip("实测双轴泛光核，从中心到边缘。")] public float[] kernel;
+        public Vector2 highlightScale;
+        public bool bypassBloom;
+        [Range(.01f,4)] public float sampleStep=1;
+
+        public Material volume;
+        [Min(0)] public float volumeGain;
+        [Range(.125f,1)] public float volumeScale;
+        public Light volumeLight;
+        public NativeShadowMap volumeShadows;
+        [HideInInspector] public string shadowProjection,shadowSampler,sunDirection;
+        Material liveVolume;
+        static readonly Matrix4x4 flip=Matrix4x4.Scale(new Vector3(1,1,-1));
+        void OnPreCull()
+        {
+            if(display||volume&&volumeGain>0)GetComponent<Camera>().depthTextureMode|=DepthTextureMode.Depth;
+        }
+
+        RenderTexture Integrate(RenderTexture source)
+        {
+            var eye=GetComponent<Camera>();
+            if(!liveVolume||liveVolume.shader!=volume.shader){
+                if(liveVolume)Release(liveVolume);
+                liveVolume=new Material(volume){hideFlags=HideFlags.HideAndDontSave};
+            }else liveVolume.CopyPropertiesFromMaterial(volume);
+            liveVolume.SetFloat("_SourceTime",Application.isPlaying?Time.time:0);
+            // Keep camera.projectionMatrix in source clip space. The full-screen
+            // draw has already mapped the render target UV convention.
+            liveVolume.SetMatrix("_TuInvProjection",eye.projectionMatrix.inverse);
+            liveVolume.SetMatrix("_TuCamWorld",flip*eye.cameraToWorldMatrix);
+            liveVolume.SetTexture(shadowSampler,volumeShadows.ActiveMap);
+            liveVolume.SetMatrix(shadowProjection,volumeShadows.SourceVP);
+            if(!string.IsNullOrEmpty(sunDirection))
+                liveVolume.SetVector(sunDirection,flip.MultiplyVector(-volumeLight.transform.forward));
+            int w=Mathf.Max(1,Mathf.RoundToInt(source.width*volumeScale));
+            int h=Mathf.Max(1,Mathf.RoundToInt(source.height*volumeScale));
+            var rays=Layer(w,h);
+            try{
+                Graphics.Blit(source,rays,liveVolume,0);
+                var scratch=Layer(w,h);
+                try{
+                    runtime.SetVector("_Axis",new Vector4(1f/w,0,0,0));
+                    Graphics.Blit(rays,scratch,runtime,4);
+                    runtime.SetVector("_Axis",new Vector4(0,1f/h,0,0));
+                    Graphics.Blit(scratch,rays,runtime,4);
+                }finally{RenderTexture.ReleaseTemporary(scratch);}
+                return rays;
+            }catch{RenderTexture.ReleaseTemporary(rays);throw;}
+        }
+
+        Material runtime,original;
+        readonly RenderTexture[] levels=new RenderTexture[8];
+        static void Release(Material m){if(Application.isPlaying)Destroy(m);else DestroyImmediate(m);}
+        void OnDisable()
+        {
+            if(liveDisplay)Release(liveDisplay);
+            liveDisplay=null;
+            if(runtime)Release(runtime);
+            if(liveVolume)Release(liveVolume);
+            liveVolume=null;
+            runtime=null;original=null;
+        }
+        static RenderTexture Layer(int w,int h)
+        {
+            var rt=RenderTexture.GetTemporary(w,h,0,RenderTextureFormat.ARGBHalf,RenderTextureReadWrite.Linear);
+            rt.filterMode=FilterMode.Bilinear;rt.wrapMode=TextureWrapMode.Clamp;
+            return rt;
+        }
+        void Present(RenderTexture source,RenderTexture destination,Material fallback,RenderTexture bloom)
+        {
+            var eye=GetComponent<Camera>();
+            if(!display||!display.shader.isSupported||!eye.orthographic||QualitySettings.activeColorSpace!=ColorSpace.Linear||
+                string.IsNullOrEmpty(colorSampler)){
+                Graphics.Blit(source,destination,fallback,0);return;
+            }
+            if(!liveDisplay||liveDisplay.shader!=display.shader){
+                if(liveDisplay)Release(liveDisplay);
+                liveDisplay=new Material(display){hideFlags=HideFlags.HideAndDontSave};
+            }else liveDisplay.CopyPropertiesFromMaterial(display);
+            liveDisplay.SetMatrix("_TuInvProjection",eye.projectionMatrix.inverse);
+            liveDisplay.SetMatrix("_TuCamWorld",flip*eye.cameraToWorldMatrix);
+            liveDisplay.SetFloat("_SourceTime",Application.isPlaying?Time.time:0);
+            liveDisplay.SetTexture(colorSampler,source);
+            bool useHalo=!string.IsNullOrEmpty(haloSampler);
+            if(useHalo)liveDisplay.SetTexture(haloSampler,bloom?(Texture)bloom:Texture2D.blackTexture);
+            try{Graphics.Blit(source,destination,liveDisplay,0);}
+            finally{
+                liveDisplay.SetTexture(colorSampler,null);
+                if(useHalo)liveDisplay.SetTexture(haloSampler,null);
+            }
+        }
+        void OnRenderImage(RenderTexture source, RenderTexture destination)
+        {
+            if(!grade||!grade.shader.isSupported){Graphics.Blit(source,destination);return;}
+            // Preserve intermediate scales for bilinear reconstruction, but
+            // omit the entire unused tail of a fitted bloom kernel.
+            int scales=weights==null?0:Mathf.Min(weights.Length,levels.Length);
+            while(scales>0&&!(weights[scales-1]>0))scales--;
+            bool bloom=!bypassBloom&&highlightCurve&&intensity>0&&scales>0&&grade.passCount>=4;
+            bool rays=volume&&volumeGain>0&&volume.shader.isSupported&&volumeLight&&volumeLight.isActiveAndEnabled&&
+                volumeShadows&&volumeShadows.isActiveAndEnabled&&volumeShadows.ActiveMap&&grade.passCount>=5;
+            if((!bloom&&!rays)||
+               !SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.ARGBHalf)){
+                Present(source,destination,grade,null);return;
+            }
+            // Only the transient material holds references to temporary RTs.
+            if(original!=grade||!runtime){
+                OnDisable();
+                original=grade;runtime=new Material(grade){hideFlags=HideFlags.HideAndDontSave};
+            }else runtime.CopyPropertiesFromMaterial(grade);
+            int w=source.width,h=source.height,count=0;
+            RenderTexture combined=null,layer=null;
+            try{
+                runtime.SetFloat("_VolumeGain",rays?volumeGain:0);
+                if(rays){
+                    layer=Integrate(source);
+                    runtime.SetTexture("_Volume",layer);
+                }
+                if(!bloom){
+                    runtime.SetFloat("_Intensity",0);
+                    Graphics.Blit(source,destination,runtime,0);return;
+                }
+                runtime.SetTexture("_Response",highlightCurve);
+                runtime.SetFloat("_DisplayBloom",highlightBlend?1:0);
+                if(highlightBlend)runtime.SetTexture("_HighlightBlend",highlightBlend);
+                runtime.SetVector("_BloomDomain",new Vector4(Mathf.Max(.001f,range),highlightCurve.width,Mathf.Clamp(sampleStep,.01f,4),0));
+                if(kernel?.Length==5&&grade.passCount>=6&&!rays&&!highlightBlend&&highlightScale.x>0&&highlightScale.y>0){
+                    // Collapse adjacent taps by means of hardware bilinear filtering.
+                    // Run both axes at the authored lower resolution.
+                    float a=kernel[1]+kernel[2],b=kernel[3]+kernel[4];
+                    runtime.SetVector("_Pairs",new Vector4(a,b,a>0?1+kernel[2]/a:1,b>0?3+kernel[4]/b:3));
+                    runtime.SetFloat("_Weight",kernel[0]);
+                    w=Mathf.Max(1,Mathf.RoundToInt(w*Mathf.Min(1,highlightScale.x)));
+                    h=Mathf.Max(1,Mathf.RoundToInt(h*Mathf.Min(1,highlightScale.y)));
+                    var bright=levels[0]=Layer(w,h);count=1;
+                    var horizontal=levels[1]=Layer(w,h);count=2;
+                    Graphics.Blit(source,bright,runtime,1);
+                    runtime.SetVector("_Axis",new Vector4(1f/w,0,0,0));
+                    Graphics.Blit(bright,horizontal,runtime,5);
+                    runtime.SetVector("_Axis",new Vector4(0,1f/h,0,0));
+                    Graphics.Blit(horizontal,bright,runtime,5);
+                    runtime.SetTexture("_Halo",bright);runtime.SetFloat("_Intensity",intensity);
+                    Present(source,destination,runtime,bright);
+                    return;
+                }
+                for(int i=0;i<scales;i++){
+                    w=Mathf.Max(1,w/2);h=Mathf.Max(1,h/2);
+                    levels[i]=Layer(w,h);count++;
+                    Graphics.Blit(i==0?source:levels[i-1],levels[i],runtime,i==0?1:2);
+                    if(w==1&&h==1)break;
+                }
+                for(int i=count-1;i>=0;i--){
+                    var level=levels[i];
+                    runtime.SetFloat("_Weight",Mathf.Max(0,weights[i]));
+                    runtime.SetTexture("_Lower",combined?(Texture)combined:Texture2D.blackTexture);
+                    var next=Layer(level.width,level.height);
+                    try{
+                        if(weights[i]<=0&&combined)Graphics.Blit(combined,next);
+                        else Graphics.Blit(level,next,runtime,3);
+                    }
+                    catch{RenderTexture.ReleaseTemporary(next);throw;}
+                    if(combined)RenderTexture.ReleaseTemporary(combined);
+                    combined=next;
+                }
+                runtime.SetTexture("_Halo",combined);runtime.SetFloat("_Intensity",intensity);
+                Present(source,destination,runtime,combined);
+            }finally{
+                runtime.SetTexture("_Halo",null);runtime.SetTexture("_Lower",null);
+                runtime.SetTexture("_Volume",null);
+                if(layer)RenderTexture.ReleaseTemporary(layer);
+                if(combined)RenderTexture.ReleaseTemporary(combined);
+                for(int i=0;i<count;i++){RenderTexture.ReleaseTemporary(levels[i]);levels[i]=null;}
+            }
+        }
+    }
+}

@@ -1,0 +1,112 @@
+using System;
+using System.Reflection;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace __NAMESPACE__
+{
+    // Package references are optional. Resolve the components from the selected
+    // pipeline assembly so the same import also compiles in a Built-in project.
+    public static class NativePipeline
+    {
+        public static RenderPipelineAsset Asset {
+            get {
+                var active=GraphicsSettings.currentRenderPipeline;
+                if(active)return active;
+                var quality=QualitySettings.renderPipeline;
+#if UNITY_2021_2_OR_NEWER
+                return quality?quality:GraphicsSettings.defaultRenderPipeline;
+#else
+                return quality?quality:GraphicsSettings.renderPipelineAsset;
+#endif
+            }
+        }
+        public static bool HighDefinition=>Asset&&Asset.GetType().Name.Contains("HDRenderPipeline");
+        public static bool Universal=>Asset&&Asset.GetType().Name.Contains("UniversalRenderPipeline");
+        public static bool Supported=>HighDefinition||Universal;
+
+        static Component Additional(GameObject target,string suffix)
+        {
+            var pipeline=Asset;
+            if(!pipeline)return null;
+            var name=HighDefinition?"UnityEngine.Rendering.HighDefinition.HDAdditional":
+                Universal?"UnityEngine.Rendering.Universal.UniversalAdditional":null;
+            if(name==null)return null;
+            var type=pipeline.GetType().Assembly.GetType(name+suffix);
+            if(type==null)return null;
+            var component=target.GetComponent(type);
+            return component?component:target.AddComponent(type);
+        }
+        public static void SetupCamera(Camera camera,bool needsDepth=false)
+        {
+            var data=Additional(camera.gameObject,"CameraData");
+            if(!data)return;
+            var type=data.GetType();
+            if(HighDefinition){
+                var mode=type.GetField("clearColorMode");
+                if(mode!=null)mode.SetValue(data,Enum.Parse(mode.FieldType,"Color"));
+                type.GetField("backgroundColorHDR")?.SetValue(data,camera.backgroundColor.linear);
+                PreserveSourceColor(data);
+            }
+            else if(needsDepth)type.GetProperty("requiresDepthTexture")?.SetValue(data,true);
+        }
+        public static void SetBackground(Camera camera,Color value)
+        {
+            camera.backgroundColor=value;
+            if(!HighDefinition)return;
+            var data=Additional(camera.gameObject,"CameraData");
+            if(data)data.GetType().GetField("backgroundColorHDR")?.SetValue(data,value.linear);
+        }
+        // Our surface already applies the source display transform and fog.
+        // HDRP template volumes would apply ACES, exposure and bloom a second
+        // time, including to the clear color. Override only these cameras.
+        static void PreserveSourceColor(Component data)
+        {
+            var type=data.GetType();
+            // The public FrameSettings accessor returns by ref. Update the
+            // serialized struct and mask together, preserving all other bits.
+            var settingsField=type.GetField("m_RenderingPathCustomFrameSettings",
+                BindingFlags.Instance|BindingFlags.NonPublic|BindingFlags.Public);
+            var overrideField=type.GetField("renderingPathCustomFrameSettingsOverrideMask");
+            var maskField=overrideField?.FieldType.GetField("mask");
+            var bit=maskField?.FieldType.GetProperty("Item",new[]{typeof(uint)});
+            var option=type.Assembly.GetType("UnityEngine.Rendering.HighDefinition.FrameSettingsField");
+            var enable=option==null?null:settingsField?.FieldType.GetMethod("SetEnabled",new[]{option,typeof(bool)});
+            var custom=type.GetField("customRenderingSettings");
+            if(enable==null||bit?.CanWrite!=true||custom==null){
+                Debug.LogWarning("无法访问 HDRP 相机帧设置，请检查默认曝光和色调映射。",data);
+                return;
+            }
+            var settings=settingsField.GetValue(data);
+            var overrides=overrideField.GetValue(data);
+            var mask=maskField.GetValue(overrides);
+            foreach(string name in new[]{"Postprocess","ExposureControl","AtmosphericScattering"}){
+                if(!Enum.IsDefined(option,name))continue;
+                var field=Enum.Parse(option,name);
+                enable.Invoke(settings,new object[]{field,false});
+                bit.SetValue(mask,true,new object[]{Convert.ToUInt32(field)});
+            }
+            maskField.SetValue(overrides,mask);
+            settingsField.SetValue(data,settings);
+            overrideField.SetValue(data,overrides);
+            custom.SetValue(data,true);
+        }
+        public static void SetupLight(Light light)
+        {
+            float intensity=light.intensity;
+            var data=Additional(light.gameObject,"LightData");
+            if(!data||!HighDefinition)return;
+            // Directionals carry illuminance and point/spot emitters carry
+            // luminous intensity. HDRP 14 owns these fields on its component.
+#if UNITY_6000_0_OR_NEWER
+            light.lightUnit=light.type==LightType.Directional?LightUnit.Lux:LightUnit.Candela;
+#else
+            var type=data.GetType();
+            var unit=type.GetProperty("lightUnit");
+            if(unit!=null)unit.SetValue(data,Enum.Parse(unit.PropertyType,light.type==LightType.Directional?"Lux":"Candela"));
+            type.GetProperty("intensity")?.SetValue(data,intensity);
+#endif
+            light.intensity=intensity;
+        }
+    }
+}

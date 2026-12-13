@@ -1,0 +1,82 @@
+using UnityEngine;
+using UnityEngine.UIElements;
+
+namespace __NAMESPACE__
+{
+    // The source canvas excludes HTML overlays. Keep a single frozen GPU copy
+    // of its composited camera output, independent of the live viewport.
+    public sealed class NativeFramePreview : MonoBehaviour
+    {
+        [System.Serializable] public class Layout {
+            public string fit,alt;
+            public Color background;
+        }
+
+        Camera eye;
+        NativeInteractionUI ui;
+        Layout pending;
+        int requestedAt;
+        RenderTexture still;
+        Button cover;
+        public bool IsOpen => cover!=null;
+        public RenderTexture Snapshot => still;
+
+        public void Request(NativeInteractionUI owner,Camera camera,Layout layout) {
+            Close();
+            ui=owner;eye=camera;pending=layout;requestedAt=Time.frameCount;
+        }
+
+        void LateUpdate() {
+            if(pending==null || Time.frameCount==requestedAt)return;
+            if(!ui||!eye||!ui.Document){Close();return;}
+            var root=ui.Document.rootVisualElement;
+            if(root?.panel==null)return;
+            var frame=eye.targetTexture;
+            if(frame&&(!frame.IsCreated()||frame.width<=1||frame.height<=1))return;
+            var layout=pending;
+            pending=null;
+            var old=RenderTexture.active;
+            try {
+                int w=frame?frame.width:Mathf.Max(1,eye.pixelWidth);
+                int h=frame?frame.height:Mathf.Max(1,eye.pixelHeight);
+                still=new RenderTexture(w,h,frame?0:24,RenderTextureFormat.ARGB32){
+                    name="Captured camera output",hideFlags=HideFlags.DontSave,
+                    wrapMode=TextureWrapMode.Clamp,filterMode=FilterMode.Bilinear
+                };
+                if(!still.Create()){Close();return;}
+                if(frame)Graphics.Blit(frame,still);
+                else{
+                    eye.targetTexture=still;
+                    try{eye.Render();}finally{eye.targetTexture=null;}
+                }
+                cover=new Button(Close){name="native-frame-preview",focusable=true};
+                cover.ClearClassList();
+                var s=cover.style;
+                s.position=Position.Absolute;
+                s.left=s.top=s.bottom=s.right=0;
+                s.marginLeft=s.marginRight=s.marginTop=s.marginBottom=0;
+                s.paddingLeft=s.paddingRight=s.paddingTop=s.paddingBottom=0;
+                s.borderLeftWidth=s.borderTopWidth=s.borderBottomWidth=s.borderRightWidth=0;
+                s.borderTopLeftRadius=s.borderTopRightRadius=s.borderBottomLeftRadius=s.borderBottomRightRadius=0;
+                s.backgroundColor=layout.background;
+                var picture=new Image {
+                    name="native-frame-image",image=still,pickingMode=PickingMode.Ignore,
+                    scaleMode=layout.fit=="cover"?ScaleMode.ScaleAndCrop:
+                              layout.fit=="fill"?ScaleMode.StretchToFill:ScaleMode.ScaleToFit
+                };
+                picture.style.position=Position.Absolute;
+                picture.style.left=picture.style.right=picture.style.top=picture.style.bottom=0;
+                cover.Add(picture);root.Add(cover);
+                cover.BringToFront();
+            }catch(System.Exception ex){Close();Debug.LogException(ex,this);}
+            finally{RenderTexture.active=old;}
+        }
+
+        public void Close(){
+            pending=null;
+            if(cover!=null){cover.RemoveFromHierarchy();cover=null;}
+            if(still){still.Release();Destroy(still);still=null;}
+        }
+        void OnDisable(){Close();}
+    }
+}

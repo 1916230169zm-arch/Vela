@@ -1,0 +1,635 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Runtime.CompilerServices;
+using UnityEngine;
+using UnityEngine.Events;
+using UnityEngine.SceneManagement;
+using UnityEngine.UIElements;
+#if ENABLE_INPUT_SYSTEM && !ENABLE_LEGACY_INPUT_MANAGER
+using UnityEngine.InputSystem;
+#endif
+
+namespace __NAMESPACE__
+{
+    [Serializable] public class NativeCssEffect { public string target,property,off,on; }
+    [Serializable] public class NativeDomGuard { public string op,operand; public bool invert; }
+    [Serializable] public class NativeDomRule
+    {
+        public string @event,kind,target,property,value,prefix,suffix,source,gate,alternateText;
+        public bool useValue,initial;
+        public int press;
+        public float slope,offset;
+        public NativeCssEffect[] effects;
+        public NativeDomGuard[] guards;
+    }
+    [Serializable] public class NativeControlBinding
+    {
+        public string id,elementName,page,targetPage,audioKey,disclosureParent;
+        public string[] labels,values;
+        public string radioGroup,labelFor,placeholder,controlValue;
+        public bool hidden,cssHidden,disabled,disclosure,overlay,closed,nativeRange,modal;
+        public Color accent;
+        public bool hasInitialSliderValue;
+        public float initialSliderValue;
+        public float step,min;
+        public int initialSelection;
+        public NativeDomRule[] rules;
+        [NonSerialized] public bool alternatePress;
+        public UnityEvent onClick=new UnityEvent();
+        public UnityEvent<string> onSelection=new UnityEvent<string>();
+    }
+    [Serializable] public class NativePageBinding { public string id,elementName; }
+    [Serializable] public class NativeSceneLink { public string route,scene; }
+    [Serializable] public class NativeSceneChoice { public string input,title,scene; }
+    [Serializable] public class NativeAnchorBinding { public string route,page,target; }
+    [Serializable] public class NativeScrollBinding {
+        public string id,scrollName,contentName;
+        public bool scrollX,scrollY;
+        public float scrollW,scrollH,clientW,clientH,offsetX,offsetY;
+        public Color background;
+    }
+    [Serializable] public class NativeAudioBinding
+    {
+        public string key,page;
+        public bool autoplay;
+        public AudioSource source;
+        [NonSerialized] public bool paused;
+        [NonSerialized] public bool fading;
+        float targetVolume,fadeSeconds;
+        public void Fade(float level,float seconds){
+            if(!source)return;
+            targetVolume=Mathf.Clamp01(level);fadeSeconds=seconds;
+            if(level>0)Play();
+            fading=seconds>0;
+            if(!fading)source.volume=targetVolume;
+        }
+        public void StepGain(float dt){
+            if(!fading||!source)return;
+            float next=targetVolume+(source.volume-targetVolume)*Mathf.Exp(-dt/fadeSeconds);
+            if(Mathf.Abs(next-targetVolume)<.00001f){next=targetVolume;fading=false;}
+            source.volume=next;
+        }
+        public void Play(){
+            if(!source||!source.clip||source.isPlaying)return;
+            if(paused)source.UnPause();else source.Play();
+            paused=false;
+        }
+        public void Pause(){if(source&&source.isPlaying){source.Pause();paused=true;}}
+    }
+
+    [RequireComponent(typeof(UIDocument))]
+    public class NativeInteractionUI : MonoBehaviour
+    {
+        public static event Action<NativeInteractionUI,string> ControlInvoked;
+        public static event Action<NativeInteractionUI,string,string> SelectionInvoked;
+        public static event Action<NativeInteractionUI,string> CanvasStarted;
+        public static event Action<NativeInteractionUI,string,string,float> NumericInvoked;
+        public static event Action<NativeInteractionUI,string,string,string,bool> ValueInvoked;
+        public void NotifyCanvasStart(string elementName){CanvasStarted?.Invoke(this,elementName);}
+        public void SetSourceDisplay(string elementName,bool isHidden,bool cssIsHidden){
+            if(!metadata.ContainsKey(elementName))return;
+            hidden[elementName]=isHidden;cssHidden[elementName]=cssIsHidden;Display(elementName);
+        }
+        public string initialPage,mainCanvasElementName,sceneRoute;
+        public NativeSceneLink[] sceneLinks;
+        public NativeSceneChoice[] sceneChoices;
+        static string nextScene,nextAnchor;
+        bool loadingScene;
+        public NativePageBinding[] pages;
+        public NativeControlBinding[] bindings;
+        public NativeAudioBinding[] audioBindings;
+        public NativeAnchorBinding[] anchors;
+        public NativeScrollBinding[] scrollAreas;
+        public string currentPage {get;private set;}
+        public UIDocument Document {get{return GetComponent<UIDocument>();}}
+        public VisualElement MainCanvas {get{return !string.IsNullOrEmpty(mainCanvasElementName)?Document.rootVisualElement?.Q<VisualElement>(mainCanvasElementName):null;}}
+        public static string ButtonLabel(Button button)
+        {
+            if(button==null)return "";
+            if(!string.IsNullOrEmpty(button.text))return button.text;
+            var parts=new List<string>();
+            button.Query<Label>().ForEach(label=>{if(!string.IsNullOrEmpty(label.text))parts.Add(label.text);});
+            return parts.Count>0?string.Join(" ",parts):button.tooltip;
+        }
+        VisualElement root;
+        readonly List<Action> cleanup=new List<Action>();
+        readonly List<Action> audioStatus=new List<Action>();
+        readonly ConditionalWeakTable<Slider,object> initializedSliders=new ConditionalWeakTable<Slider,object>();
+        readonly Dictionary<string,NativeAudioBinding> audioByKey=new Dictionary<string,NativeAudioBinding>();
+        string previousPage;
+        string activeBasePage;float nextAudioStatus;
+        readonly Dictionary<string,VisualElement> elements=new Dictionary<string,VisualElement>();
+        public VisualElement FindControl(string key){
+            if(String.IsNullOrEmpty(key))return null;
+            return elements.TryGetValue(key,out var el)?el:root?.Q(key);
+        }
+        readonly Dictionary<string,bool> hidden=new Dictionary<string,bool>(),cssHidden=new Dictionary<string,bool>(),classes=new Dictionary<string,bool>();
+        readonly Dictionary<string,bool> folded=new Dictionary<string,bool>();
+        internal bool IsFolded(string key)=>folded.TryGetValue(key,out var closed)&&closed;
+        readonly Dictionary<string,NativeControlBinding> metadata=new Dictionary<string,NativeControlBinding>();
+        static readonly CultureInfo Format=CultureInfo.InvariantCulture;
+
+        void OnEnable(){Bind();}
+        void Start(){if(root==null||root!=Document.rootVisualElement)Bind();}
+        struct KeyRoute {
+            public NativeControlBinding owner;
+            public string name;
+            public KeyCode key;
+            public bool release;
+            public int letterCase;
+            public int index;
+            public bool Accepts(bool shift){return letterCase==0||(letterCase>0)==shift;}
+        }
+        readonly List<KeyRoute> pageKeys=new List<KeyRoute>();
+        void RegisterKeys(NativeControlBinding entry){
+            if(entry.rules==null)return;
+            for(int i=0;i<entry.rules.Length;i++){
+                var rule=entry.rules[i];
+                var name=rule.@event;if(String.IsNullOrEmpty(name))continue;
+                int separator=name.IndexOf(':');if(separator<0)continue;
+                var kind=name.Substring(0,separator);
+                int letterCase=kind.EndsWith("Upper",StringComparison.Ordinal)?1:kind.EndsWith("Lower",StringComparison.Ordinal)?-1:0;
+                if(letterCase!=0)kind=kind.Substring(0,kind.Length-5);
+                bool up=kind=="keyup";if(!up&&kind!="keydown")continue;
+                KeyCode key;
+                if(!Enum.TryParse(name.Substring(separator+1),out key)||key==KeyCode.None||!Enum.IsDefined(typeof(KeyCode),key))continue;
+                // Preserve interleaved physical-code and letter-case effects.
+                pageKeys.Add(new KeyRoute{owner=entry,key=key,name=name,release=up,letterCase=letterCase,index=i});
+            }
+        }
+        public bool DispatchShortcut(KeyCode key,bool released,bool shift=false){
+            bool matched=false;
+            var page=activeBasePage;
+            foreach(var route in pageKeys){
+                if(route.owner.page!=page||route.key!=key||route.release!=released||!route.Accepts(shift))continue;
+                DispatchRules(route.owner,route.name,"",route.index);matched=true;
+            }
+            return matched;
+        }
+        void Bind()
+        {
+            Unbind();root=Document.rootVisualElement;if(root==null)return;
+            // One walk replaces a full UXML search per widget for large pages.
+            root.Query<VisualElement>().ForEach(v=>{
+                if(!String.IsNullOrEmpty(v.name)&&!elements.ContainsKey(v.name))elements.Add(v.name,v);
+            });
+            foreach(var sound in audioBindings??new NativeAudioBinding[0])if(sound.source)audioByKey[sound.key]=sound;
+            root.pickingMode=PickingMode.Ignore;
+            foreach(var slot in scrollAreas??new NativeScrollBinding[0])BindScroll(slot);
+            foreach(var entry in bindings??new NativeControlBinding[0]){
+                var el=FindControl(entry.elementName);if(el==null)continue;
+                metadata[entry.elementName]=entry;elements[entry.elementName]=el;hidden[entry.elementName]=entry.hidden;cssHidden[entry.elementName]=entry.cssHidden;
+                RegisterKeys(entry);
+                if(entry.disclosure||entry.overlay)folded[entry.elementName]=entry.closed;
+                if(entry.disabled)el.SetEnabled(false);
+                NativeAudioBinding audio;
+                if(!string.IsNullOrEmpty(entry.audioKey)&&audioByKey.TryGetValue(entry.audioKey,out audio))BindAudio(entry,el,audio);
+                if(Array.Exists(entry.rules??new NativeDomRule[0],r=>r.@event=="pointerdown"||r.@event=="pointerup"||r.@event=="pointercancel")){
+                    EventCallback<PointerDownEvent> down=e=>{if(e.isPrimary&&e.button==0)Dispatch(entry,"pointerdown","");};
+                    EventCallback<PointerUpEvent> up=e=>{if(e.isPrimary&&e.button==0)Dispatch(entry,"pointerup","");};
+                    EventCallback<PointerCancelEvent> cancel=e=>Dispatch(entry,"pointercancel","");
+                    el.RegisterCallback(down,TrickleDown.TrickleDown);el.RegisterCallback(up,TrickleDown.TrickleDown);el.RegisterCallback(cancel,TrickleDown.TrickleDown);
+                    cleanup.Add(()=>{el.UnregisterCallback(down,TrickleDown.TrickleDown);el.UnregisterCallback(up,TrickleDown.TrickleDown);el.UnregisterCallback(cancel,TrickleDown.TrickleDown);});
+                }
+                if(!string.IsNullOrEmpty(entry.labelFor)){
+                    var linked=FindControl(entry.labelFor);
+                    EventCallback<ClickEvent> activate=e=>{
+                        if(e.button!=0||linked==null||!linked.enabledInHierarchy)return;
+                        for(var child=e.target as VisualElement;child!=null&&child!=el;child=child.parent)
+                            if(child==linked||child is Button||child is TextField||child is Slider||child is DropdownField||child is Toggle)return;
+                        linked.Focus();
+                        if(linked is Toggle tick)tick.value=!tick.value;
+                    };
+                    el.RegisterCallback(activate);cleanup.Add(()=>el.UnregisterCallback(activate));
+                }
+                var button=el as Button;
+                if(button!=null){
+                    Action click=()=>{Dispatch(entry,"click","");if(!string.IsNullOrEmpty(entry.targetPage))OpenPage(entry.targetPage);
+                        entry.onClick.Invoke();ControlInvoked?.Invoke(this,entry.id);
+                        var choice=Array.Find(sceneChoices??new NativeSceneChoice[0],c=>c.input==entry.id);
+                        if(choice!=null)LoadNative(choice.scene,null);};
+                    button.clicked+=click;cleanup.Add(()=>button.clicked-=click);continue;
+                }
+                var slider=el as Slider;
+                if(slider!=null){BindSlider(entry,slider);continue;}
+                var select=el as DropdownField;
+                if(select!=null){
+                    StyleField(select);
+                    var labels=entry.labels??new string[0];select.choices=new List<string>(labels);
+                    if(labels.Length>0)select.SetValueWithoutNotify(labels[Mathf.Clamp(entry.initialSelection,0,labels.Length-1)]);
+                    EventCallback<ChangeEvent<string>> change=ev=>{
+                        int i=select.index;
+                        string value=i>=0&&entry.values!=null&&i<entry.values.Length?entry.values[i]:ev.newValue;
+                        Dispatch(entry,"input",value);Dispatch(entry,"change",value);entry.onSelection.Invoke(value);
+                        SelectionInvoked?.Invoke(this,entry.id,value);
+                    };
+                    select.RegisterValueChangedCallback(change);cleanup.Add(()=>select.UnregisterValueChangedCallback(change));continue;
+                }
+                var toggle=el as Toggle;
+                if(toggle!=null){
+                    EventCallback<ChangeEvent<bool>> change=ev=>{
+                        bool radio=!string.IsNullOrEmpty(entry.radioGroup);
+                        if(radio)SetChecked(entry,toggle,true);
+                        string v=radio||ev.newValue?"true":"false";
+                        Dispatch(entry,"click",entry.controlValue);
+                        entry.onClick.Invoke();ControlInvoked?.Invoke(this,entry.id);
+                        if(radio&&!ev.newValue)return;
+                        Dispatch(entry,"input",entry.controlValue);Dispatch(entry,"change",entry.controlValue);
+                        entry.onSelection.Invoke(v);SelectionInvoked?.Invoke(this,entry.id,radio?entry.controlValue:v);
+                    };
+                    toggle.RegisterValueChangedCallback(change);cleanup.Add(()=>toggle.UnregisterValueChangedCallback(change));continue;
+                }
+                var field=el as TextField;
+                if(field!=null){
+                    StyleField(field);
+                    if(!string.IsNullOrEmpty(entry.placeholder)){
+                        var hint=new Label(entry.placeholder){pickingMode=PickingMode.Ignore};
+                        hint.style.position=Position.Absolute;hint.style.top=0;hint.style.bottom=0;hint.style.left=field.style.paddingLeft;
+                        hint.style.unityTextAlign=TextAnchor.MiddleLeft;hint.style.opacity=.6f;field.Add(hint);
+                        Action refresh=()=>hint.style.display=string.IsNullOrEmpty(field.value)?DisplayStyle.Flex:DisplayStyle.None;
+                        hints[entry.elementName]=refresh;refresh();
+                        EventCallback<ChangeEvent<string>> updateHint=e=>refresh();
+                        field.RegisterValueChangedCallback(updateHint);
+                        cleanup.Add(()=>{field.UnregisterValueChangedCallback(updateHint);hint.RemoveFromHierarchy();hints.Remove(entry.elementName);});
+                    }
+                    string committed=field.value;
+                    EventCallback<ChangeEvent<string>> change=ev=>{Dispatch(entry,"input",ev.newValue);entry.onSelection.Invoke(ev.newValue);};
+                    EventCallback<FocusOutEvent> leave=ev=>{if(committed!=field.value){committed=field.value;Dispatch(entry,"change",field.value);}};
+                    field.RegisterValueChangedCallback(change);field.RegisterCallback(leave);
+                    cleanup.Add(()=>{field.UnregisterValueChangedCallback(change);field.UnregisterCallback(leave);});
+                }
+            }
+            foreach(var entry in metadata.Values)if(entry.overlay||!string.IsNullOrEmpty(entry.disclosureParent))Display(entry.elementName);
+            EventCallback<KeyDownEvent> escape=e=>{
+                if(e.keyCode!=KeyCode.Escape)return;
+                foreach(var item in metadata.Values)if(item.modal&&folded.ContainsKey(item.elementName)&&!folded[item.elementName]){
+                    folded[item.elementName]=true;Display(item.elementName);e.StopPropagation();break;
+                }
+            };
+            root.RegisterCallback(escape,TrickleDown.TrickleDown);var eventRoot=root;
+            cleanup.Add(()=>eventRoot.UnregisterCallback(escape,TrickleDown.TrickleDown));
+            string page=initialPage;
+            if(nextScene==gameObject.scene.path){page=nextAnchor??page;nextAnchor=null;nextScene=null;}
+            ShowPage(page,false);
+        }
+        readonly Dictionary<string,Action> hints=new Dictionary<string,Action>();
+        static void StyleField(VisualElement field)
+        {
+            var input=field.Q<VisualElement>(className:"unity-base-field__input");
+            if(input==null)return;
+            input.style.backgroundColor=Color.clear;
+            input.style.color=field.style.color;
+            var text=input.Q<TextElement>(className:"unity-base-popup-field__text");
+            if(text!=null)text.style.color=field.style.color;
+            var arrow=input.Q<VisualElement>(className:"unity-base-popup-field__arrow");
+            if(arrow!=null){
+                arrow.style.unityBackgroundImageTintColor=field.style.color;
+                arrow.style.borderTopColor=field.style.color;
+            }
+        }
+        void SetChecked(NativeControlBinding item,Toggle box,bool state)
+        {
+            box.SetValueWithoutNotify(state);
+            if(!state||string.IsNullOrEmpty(item.radioGroup))return;
+            foreach(var peer in metadata.Values)
+                if(peer!=item&&peer.radioGroup==item.radioGroup&&elements[peer.elementName] is Toggle other)
+                    other.SetValueWithoutNotify(false);
+        }
+        void BindScroll(NativeScrollBinding slot)
+        {
+            var scroll=root.Q<ScrollView>(slot.scrollName);var content=root.Q<VisualElement>(slot.contentName);
+            if(scroll==null||content==null)return;
+            var viewport=scroll.contentViewport;bool initial=true;
+            Action resize=()=>{
+                float w=viewport.layout.width,h=viewport.layout.height;
+                if(!(w>0&&h>0)||float.IsInfinity(w)||float.IsInfinity(h))return;
+                float scaleX=slot.clientW>0?w/slot.clientW:1;
+                float scaleY=slot.clientH>0?h/slot.clientH:1;
+                float cw=slot.scrollX?Mathf.Max(w,slot.scrollW*scaleX):w;
+                float ch=slot.scrollY?Mathf.Max(h,slot.scrollH*scaleY):h;
+                if(!Mathf.Approximately(content.style.width.value.value,cw))content.style.width=cw;
+                if(!Mathf.Approximately(content.style.height.value.value,ch))content.style.height=ch;
+                if(initial&&(slot.offsetX!=0||slot.offsetY!=0)){initial=false;scroll.schedule.Execute(()=>scroll.scrollOffset=new Vector2(slot.offsetX*scaleX,slot.offsetY*scaleY));}
+            };
+            EventCallback<GeometryChangedEvent> changed=ev=>resize();
+            viewport.RegisterCallback(changed);scroll.schedule.Execute(resize);
+            cleanup.Add(()=>viewport.UnregisterCallback(changed));
+        }
+        void BindAudio(NativeControlBinding item,VisualElement el,NativeAudioBinding media)
+        {
+            var play=el.Q<Button>(item.elementName+"-play");var mute=el.Q<Button>(item.elementName+"-mute");var seek=el.Q<Slider>(item.elementName+"-seek");
+            if(play==null||mute==null||seek==null)return;
+            var source=media.source;
+            Action toggle=()=>{if(source.isPlaying)media.Pause();else media.Play();};
+            Action sound=()=>source.mute=!source.mute;
+            EventCallback<ChangeEvent<float>> scrub=ev=>{
+                if(source.clip)source.time=Mathf.Clamp(ev.newValue*source.clip.length,0,Mathf.Max(0,source.clip.length-.001f));
+            };
+            play.clicked+=toggle;mute.clicked+=sound;seek.RegisterValueChangedCallback(scrub);
+            audioStatus.Add(()=>{if(!source||!source.clip)return;
+                play.text=source.isPlaying?"Ⅱ":"▶";mute.text=source.mute?"×":"♪";
+                seek.SetValueWithoutNotify(source.clip.length>0?source.time/source.clip.length:0);
+            });
+            cleanup.Add(()=>{play.clicked-=toggle;mute.clicked-=sound;seek.UnregisterValueChangedCallback(scrub);});
+        }
+        void Update(){
+            if(pageKeys.Count!=0){
+                string page=activeBasePage;
+                bool shift=NativeSceneInput.Held(KeyCode.LeftShift)||NativeSceneInput.Held(KeyCode.RightShift);
+                // Both edges can arrive in one frame. Run presses before releases
+                // regardless of the order in which the source registered them.
+                for(int pass=0;pass<2;pass++)foreach(var route in pageKeys){
+                    if(route.release!=(pass==1)||route.owner.page!=page||!route.Accepts(shift))continue;
+                    if(route.release?NativeSceneInput.Up(route.key):NativeSceneInput.Down(route.key))
+                        DispatchRules(route.owner,route.name,"",route.index);
+                }
+            }
+            foreach(var media in audioByKey.Values)if(media.fading)media.StepGain(Time.unscaledDeltaTime);
+            if(audioStatus.Count>0&&Time.unscaledTime>=nextAudioStatus){nextAudioStatus=Time.unscaledTime+.1f;foreach(var update in audioStatus)update();}
+        }
+        void BindSlider(NativeControlBinding item,Slider slider)
+        {
+            bool dragging=false,changed=false;var panelRoot=root;
+            object initialized;
+            if(item.hasInitialSliderValue&&!initializedSliders.TryGetValue(slider,out initialized)){
+                slider.SetValueWithoutNotify(item.initialSliderValue);initializedSliders.Add(slider,new object());
+            }
+            VisualElement progress=null;
+            if(item.nativeRange){
+                var tracker=slider.Q<VisualElement>(className:"unity-base-slider__tracker");
+                var handle=slider.Q<VisualElement>(className:"unity-base-slider__dragger");
+                if(tracker!=null&&handle!=null){
+                    var accent=item.accent.a>0?item.accent:new Color(.0f,.46f,.83f);
+                    progress=new VisualElement{pickingMode=PickingMode.Ignore};progress.AddToClassList("native-range-progress");tracker.Add(progress);
+                    progress.style.backgroundColor=accent;handle.style.backgroundColor=accent;
+                    progress.style.width=Length.Percent(100*Mathf.InverseLerp(slider.lowValue,slider.highValue,slider.value));
+                    cleanup.Add(()=>progress.RemoveFromHierarchy());
+                }
+            }
+            EventCallback<PointerDownEvent> down=ev=>{dragging=true;changed=false;};
+            Action commit=()=>{if(dragging&&changed)Dispatch(item,"change",slider.value.ToString("R",Format));dragging=false;changed=false;};
+            EventCallback<PointerUpEvent> up=ev=>{if(dragging)slider.schedule.Execute(commit);};
+            EventCallback<PointerCancelEvent> cancel=ev=>commit();
+            EventCallback<ChangeEvent<float>> change=ev=>{
+                float v=ev.newValue;
+                if(item.step>0){
+                    v=Mathf.Clamp(item.min+Mathf.Round((v-item.min)/item.step)*item.step,slider.lowValue,slider.highValue);
+                    slider.SetValueWithoutNotify(v);
+                }
+                if(progress!=null)progress.style.width=Length.Percent(100*Mathf.InverseLerp(slider.lowValue,slider.highValue,v));
+                if(Mathf.Approximately(v,ev.previousValue))return;
+                string value=v.ToString("R",Format);Dispatch(item,"input",value);item.onSelection.Invoke(value);
+                if(dragging)changed=true;else Dispatch(item,"change",value);
+            };
+            slider.RegisterCallback(down,TrickleDown.TrickleDown);panelRoot.RegisterCallback(up,TrickleDown.TrickleDown);
+            panelRoot.RegisterCallback(cancel,TrickleDown.TrickleDown);slider.RegisterValueChangedCallback(change);
+            cleanup.Add(()=>{slider.UnregisterCallback(down,TrickleDown.TrickleDown);panelRoot.UnregisterCallback(up,TrickleDown.TrickleDown);
+                panelRoot.UnregisterCallback(cancel,TrickleDown.TrickleDown);slider.UnregisterValueChangedCallback(change);});
+        }
+        public void NotifyWorkerResult(string url){
+            string name="worker:"+url;
+            foreach(var item in metadata.Values)if(Array.Exists(item.rules??new NativeDomRule[0],r=>r.@event==name))Dispatch(item,name,"");
+        }
+        bool alternateLanguage;
+        public void SetMediaLabelLanguage(bool alternate){
+            alternateLanguage=alternate;
+            foreach(var item in metadata.Values){
+                var rule=Array.Find(item.rules??new NativeDomRule[0],r=>!string.IsNullOrEmpty(r.alternateText)&&r.press==(item.alternatePress?1:2));
+                if(rule!=null&&elements.TryGetValue(rule.target,out var target)&&target is TextElement text){
+                    if(text.childCount>0)text.Clear();text.text=alternate?rule.alternateText:rule.prefix;
+                }
+            }
+        }
+        static bool Allows(NativeDomGuard[] guards,string value,bool isChecked){
+            if(guards==null)return true;
+            foreach(var g in guards){
+                bool pass;
+                if(g.op=="checked")pass=isChecked;
+                else if(g.op=="match")pass=value==g.operand;
+                else{
+                    float x,y;
+                    if(!float.TryParse(value,NumberStyles.Float,Format,out x)||!float.TryParse(g.operand,NumberStyles.Float,Format,out y))pass=g.op=="ne";
+                    else switch(g.op){
+                        case "eq":pass=x==y;break;case "ne":pass=x!=y;break;
+                        case "gt":pass=x>y;break;case "lt":pass=x<y;break;
+                        case "ge":pass=x>=y;break;case "le":pass=x<=y;break;
+                        default:return false;
+                    }
+                }
+                if(pass==g.invert)return false;
+            }
+            return true;
+        }
+        void Dispatch(NativeControlBinding item,string eventName,string value)
+        { DispatchRules(item,eventName,value,-1); }
+        void DispatchRules(NativeControlBinding item,string eventName,string value,int ruleIndex)
+        {
+            bool isChecked=elements[item.elementName] is Toggle source&&source.value;
+            int press=item.alternatePress?2:1;
+            if(eventName=="click")item.alternatePress=!item.alternatePress;
+            if(item.rules==null)return;
+            int endRule=ruleIndex<0?item.rules.Length:Math.Min(ruleIndex+1,item.rules.Length);
+            for(int ri=ruleIndex<0?0:ruleIndex;ri<endRule;ri++){
+                var rule=item.rules[ri];
+                if(rule.@event!=eventName||!Allows(rule.guards,value,isChecked)||(rule.press>0&&rule.press!=press))continue;
+                NativeControlBinding gate;
+                if(!string.IsNullOrEmpty(rule.gate)&&metadata.TryGetValue(rule.gate,out gate)&&gate.alternatePress)continue;
+                if(rule.kind=="audioRestart"){
+                    NativeAudioBinding cue;if(audioByKey.TryGetValue(rule.target,out cue)){cue.source.Stop();cue.paused=false;cue.Play();}
+                    continue;
+                }
+                if(rule.kind=="audioVolume"){
+                    NativeAudioBinding media;float input;
+                    if(audioByKey.TryGetValue(rule.target,out media)&&float.TryParse(value,NumberStyles.Float,Format,out input))media.source.volume=Mathf.Clamp01(input*rule.slope+rule.offset);
+                    continue;
+                }
+                if(rule.kind=="audioFade"){
+                    if(audioByKey.TryGetValue(rule.target,out var channel))channel.Fade(rule.offset,rule.slope);
+                    continue;
+                }
+                if(rule.kind=="documentBack"){OpenPage(previousPage??initialPage);continue;}
+                if(rule.kind=="navigate"){OpenPage(rule.target);continue;}
+                if(rule.kind=="audioPlay"||rule.kind=="audioPause"){
+                    NativeAudioBinding audio;if(audioByKey.TryGetValue(rule.target,out audio)){if(rule.kind=="audioPlay")audio.Play();else audio.Pause();}
+                    continue;
+                }
+                VisualElement el;if(rule.target==null||!elements.TryGetValue(rule.target,out el))continue;
+                if(rule.kind=="disclosure"&&folded.ContainsKey(rule.target)){
+                    folded[rule.target]=rule.property=="toggle"?!folded[rule.target]:rule.property=="hide";
+                    Display(rule.target);
+                    foreach(var control in metadata.Values)if(control.disclosureParent==rule.target)Display(control.elementName);
+                }else if(rule.kind=="hidden"||rule.kind=="toggleHidden"){
+                    hidden[rule.target]=rule.kind=="hidden"?rule.value=="true":!hidden[rule.target];Display(rule.target);
+                }else if(rule.kind=="disabled")el.SetEnabled(rule.value!="true");
+                else if(rule.kind=="checked"&&el is Toggle box)SetChecked(metadata[rule.target],box,rule.value=="true");
+                else if(rule.kind=="style")ApplyStyle(rule.target,rule.property,rule.value);
+                else if(rule.kind=="text"||rule.kind=="setValue"){
+                    string rendered=(rule.prefix??"")+(rule.useValue?value:"")+(rule.suffix??"");
+                    if(rule.kind=="text"){
+                        if(alternateLanguage&&!string.IsNullOrEmpty(rule.alternateText))rendered=rule.alternateText;
+                        var label=el as TextElement;
+                        if(label!=null){if(label.childCount>0)label.Clear();label.text=rendered;}
+                        else {el.Clear();el.Add(new Label(rendered){pickingMode=PickingMode.Ignore});}
+                    }else{
+                        var field=el as TextField;var slider=el as Slider;var select=el as DropdownField;
+                        float number;if(field!=null){
+                            field.SetValueWithoutNotify(rendered);if(hints.TryGetValue(rule.target,out var update))update();
+                        }
+                        else if(slider!=null&&float.TryParse(rendered,NumberStyles.Float,Format,out number)){
+                            slider.SetValueWithoutNotify(number);
+                            var progress=slider.Q<VisualElement>(className:"native-range-progress");
+                            if(progress!=null)progress.style.width=Length.Percent(100*Mathf.InverseLerp(slider.lowValue,slider.highValue,slider.value));
+                        }
+                        else if(select!=null)foreach(var target in bindings)if(target.elementName==rule.target){
+                            int index=Array.IndexOf(target.values,rendered);
+                            if(index>=0)select.SetValueWithoutNotify(target.labels[index]);break;
+                        }
+                    }
+                }else if(rule.kind=="class"){
+                    string key=rule.target+"\n"+rule.value;bool state;
+                    if(!classes.TryGetValue(key,out state))state=rule.initial;
+                    bool next=rule.property=="toggle"?!state:rule.property=="add";classes[key]=next;
+                    if(next!=state)foreach(var effect in rule.effects??new NativeCssEffect[0])ApplyStyle(effect.target,effect.property,next?effect.on:effect.off);
+                }
+            }
+            if(eventName=="input"||eventName=="change"||eventName=="click")ValueInvoked?.Invoke(this,item.id,eventName,value,isChecked);
+            float numeric;if(float.TryParse(value,NumberStyles.Float,Format,out numeric))NumericInvoked?.Invoke(this,item.id,eventName,numeric);
+        }
+        void Display(string key){
+            bool closed=false;var control=metadata[key];string group=control.overlay?key:control.disclosureParent;
+            if(!string.IsNullOrEmpty(group))folded.TryGetValue(group,out closed);
+            var display=hidden[key]||cssHidden[key]||closed?DisplayStyle.None:DisplayStyle.Flex;
+            elements[key].style.display=display;
+            if(control.modal){
+                var shade=root.Q<VisualElement>(key+"-scrim");if(shade!=null)shade.style.display=display;
+            }
+        }
+        void ApplyStyle(string target,string property,string value)
+        {
+            VisualElement el;if(!elements.TryGetValue(target,out el))return;
+            if(property=="display"){cssHidden[target]=value=="none";Display(target);}
+            else if(property=="visibility")el.style.visibility=value=="hidden"||value=="collapse"?Visibility.Hidden:Visibility.Visible;
+            else if(property=="opacity"){float v;if(float.TryParse(value,NumberStyles.Float,Format,out v))el.style.opacity=v;}
+            else if(property=="color"||property=="backgroundColor"){
+                Color c;if(!ParseColor(value,out c))return;
+                if(property=="color"){el.style.color=c;if(el is TextField||el is DropdownField)StyleField(el);}else el.style.backgroundColor=c;
+            }
+        }
+        static bool ParseColor(string value,out Color color)
+        {
+            if(ColorUtility.TryParseHtmlString(value,out color))return true;
+            if(value=="transparent"){color=Color.clear;return true;}
+            if(value==null||!value.StartsWith("rgb",StringComparison.Ordinal))return false;
+            int start=value.IndexOf('('),end=value.IndexOf(')');if(end<=start)return false;
+            var parts=value.Substring(start+1,end-start-1).Split(',');var v=new float[]{0,0,0,1};
+            if(parts.Length<3||parts.Length>4)return false;
+            for(int i=0;i<parts.Length;i++)if(!float.TryParse(parts[i],NumberStyles.Float,Format,out v[i]))return false;
+            color=new Color(v[0]/255f,v[1]/255f,v[2]/255f,v[3]);return true;
+        }
+        public void OpenPage(string page)
+        {ShowPage(page,true);}
+        void ShowPage(string page,bool fromControl)
+        {
+            if(root==null||pages==null||string.IsNullOrEmpty(page))return;
+            string route=page;
+            if(Array.Find(sceneLinks??new NativeSceneLink[0],s=>s.route==page)==null)route=page.Split('#')[0];
+            var link=Array.Find(sceneLinks??new NativeSceneLink[0],s=>s.route==route);
+            // The initial route of a single-page app can represent several worlds.
+            if(link!=null && link.scene!=gameObject.scene.path && (route!=sceneRoute || fromControl && route==page)){
+                LoadNative(link.scene,route!=page?page:null);return;
+            }
+            var anchor=Array.Find(anchors??new NativeAnchorBinding[0],a=>a.route==page);
+            string basePage=anchor==null?page:anchor.page;
+            if(Array.Find(pages,p=>p.id==basePage)==null)return;
+            if(currentPage!=page)previousPage=currentPage;
+            currentPage=page;
+            if(activeBasePage!=basePage){
+                foreach(var media in audioByKey.Values){
+                    if(media.page==activeBasePage){media.source.Stop();media.paused=false;}
+                    if(media.page==basePage&&media.autoplay)media.Play();
+                }
+                activeBasePage=basePage;
+            }
+            foreach(var p in pages){
+                var entry=root.Q<VisualElement>(p.elementName);
+                if(entry!=null)entry.style.display=p.id==basePage?DisplayStyle.Flex:DisplayStyle.None;
+            }
+            if(anchor!=null&&elements.ContainsKey(anchor.target)){
+                var target=elements[anchor.target];target.schedule.Execute(()=>{
+                    for(var parent=target.parent;parent!=null;parent=parent.parent){var scroll=parent as ScrollView;if(scroll!=null)scroll.ScrollTo(target);}
+                });
+            }
+        }
+        void LoadNative(string path,string anchor)
+        {
+            if(loadingScene||String.IsNullOrEmpty(path)||path==gameObject.scene.path)return;
+            string playerPath=path.EndsWith(".unity",StringComparison.OrdinalIgnoreCase)?path.Substring(0,path.Length-6):path;
+            nextScene=path;nextAnchor=anchor;loadingScene=true;
+            if(Application.CanStreamedLevelBeLoaded(playerPath)){SceneManager.LoadSceneAsync(playerPath);return;}
+#if UNITY_EDITOR
+            if(UnityEditor.AssetDatabase.LoadAssetAtPath<UnityEditor.SceneAsset>(path)){
+                UnityEditor.SceneManagement.EditorSceneManager.LoadSceneAsyncInPlayMode(path,new LoadSceneParameters(LoadSceneMode.Single));return;
+            }
+#endif
+            loadingScene=false;nextScene=null;nextAnchor=null;
+            Debug.LogError("找不到已导入的 Unity 场景 "+path,this);
+        }
+        public bool OverControl(Vector2 screenPoint)
+        {
+            if(root==null||root.panel==null)return false;
+            var pos=RuntimePanelUtils.ScreenToPanel(root.panel,new Vector2(screenPoint.x,Screen.height-screenPoint.y));
+            var picked=root.panel.Pick(pos);
+            while(picked!=null&&picked!=root){
+                if(picked is Button||picked is DropdownField||picked is Slider||picked is Toggle||picked is TextField||picked.name=="native-detail-camera")return true;
+                if(!string.IsNullOrEmpty(picked.name)&&metadata.TryGetValue(picked.name,out var item)&&!string.IsNullOrEmpty(item.labelFor))return true;
+                if(picked.ClassListContains("unity-base-dropdown"))return true;
+                picked=picked.parent;
+            }
+            return false;
+        }
+        void Unbind(){foreach(var release in cleanup)release();cleanup.Clear();audioStatus.Clear();audioByKey.Clear();pageKeys.Clear();activeBasePage=null;elements.Clear();metadata.Clear();folded.Clear();hidden.Clear();cssHidden.Clear();classes.Clear();root=null;}
+        void OnDisable(){Unbind();}
+    }
+
+    internal static class NativeSceneInput
+    {
+#if ENABLE_INPUT_SYSTEM && !ENABLE_LEGACY_INPUT_MANAGER
+        static UnityEngine.InputSystem.Controls.KeyControl Control(KeyCode code){
+            if(Keyboard.current==null)return null;
+            Key key;
+            var text=code.ToString();
+            if(code>=KeyCode.Alpha0 && code<=KeyCode.Alpha9)text="Digit"+((int)code-(int)KeyCode.Alpha0);
+            if(code==KeyCode.Return)text="Enter";
+            else if(code==KeyCode.LeftControl)text="LeftCtrl";
+            else if(code==KeyCode.RightControl)text="RightCtrl";
+            else if(code==KeyCode.BackQuote)text="Backquote";
+            else if(text.StartsWith("Keypad",StringComparison.Ordinal))text="Numpad"+text.Substring(6);
+            return Enum.TryParse<Key>(text,true,out key)&&key!=Key.None?Keyboard.current[key]:null;
+        }
+        public static bool Held(KeyCode c){var k=Control(c);return k!=null&&k.isPressed;}
+        public static bool Down(KeyCode c){var k=Control(c);return k!=null&&k.wasPressedThisFrame;}
+        public static bool Up(KeyCode c){var k=Control(c);return k!=null&&k.wasReleasedThisFrame;}
+        public static Vector2 Pointer(){
+            if(Touchscreen.current!=null && Touchscreen.current.primaryTouch.press.isPressed)return Touchscreen.current.primaryTouch.position.ReadValue();
+            return Mouse.current!=null?Mouse.current.position.ReadValue():Vector2.zero;
+        }
+        public static bool Press(){return (Mouse.current!=null&&Mouse.current.leftButton.wasPressedThisFrame)||(Touchscreen.current!=null&&Touchscreen.current.primaryTouch.press.wasPressedThisFrame);}
+        public static bool HeldPointer(){return (Mouse.current!=null&&Mouse.current.leftButton.isPressed)||(Touchscreen.current!=null&&Touchscreen.current.primaryTouch.press.isPressed);}
+        public static float Scroll(){return Mouse.current==null?0:-Mouse.current.scroll.ReadValue().y;}
+        public static Vector2 MouseDelta(string xAxis,string yAxis,Vector2 units){return Mouse.current==null?Vector2.zero:Mouse.current.delta.ReadValue();}
+#else
+        public static bool Held(KeyCode c){return c!=KeyCode.None&&Input.GetKey(c);}
+        public static bool Down(KeyCode c){return c!=KeyCode.None&&Input.GetKeyDown(c);}
+        public static bool Up(KeyCode c){return c!=KeyCode.None&&Input.GetKeyUp(c);}
+        public static Vector2 Pointer(){return Input.touchCount>0?Input.GetTouch(0).position:(Vector2)Input.mousePosition;}
+        public static bool Press(){return Input.GetMouseButtonDown(0)||(Input.touchCount>0&&Input.GetTouch(0).phase==TouchPhase.Began);}
+        public static bool HeldPointer(){return Input.GetMouseButton(0)||(Input.touchCount>0&&Input.GetTouch(0).phase!=TouchPhase.Ended&&Input.GetTouch(0).phase!=TouchPhase.Canceled);}
+        public static float Scroll(){return -Input.mouseScrollDelta.y*100f;}
+        public static Vector2 MouseDelta(string xAxis,string yAxis,Vector2 units){
+            return new Vector2(string.IsNullOrEmpty(xAxis)?0:Input.GetAxisRaw(xAxis)*units.x,
+                               string.IsNullOrEmpty(yAxis)?0:Input.GetAxisRaw(yAxis)*units.y);
+        }
+#endif
+    }
+}

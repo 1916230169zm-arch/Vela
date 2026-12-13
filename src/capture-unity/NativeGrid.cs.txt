@@ -1,0 +1,245 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace __NAMESPACE__ {
+    // A construction board is data, not an input recording. Ports are measured
+    // in grid units and endpoint elevations relative to the receiving cell.
+    public sealed partial class NativeRestartCamera {
+        [Serializable] public class GridModel {
+            public string preview,labelKey,valueKey,hintKey,again,againKey,overlay,panel;
+            public string valueFormat,removeHint,removed,limit;
+            public string[] errors,hide,noCast;
+            public int turns;
+            public float tolerance,labelY,placedY,walkingAlpha,blinkBase,blinkRange,blinkRate;
+            public float[] empty,placed,hover,invalid;
+            public GridCss normal,selected;
+            public GridAction[] actions;
+            public GridStage[] stages;
+            public GridPiece[] pieces;
+            public GridDrift[] drifts;
+            public TimeBar progress;
+            public Outcome win;
+            public Transform[] previewOnly,unshadowed;
+        }
+        [Serializable] public class GridCss {
+            public float[] bg,color,border;
+        }
+        [Serializable] public class GridAction {
+            public string id,key,label,code,op;
+            public int kind;
+            public float x,y,w,h;
+            [NonSerialized] public KeyCode shortcut;
+        }
+        [Serializable] public class GridStage {
+            public string root,label,brief,walkLabel;
+            public string[] hints;
+            public int budget;
+            public GridAction next;
+            public GridNode[] nodes;
+            public GridPose[] initial;
+            public GridRoute[] routes;
+            public GridLamp[] lights;
+            public GridEmission[] emissions;
+            public Transform board;
+        }
+        [Serializable] public class GridNode {
+            public int x,z,number,goal;
+            public float y,radius;
+            public bool start;
+            public GridPort[] ports;
+            public string pickId,ringId,labelId;
+            public Transform pick,label;
+            public Renderer ring,marker;
+            [NonSerialized] public int kind,turn;
+            [NonSerialized] public Transform instance;
+        }
+        [Serializable] public class GridPort {
+            public int dx,dz;
+            public float height;
+        }
+        [Serializable] public class GridPiece {
+            public string template,ghost,placed;
+            public GridVariant[] variants;
+            public Transform model,preview;
+        }
+        [Serializable] public class GridVariant {
+            public GridPort[] ports;
+            public float[] rotation;
+        }
+        [Serializable] public class GridPose {
+            public string node;
+            public float[] position,rotation;
+            public float fov;
+            public Transform target;
+        }
+        [Serializable] public class GridRoute {
+            public int[] path;
+            public int frames;
+            public float startTime;
+            public GridTrack[] tracks;
+            public GridEvent[] events;
+        }
+        [Serializable] public class GridTrack {
+            public string node;
+            public float[] samples,focus;
+            [NonSerialized] public float[] playback;
+            public Transform target;
+        }
+        [Serializable] public class GridEvent {
+            public int frame,count;
+            public string hint,show;
+            public Transform target;
+        }
+        [Serializable] public class GridDrift {
+            public string node;
+            public float x,amplitude,speed;
+            public Transform target;
+        }
+        [Serializable] public class GridLamp {
+            public string node;
+            public float[] color;
+            public float intensity,decay,range;
+            public Light target;
+        }
+        [Serializable] public class GridEmission {
+            public string node;
+            public float[] color;
+            public Renderer target;
+            public CaptureInstances instances;
+        }
+
+        GridModel grid=>profile?.grid?.stages?.Length>0?profile.grid:null;
+        public int gridStage,gridUsed,gridStep,gridBlocked;
+        public bool gridWalking,gridClear;
+        GridStage board=>grid.stages[gridStage];
+        int gridKind,gridTurn,gridGoals,gridEvent;
+        bool gridRemoving;
+        GridNode gridHover;
+        Transform gridGhost;
+        GridRoute gridRoute;
+        double gridTime,gridClock;
+        readonly Dictionary<Vector2Int,int> cellIndex=new Dictionary<Vector2Int,int>();
+
+#if UNITY_EDITOR
+        void BindGrid(Dictionary<string,Transform> map){
+            var g=grid;
+            if(g==null)return;
+            Transform Find(string key){
+                if(string.IsNullOrEmpty(key)||!map.TryGetValue(key,out var result))
+                    throw new InvalidOperationException("Missing connector scene reference: "+key);
+                return result;
+            }
+            Transform Target(string key)=>string.IsNullOrEmpty(key)?eye.transform:Find(key);
+            var hidden=new List<string>(g.hide??Array.Empty<string>());
+            if(!string.IsNullOrEmpty(g.preview)&&!hidden.Contains(g.preview))hidden.Add(g.preview);
+            g.previewOnly=hidden.ConvertAll(Find).ToArray();
+            g.unshadowed=Array.ConvertAll(g.noCast??Array.Empty<string>(),Find);
+            foreach(var d in g.drifts??Array.Empty<GridDrift>())d.target=Find(d.node);
+            if(g.turns<=0||!(g.actions?.Length>0)||!(g.pieces?.Length>0))
+                throw new InvalidOperationException("Incomplete connector definition");
+            foreach(var piece in g.pieces){
+                piece.model=Find(piece.template);
+                if(!string.IsNullOrEmpty(piece.ghost))piece.preview=Find(piece.ghost);
+                if(piece.variants?.Length!=g.turns)throw new InvalidOperationException("Incomplete orientation set");
+            }
+            foreach(var s in g.stages){
+                s.board=Find(s.root);
+                foreach(var n in s.nodes){
+                    if(n.number<=0)continue;
+                    n.pick=Find(n.pickId);
+                    if(!string.IsNullOrEmpty(n.ringId))n.ring=Find(n.ringId).GetComponentInChildren<Renderer>(true);
+                    if(!string.IsNullOrEmpty(n.labelId)){
+                        n.label=Find(n.labelId);
+                        n.marker=n.label.GetComponentInChildren<Renderer>(true);
+                    }
+                }
+                foreach(var p in s.initial??Array.Empty<GridPose>())p.target=Target(p.node);
+                foreach(var l in s.lights??Array.Empty<GridLamp>())l.target=Find(l.node).GetComponent<Light>();
+                foreach(var e in s.emissions??Array.Empty<GridEmission>()){
+                    var t=Find(e.node);
+                    e.target=t.GetComponent<Renderer>();e.instances=t.GetComponent<CaptureInstances>();
+                }
+                foreach(var route in s.routes??Array.Empty<GridRoute>()){
+                    foreach(var track in route.tracks){
+                        track.target=Target(track.node);
+                        if(track.samples?.Length!=(route.frames+1)*7)
+                            throw new InvalidOperationException("Incomplete connector track "+track.node);
+                    }
+                    foreach(var item in route.events??Array.Empty<GridEvent>())
+                        if(!string.IsNullOrEmpty(item.show))item.target=Find(item.show);
+                }
+            }
+        }
+#endif
+        static void DropShape(ref Transform instance){
+            if(instance){
+                instance.gameObject.SetActive(false);
+                Destroy(instance.gameObject);
+            }
+            instance=null;
+        }
+        void ReleaseGrid(){
+            var g=grid;
+            if(g==null)return;
+            DropShape(ref gridGhost);gridHover=null;gridRoute=null;
+            foreach(var s in g.stages){
+                foreach(var n in s.nodes){
+                    DropShape(ref n.instance);n.kind=-1;n.turn=0;
+                }
+                foreach(var route in s.routes??Array.Empty<GridRoute>())
+                    foreach(var e in route.events??Array.Empty<GridEvent>())
+                        if(e.target)e.target.gameObject.SetActive(false);
+                if(s.board)s.board.gameObject.SetActive(false);
+            }
+            RestoreGridButton();
+        }
+        void StartGrid(int index){
+            ReleaseGrid();
+            gridStage=index;
+            gridKind=gridTurn=gridUsed=gridBlocked=gridStep=gridEvent=gridGoals=0;
+            gridRemoving=gridWalking=gridClear=waiting=ended=won=false;
+            gridTime=0;
+            if(index==0)gridClock=0;
+            foreach(var tr in grid.previewOnly??Array.Empty<Transform>())if(tr)tr.gameObject.SetActive(false);
+            foreach(var tr in grid.unshadowed??Array.Empty<Transform>()){
+                if(!tr)continue;
+                if(tr.TryGetComponent(out Renderer r))r.shadowCastingMode=UnityEngine.Rendering.ShadowCastingMode.Off;
+                if(tr.TryGetComponent(out CaptureInstances ci))ci.castShadow=false;
+            }
+            board.board.gameObject.SetActive(true);
+            cellIndex.Clear();
+            for(int i=0;i<board.nodes.Length;i++){
+                var n=board.nodes[i];
+                cellIndex[new Vector2Int(n.x,n.z)]=i;
+                gridGoals=Mathf.Max(gridGoals,n.goal);
+                if(n.number>0)LabelHeight(n);
+            }
+            foreach(var p in board.initial??Array.Empty<GridPose>()){
+                if(!p.target)continue;
+                if(p.position?.Length==3)p.target.localPosition=V3(p.position);
+                if(p.rotation?.Length==4)p.target.localRotation=Q4(p.rotation);
+                if(p.target==eye.transform&&p.fov>0)eye.fieldOfView=p.fov;
+            }
+            foreach(var l in board.lights??Array.Empty<GridLamp>())
+                SetSourceLight(l.target,new SourceLight{color=l.color,intensity=l.intensity,range=l.range,decay=l.decay});
+            foreach(var e in board.emissions??Array.Empty<GridEmission>()){
+                var value=ColorOf(e.color,Color.black);
+                if(e.instances)e.instances.SetEmission(value);
+                if(e.target)GridProperty(e.target,"_Emission",value);
+            }
+            foreach(var a in grid.actions)a.shortcut=Parse(a.code);
+            CreateProgress(grid.progress);
+            GridControls();GridStatus(board.brief);
+            GridMarkers();GridDrifts();
+        }
+        void GridDrifts(){
+            foreach(var d in grid.drifts??Array.Empty<GridDrift>()){
+                if(!d.target)continue;
+                var p=d.target.localPosition;
+                p.x=d.x+d.amplitude*Mathf.Sin(elapsed*d.speed);
+                d.target.localPosition=p;
+            }
+        }
+    }
+}

@@ -1,0 +1,1554 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Text.RegularExpressions;
+using UnityEngine;
+using UnityEngine.UIElements;
+
+namespace __NAMESPACE__
+{
+    // Independent state per item, with one shared editable camera and set of
+    // controls. Only an observed command can start a transition.
+    [DefaultExecutionOrder(400)]
+    public sealed class NativeDetailWorkflow : MonoBehaviour
+    {
+        [Serializable] public sealed class Form {
+            public string open,root,ok,field,name;
+            public int limit;
+            public string[] cancel,targets,controls;
+            [NonSerialized] public string current;
+        }
+        [Serializable] public sealed class Card {
+            public string root,node,@base;
+            public string[] open,extras,items;
+            public Form edit,remove;
+            public Transform model;
+            [NonSerialized] public bool removed;
+        }
+        [Serializable] public sealed class Outcome {
+            public string code,category;
+            public float weight;
+        }
+        [Serializable] public sealed class Pair {
+            public string a,b,ratio;
+            public Outcome[] cells;
+            public string[] rowLabels,columnLabels;
+        }
+        [Serializable] public sealed class Actor {
+            public string root,code,category;
+        }
+        [Serializable] public sealed class Supply {
+            public string widget;
+            public string[] codes;
+        }
+        [Serializable] public sealed class Transition {
+            public string a,b,from,generation,label;
+            public bool self,same;
+        }
+        [Serializable] public sealed class PairTable {
+            public ReportLayout layout;
+            public Actor[] actors;
+            public Supply[] supplies;
+            public Pair[] pairs;
+            public Transition[] transitions;
+            public string title,count,countText,status;
+            public string[] totals,open;
+        }
+        [Serializable] public sealed class ReportLayout {
+            public float width,height,header,padding,groupHeight,tileHeight,numberSize,row,size;
+            public string paper,ink,accent,pale,tone,border,subtitle,caption,subheading,matrixTitle,corner,footer;
+            public string[] actions,colors,overview,units,groups,notes,sequence,counts,highlights,flags,headings,rows,columns,legend;
+            public float[] widths,columnWidths;
+            public bool Compatible(){
+                return width>200&&height>200&&size>0&&overview?.Length==4&&units?.Length==4
+                    &&groups?.Length>0&&notes?.Length==groups.Length&&flags?.Length==2
+                    &&sequence?.Length>0&&counts?.Length==3&&highlights?.Length==2
+                    &&headings?.Length==5&&widths?.Length==5&&rows?.Length>0&&legend?.Length==2
+                    &&columns?.Length>1&&columnWidths?.Length==columns.Length;
+            }
+        }
+        public sealed class Trial {
+            public string name,plainName,generation,kind;
+            public Pair pair;
+            public Item item;
+            public Product product;
+            public int growing;
+            public readonly List<Outcome> measured=new List<Outcome>();
+        }
+        public readonly List<Trial> trials=new List<Trial>();
+        readonly System.Random generator=new System.Random();
+        VisualElement report;
+        [Serializable] public sealed class Item {
+            public string root,zone,title,status,start,close,canvas,caption,markers,markerToggle,startLabel;
+            public string[] open,modes,reset;
+            public string counter,countText,header;
+            public string[] dots;
+            [NonSerialized] public bool secondary,transferring;
+            [NonSerialized] public HashSet<int> consumed=new HashSet<int>();
+            [NonSerialized] public int step=-1,mode;
+            [NonSerialized] public float elapsed;
+            [NonSerialized] public string original;
+            [NonSerialized] public Trial trial;
+            [NonSerialized] public Slot parent;
+        }
+        [Serializable] public sealed class Pose {
+            public string node;
+            public Transform target;
+            public float[] values;
+            public void Apply(){
+                var v=values;
+                if(!target||v==null||v.Length<11)return;
+                target.SetLocalPositionAndRotation(new Vector3(v[0],v[1],-v[2]),new Quaternion(-v[3],-v[4],v[5],v[6]));
+                target.localScale=new Vector3(v[7],v[8],v[9]);
+                if(v.Length>=14&&target.TryGetComponent<Renderer>(out var renderer)&&renderer.sharedMaterial){
+                    var mat=renderer.sharedMaterial;
+                    string key=mat.HasProperty("_Tint")?"_Tint":mat.HasProperty("_BaseColor")?"_BaseColor":
+                        mat.HasProperty("_UnlitColor")?"_UnlitColor":mat.HasProperty("_Color")?"_Color":null;
+                    if(key!=null){
+                        var props=new MaterialPropertyBlock();
+                        renderer.GetPropertyBlock(props);
+                        var tint=new Color(v[11],v[12],v[13],mat.GetVector(key).w);
+                        if(key=="_Tint")props.SetVector(key,tint);
+                        else props.SetColor(key,tint.gamma);
+                        renderer.SetPropertyBlock(props);
+                    }
+                }
+                bool enabled=v[10]>.5f;
+                if(target.gameObject.activeSelf!=enabled)target.gameObject.SetActive(enabled);
+            }
+        }
+        [Serializable] public sealed class Stage {
+            public string root,title,status,next,back,timer,text,bar,reward,mode,heading;
+            public float duration;
+            public bool clicked;
+            public Pose[] poses;
+        }
+        [Serializable] public sealed class Mode {
+            public string control,caption,grip,tool;
+            public bool collect,pull,transfer;
+            public float dx,dy;
+            public Pose[] poses;
+            public Transform target;
+        }
+        [Serializable] public sealed class Target {
+            public string node,anchor;
+            public Transform model,point;
+        }
+        [Serializable] public sealed class Product {
+            public string control,widget,label,caption;
+            public int count;
+            [NonSerialized] public string title;
+            [NonSerialized] public string originalCaption,quantityPrefix;
+            [NonSerialized] public Item source;
+            [NonSerialized] public int initial;
+            [NonSerialized] public Outcome[] samples;
+        }
+        [Serializable] public sealed class Slot {
+            public string node,widget;
+            public string[] open;
+            public Transform target;
+            [NonSerialized] public Transform instance;
+            [NonSerialized] public Transform[] animated;
+            [NonSerialized] public AssemblyMotion animation;
+            [NonSerialized] public float age;
+            [NonSerialized] public double elapsedSeconds;
+            [NonSerialized] public string caption;
+            [NonSerialized] public string key;
+            [NonSerialized] public bool reclaimed;
+            [NonSerialized] public Outcome sample;
+            [NonSerialized] public Trial trial;
+            [NonSerialized] public Item[] children;
+        }
+        [Serializable] public sealed class NumericLabel {
+            public string key,text;
+            public float duration;
+        }
+        [Serializable] public sealed class Placement {
+            public AssemblyMotion motion;
+            public AssemblyMotion[] variants;
+            public NumericLabel counts;
+            public string model,trigger;
+            public Product[] inventory;
+            public Slot[] slots;
+            public float[] offset;
+            public float duration;
+            public Transform template;
+        }
+        [Serializable] public sealed class AssemblyTrack {
+            public string node;
+            public int[] path;
+            public float[] keys;
+            public Transform Find(Transform root){
+                if(path==null)return null;
+                foreach(int i in path){
+                    if(i<0||i>=root.childCount)return null;
+                    root=root.GetChild(i);
+                }
+                return root;
+            }
+            public void Pose(Transform target,float seconds){
+                const int size=12;
+                if(!target||keys==null||keys.Length<size)return;
+                int left=0,right=keys.Length/size;
+                while(right-left>1){
+                    int mid=(left+right)/2;
+                    if(keys[mid*size]<=seconds)left=mid;else right=mid;
+                }
+                int p=left*size,q=Math.Min(p+size,keys.Length-size);
+                float t=p==q?0:Mathf.InverseLerp(keys[p],keys[q],seconds);
+                Vector3 V(int i)=>new Vector3(keys[i],keys[i+1],keys[i+2]);
+                Quaternion Q(int i)=>new Quaternion(-keys[i],-keys[i+1],keys[i+2],keys[i+3]);
+                var pos=Vector3.Lerp(V(p+1),V(q+1),t);pos.z=-pos.z;
+                target.SetLocalPositionAndRotation(pos,Quaternion.Slerp(Q(p+4),Q(q+4),t));
+                target.localScale=Vector3.Lerp(V(p+8),V(q+8),t);
+                bool visible=keys[p+11]>.5f;
+                if(target.gameObject.activeSelf!=visible)target.gameObject.SetActive(visible);
+            }
+        }
+        [Serializable] public sealed class AssemblyMotion {
+            public string model,widget;
+            public Transform template;
+            public AssemblyTrack[] tracks;
+            public float end;
+            public void Sample(Slot s){
+                if(s.animated==null)s.animated=Array.ConvertAll(tracks,r=>r.Find(s.instance));
+                for(int i=0;i<tracks.Length;i++)tracks[i].Pose(s.animated[i],s.age);
+            }
+        }
+        [Serializable] public sealed class Flow {
+            public NumericLabel clock;
+            public string pause,rate,openText;
+            public string feedbackText,feedback,rewardText,rewardLabel;
+            public string[] returns;
+            public Card[] cards;
+            public Item[] items;
+            public Mode[] modes;
+            public Stage[] timeline;
+            public Stage[] branch;
+            public string indicator,endpoint;
+            public Transform destination;
+            public Target[] targets;
+            public Placement placement;
+            public PairTable pairTable;
+            public Pose[] @base;
+        }
+        public Flow flow;
+        public NativeControlEffects owner;
+        public float speed=1;
+        public bool paused;
+        Item current;
+        Form modal;
+        Card editing;
+        Product selected;
+        bool placing;
+        Item carried;
+        Button grip;
+        Mode activeTool;
+        int pointer=-1,touch=-1;
+        Vector2 origin,grabTip,lastTip,contact;
+        float distance,since,depth;
+        bool done;
+        int countDelta,clockTick;
+        float clockElapsed;
+        string clockText,pauseText,pauseKey;
+        readonly Dictionary<Label,string> templates=new Dictionary<Label,string>();
+        readonly Dictionary<string,VisualElement> cache=new Dictionary<string,VisualElement>();
+        readonly Dictionary<string,string> controlNames=new Dictionary<string,string>();
+        readonly List<Product> rewards=new List<Product>();
+        readonly Dictionary<Item,Product> awards=new Dictionary<Item,Product>();
+        float shelfOffset,shelfStart,shelfWidth,shelfHeight,shelfTop;
+        VisualElement shelf;
+        VisualElement root;
+        VisualElement Get(string key){
+            if(String.IsNullOrEmpty(key))return null;
+            if(cache.TryGetValue(key,out var element))return element;
+            return cache[key]=owner.sourceUI.FindControl(key);
+        }
+        void Show(string key,bool visible){
+            var element=Get(key);
+            if(element==null)return;
+            element.style.display=visible?DisplayStyle.Flex:DisplayStyle.None;
+            element.style.visibility=visible?Visibility.Visible:Visibility.Hidden;
+        }
+        void Text(string key,string value){
+            if(!String.IsNullOrEmpty(value)&&Get(key) is TextElement text&&text.text!=value)text.text=value;
+        }
+        static bool Has(string[] keys,string id){return keys!=null&&Array.IndexOf(keys,id)>=0;}
+        static void PoseAll(Pose[] rows){if(rows!=null)foreach(var p in rows)p.Apply();}
+#if UNITY_EDITOR
+        public void Install(Flow data,NativeControlEffects component,Dictionary<string,Transform> nodes){
+            owner=component;flow=data;
+            foreach(var c in flow.cards??Array.Empty<Card>())if(!String.IsNullOrEmpty(c.node))nodes.TryGetValue(c.node,out c.model);
+            if(!String.IsNullOrEmpty(flow.placement?.model)){
+                nodes.TryGetValue(flow.placement.model,out flow.placement.template);
+                void Bind(AssemblyMotion motion){
+                    if(motion==null||String.IsNullOrEmpty(motion.model)||!nodes.TryGetValue(motion.model,out motion.template))return;
+                    foreach(var track in motion.tracks){
+                        if(!nodes.TryGetValue(track.node,out Transform part))continue;
+                        var path=new List<int>();
+                        while(part&&part!=motion.template){path.Add(part.GetSiblingIndex());part=part.parent;}
+                        if(!part)continue;
+                        path.Reverse();track.path=path.ToArray();
+                    }
+                }
+                Bind(flow.placement.motion);
+                foreach(var variant in flow.placement.variants??Array.Empty<AssemblyMotion>())Bind(variant);
+                foreach(var s in flow.placement.slots)nodes.TryGetValue(s.node,out s.target);
+            }
+            void Resolve(Pose[] poses){if(poses!=null)foreach(var p in poses)nodes.TryGetValue(p.node,out p.target);}
+            Resolve(data.@base);
+            foreach(var s in data.timeline??Array.Empty<Stage>())Resolve(s.poses);
+            foreach(var s in data.branch??Array.Empty<Stage>())Resolve(s.poses);
+            if(!String.IsNullOrEmpty(data.endpoint))nodes.TryGetValue(data.endpoint,out flow.destination);
+            foreach(var t in flow.targets??Array.Empty<Target>()){
+                nodes.TryGetValue(t.node,out t.model);nodes.TryGetValue(t.anchor,out t.point);
+            }
+            foreach(var m in data.modes??Array.Empty<Mode>()){
+                Resolve(m.poses);
+                if(!String.IsNullOrEmpty(m.tool))nodes.TryGetValue(m.tool,out m.target);
+            }
+        }
+#endif
+        void OnEnable(){
+            NativeInteractionUI.ControlInvoked+=Click;
+            NativeInteractionUI.SelectionInvoked+=Selection;
+        }
+        void OnDisable(){
+            DismissReport();
+            if(shelf!=null)shelf.UnregisterCallback<WheelEvent>(ShelfWheel);
+            DisconnectMarkers();
+            ReleaseTool();
+            NativeInteractionUI.ControlInvoked-=Click;
+            NativeInteractionUI.SelectionInvoked-=Selection;
+            if(root!=null)root.UnregisterCallback<KeyDownEvent>(Key,TrickleDown.TrickleDown);
+            cache.Clear();root=null;current=null;modal=null;
+        }
+        void Start(){
+            if(!owner||!owner.sourceUI||flow==null){enabled=false;return;}
+            root=owner.sourceUI.Document.rootVisualElement;
+            foreach(var b in owner.sourceUI.bindings)controlNames[b.id]=b.elementName;
+            clockText=flow.clock?.text;
+            if(!String.IsNullOrEmpty(flow.pause)&&controlNames.TryGetValue(flow.pause,out pauseKey)&&Get(pauseKey) is Button pause)
+                pauseText=pause.text;
+            if(!String.IsNullOrEmpty(flow.rate)&&controlNames.TryGetValue(flow.rate,out var speedKey)&&Get(speedKey) is DropdownField speedField){
+                // Very narrow web selectors cannot fit Unity's default label,
+                // arrow and input padding. Keep the source's measured box.
+                speedField.Query<TextElement>().ForEach(label=>{
+                    label.style.color=speedField.style.color;label.style.minWidth=0;label.style.flexGrow=1;
+                    label.style.paddingLeft=label.style.paddingRight=1;
+                });
+                var input=speedField.Q(className:"unity-base-field__input");
+                if(input!=null){
+                    input.style.minWidth=0;input.style.paddingLeft=input.style.paddingRight=2;
+                    input.style.marginLeft=input.style.marginRight=0;
+                    input.style.backgroundColor=speedField.style.backgroundColor;
+                }
+            }
+            root.RegisterCallback<KeyDownEvent>(Key,TrickleDown.TrickleDown);
+            if(flow.placement?.inventory!=null){
+                foreach(var product in flow.placement.inventory){
+                    product.initial=product.count;
+                    product.originalCaption=product.caption;
+                    var supply=Array.Find(flow.pairTable?.supplies??Array.Empty<Supply>(),s=>s.widget==product.widget);
+                    if(supply!=null)product.samples=Array.ConvertAll(supply.codes,code=>{
+                        var actor=Array.Find(flow.pairTable.actors,a=>a.code==code);
+                        return new Outcome{code=code,category=actor?.category};
+                    });
+                    if(Get(product.widget) is Button b)product.title=b.Q<Label>()?.text;
+                }
+            }
+            // A side effect recorded during a selector change may contain a
+            // snapshot of the clock. Keep the live clock authoritative.
+            if(!String.IsNullOrEmpty(flow.clock?.key))
+                foreach(var state in owner.states)foreach(var c in state.changes??Array.Empty<NativeControlEffects.Widget>())
+                    if(c.target==flow.clock.key)c.setText=false;
+            foreach(var item in flow.items??Array.Empty<Item>()){
+                item.original=(Get(item.title) as TextElement)?.text;
+                if(Get(item.markerToggle) is Toggle toggle)
+                    toggle.RegisterValueChangedCallback(e=>Show(item.markers,item.step<0&&e.newValue));
+            }
+        }
+        void Key(KeyDownEvent e){
+            if(report!=null&&e.keyCode==KeyCode.Escape){DismissReport();e.StopPropagation();return;}
+            if(modal==null)return;
+            if(e.keyCode==KeyCode.Escape){EndModal(false);e.StopPropagation();}
+            else if(!String.IsNullOrEmpty(modal.field)&&e.keyCode==KeyCode.Return){EndModal(true);e.StopPropagation();}
+        }
+        void BeginModal(Card card,Form form){
+            editing=card;modal=form;
+            Show(form.root,true);
+            if(Get(form.root) is VisualElement element)element.BringToFront();
+            if(Get(form.field) is TextField input){
+                input.maxLength=form.limit;input.SetValueWithoutNotify(form.current??form.name);
+                input.Focus();input.SelectAll();
+            }
+        }
+        void EndModal(bool save){
+            if(modal==null)return;
+            if(save&&modal==editing.edit&&Get(modal.field) is TextField input){
+                string value=input.value.Trim(),old=modal.current??modal.name;
+                if(value.Length<1||value.Length>modal.limit)return;
+                foreach(var key in modal.targets??Array.Empty<string>())
+                    if(Get(key) is TextElement element)element.text=element.text.Replace(old,value);
+                foreach(var key in modal.controls??Array.Empty<string>()){
+                    var el=Get(key);if(el==null)continue;
+                    el.Query<Label>().ForEach(l=>{if(!String.IsNullOrEmpty(l.text))l.text=l.text.Replace(old,value);});
+                    if(!String.IsNullOrEmpty(el.tooltip))el.tooltip=el.tooltip.Replace(old,value);
+                }
+                modal.current=value;
+            }else if(save&&modal==editing.remove&&editing.model){
+                if(editing.removed){Show(modal.root,false);modal=null;editing=null;return;}
+                editing.removed=true;editing.model.gameObject.SetActive(false);
+                UpdateCounts(-1);
+                foreach(var id in editing.open)if(controlNames.TryGetValue(id,out var name))Show(name,false);
+                foreach(var key in editing.extras)Show(key,false);
+                ReclaimSlot(editing);
+                Show(editing.root,false);Show(editing.@base,true);
+                Close();
+            }
+            Show(modal.root,false);modal=null;editing=null;
+        }
+        void Selection(NativeInteractionUI ui,string id,string value){
+            if(!owner||ui!=owner.sourceUI||flow==null||id!=flow.rate)return;
+            if(float.TryParse(value,NumberStyles.Float,CultureInfo.InvariantCulture,out float n)&&n>0&&n<=1000)speed=n;
+        }
+        Stage[] Stages(Item item){return item.secondary?flow.branch:flow.timeline;}
+        void HideStages(){
+            ReleaseTool();
+            foreach(var s in flow.timeline??Array.Empty<Stage>())Show(s.root,false);
+            foreach(var s in flow.branch??Array.Empty<Stage>())Show(s.root,false);
+        }
+        // A captured detail view is shared, but instance data never is.
+        // Restore the donor's captions before opening another object.
+        readonly Dictionary<Label,string> originalNames=new Dictionary<Label,string>();
+        void RestoreNames(){
+            foreach(var row in originalNames)row.Key.text=row.Value;
+            originalNames.Clear();
+        }
+        void DisplayOwner(Item item){
+            RestoreNames();
+            if(item.parent==null)return;
+            var card=ActorCard(item);
+            var authored=card?.edit?.current??card?.edit?.name;
+            if(String.IsNullOrEmpty(authored))return;
+            string display=ActorName(item);
+            Get(item.root)?.Query<Label>().ForEach(label=>{
+                string value=label.text;
+                if(String.IsNullOrEmpty(value)||!value.Contains(authored))return;
+                originalNames[label]=value;
+                // Compound headers often include location, identity and
+                // lineage. Rebuild them from the current item's metadata.
+                if(value.IndexOf(authored,StringComparison.Ordinal)>0&&item.parent.sample!=null)
+                    label.text=display+"  /  "+item.parent.sample.code+" · "+item.parent.sample.category;
+                else label.text=value.Replace(authored,display);
+            });
+        }
+        // Multiple entry points can be wired to the same modal. Suppress
+        // the old snapshot and its input shield for every observed alias.
+        void HideCapturedReport(){
+            foreach(var binding in owner.sourceUI.bindings){
+                if(!Has(flow.pairTable?.open,binding.id))continue;
+                foreach(var action in binding.rules??Array.Empty<NativeDomRule>()){
+                    if(action.kind!="disclosure"||action.property!="show")continue;
+                    var dialog=Get(action.target);
+                    if(dialog!=null)dialog.style.display=DisplayStyle.None;
+                    var scrim=Get(action.target+"-scrim");
+                    if(scrim!=null)scrim.style.display=DisplayStyle.None;
+                }
+            }
+        }
+        void Close(){
+            RestoreNames();
+            DisconnectMarkers();
+            HideStages();
+            if(current!=null)Show(current.root,false);
+            current=null;
+            if(owner.previews)owner.previews.Show(null);
+        }
+        void Click(NativeInteractionUI ui,string id){
+            if(!owner||ui!=owner.sourceUI||root==null||flow==null)return;
+            if(Has(flow.pairTable?.open,id)){
+                activeTrial=null;Report();return;
+            }
+            if(modal!=null){
+                if(modal.ok==id)EndModal(true);
+                else if(Has(modal.cancel,id))EndModal(false);
+                return;
+            }
+            if(flow.pause==id){
+                paused=!paused;
+                if(pauseText=="Ⅱ"||pauseText=="⏸"||pauseText=="||")Text(pauseKey,paused?"▶":pauseText);
+                return;
+            }
+            if(Place(id))return;
+            foreach(var card in flow.cards??Array.Empty<Card>()){
+                if(Has(card.open,id)){Close();if(card.removed){Show(card.root,false);Show(card.@base,true);}return;}
+                if(card.removed)continue;
+                if(card.edit?.open==id){BeginModal(card,card.edit);return;}
+                if(card.remove?.open==id){BeginModal(card,card.remove);return;}
+            }
+            if(Has(flow.returns,id)){Close();return;}
+            foreach(var item in flow.items??Array.Empty<Item>()){
+                if(!Has(item.open,id))continue;
+                RestoreNames();current=item;Get(item.root)?.BringToFront();Render();return;
+            }
+            if(current==null)return;
+            if(current.close==id){Close();return;}
+            if(Has(current.reset,id)){owner.previews.ResetView();return;}
+            if(current.step<0){
+                if(current.start==id&&flow.timeline?.Length>0&&current.consumed.Count==0){StartPair(current,current);Advance(current,0);return;}
+                for(int i=0;i<(flow.modes?.Length??0);i++)
+                    if(flow.modes[i].control==id||(i<current.modes.Length&&current.modes[i]==id)){
+                        if(flow.modes[i].transfer||flow.modes[i].collect&&current.consumed.Count>0)return;
+                        current.mode=i;Render();return;
+                    }
+            }else{
+                var stages=Stages(current);Stage stage=stages[current.step];
+                var mode=Array.Find(flow.modes,m=>m.transfer);
+                if(current.transferring&&flow.modes.Length>0&&(flow.modes[0].control==id||
+                    controlNames.TryGetValue(id,out var control)&&Get(control) is Button button&&
+                    Get(stage.root)?.Contains(button)==true&&Get(current.modes[0]) is Button rest&&button.text==rest.text)){
+                    current.transferring=false;Render();return;
+                }
+                if(current.secondary&&mode!=null&&!String.IsNullOrEmpty(stage.mode)&&(stage.mode==id||mode.control==id)){
+                    current.transferring=true;Render();return;
+                }
+                if(stage.clicked&&stage.next==id&&current.step+1<stages.Length)Advance(current,current.step+1);
+                else if(stage.back==id){
+                    if(!String.IsNullOrEmpty(stage.reward)&&awards.TryGetValue(current,out var award)&&award.count>0)SelectProduct(award);
+                    Close();
+                }
+            }
+        }
+        void ReclaimSlot(Card card){
+            var rule=flow.placement;
+            if(rule?.slots==null||!rule.template||card.open==null)return;
+            // Identify the occupied location by its simple caption among
+            // the card aliases and the corresponding projected button.
+            Button entry=null,alias=null;
+            foreach(string id in card.open){
+                if(!controlNames.TryGetValue(id,out string name)||!(Get(name) is Button b))continue;
+                if(!String.IsNullOrEmpty(b.text)&&b.text.Length<=12)alias=b;
+                else if(Has(card.edit?.controls,name)&&rule.slots.Length>0&&Get(rule.slots[0].widget)?.parent==b.parent)entry=b;
+            }
+            if(alias==null||entry==null||Array.Exists(rule.slots,s=>Array.Exists(card.open,id=>Has(s.open,id))))return;
+            var slot=new Slot{widget=entry.name,key=alias.text,open=card.open,target=card.model,reclaimed=true};
+            Array.Resize(ref rule.slots,rule.slots.Length+1);
+            rule.slots[rule.slots.Length-1]=slot;
+            entry.Clear();entry.text=slot.key;entry.tooltip=slot.key;
+            alias.tooltip=slot.key;
+            Show(slot.widget,true);Show(alias.name,true);
+            ShowSlotState(slot,entry,slot.key,false);
+        }
+        // Aliases in a second view (e.g. an overview grid) use different
+        // styles from their projected counterparts. Learn the two colours
+        // from siblings, before applying the first change to either one.
+        readonly Dictionary<VisualElement,Color[]> slotColors=new Dictionary<VisualElement,Color[]>();
+        string slotHeader,emptySuffix;
+        void ShowSlotState(Slot slot,Button target,string key,bool occupied){
+            var slots=flow.placement.slots;
+            if(slotHeader==null){
+                foreach(var s in slots){
+                    if(s.reclaimed||!(Get(s.widget) is Button model)||String.IsNullOrEmpty(model.text))continue;
+                    foreach(var state in owner.states){
+                        if(!Has(s.open,state.control))continue;
+                        foreach(var c in state.changes??Array.Empty<NativeControlEffects.Widget>()){
+                            if(!c.setText||c.text==null||!c.text.StartsWith(model.text+" ",StringComparison.Ordinal))continue;
+                            slotHeader=c.target;emptySuffix=c.text.Substring(model.text.Length);break;
+                        }
+                        if(slotHeader!=null)break;
+                    }
+                    if(slotHeader!=null)break;
+                }
+            }
+            if(slotHeader!=null)Text(slotHeader,key+(occupied?" · "+slot.caption:emptySuffix));
+            foreach(string id in slot.open){
+                if(!controlNames.TryGetValue(id,out var name)||!(Get(name) is Button b)||b.text!=key)continue;
+                if(!slotColors.TryGetValue(b.parent,out var colors)){
+                    Button empty=null,full=null;
+                    foreach(var s in slots){
+                        if(s.reclaimed)continue;
+                        foreach(var aid in s.open)
+                            if(controlNames.TryGetValue(aid,out var ak)&&Get(ak) is Button a&&a.parent==b.parent){empty=a;break;}
+                        if(empty!=null)break;
+                    }
+                    foreach(var card in flow.cards){
+                        foreach(var aid in card.open)
+                            if(controlNames.TryGetValue(aid,out var ak)&&Get(ak) is Button a&&a.parent==b.parent&&a!=target){full=a;break;}
+                        if(full!=null)break;
+                    }
+                    if(empty==null||full==null)continue;
+                    slotColors[b.parent]=colors=new[]{empty.resolvedStyle.backgroundColor,empty.resolvedStyle.color,
+                        full.resolvedStyle.backgroundColor,full.resolvedStyle.color};
+                }
+                b.style.backgroundColor=colors[occupied?2:0];b.style.color=colors[occupied?3:1];
+            }
+            Show(target.name,true);
+        }
+        void SelectProduct(Product p){
+            if(p==null||p.count<=0)return;
+            selected=p;placing=true;
+            foreach(var product in flow.placement.inventory){
+                var row=Get(product.widget);if(row!=null)row.style.opacity=p==product?1:.74f;
+            }
+        }
+        // A captured reward describes one transaction. Each completed item
+        // gets a separate balance and a separate control, including after
+        // earlier balances have reached zero.
+        void Award(Item item,Stage stage){
+            var rule=flow.placement;
+            var sample=rule?.inventory==null?null:Array.Find(rule.inventory,p=>p.widget==stage.reward);
+            if(sample==null||!(Get(sample.widget) is Button exemplar)){
+                Show(stage.reward,true);Text(flow.rewardLabel,Caption(item,flow.rewardText));return;
+            }
+            if(awards.TryGetValue(item,out var old)){SelectProduct(old);return;}
+            Product product=sample;
+            string title=Caption(item,flow.rewardText)??sample.title;
+            if(sample.source!=null){
+                string name=sample.widget+"-copy-"+rewards.Count.ToString(CultureInfo.InvariantCulture);
+                product=new Product{widget=name,control=name,label=name+"-quantity",caption=sample.originalCaption,
+                    count=sample.initial,initial=sample.initial};
+                var button=new Button(()=>{SelectProduct(product);Close();}){name=name,text=""};
+                foreach(string cls in exemplar.GetClasses())button.AddToClassList(cls);
+                var a=button.style;var b=exemplar.resolvedStyle;
+                a.position=Position.Absolute;
+                a.backgroundColor=b.backgroundColor;a.color=b.color;
+                a.borderLeftColor=a.borderRightColor=a.borderBottomColor=a.borderTopColor=b.borderTopColor;
+                a.borderLeftWidth=a.borderRightWidth=a.borderBottomWidth=a.borderTopWidth=b.borderTopWidth;
+                a.borderTopLeftRadius=a.borderTopRightRadius=a.borderBottomLeftRadius=a.borderBottomRightRadius=b.borderTopLeftRadius;
+                a.justifyContent=Justify.Center;a.alignItems=Align.Stretch;
+                Label AddLine(string key,string value,VisualElement origin){
+                    var row=new Label(value){name=key,pickingMode=PickingMode.Ignore};
+                    row.style.unityTextAlign=TextAnchor.MiddleLeft;
+                    row.style.color=origin.resolvedStyle.color;row.style.fontSize=origin.resolvedStyle.fontSize;
+                    row.style.unityFontStyleAndWeight=origin.resolvedStyle.unityFontStyleAndWeight;
+                    row.style.paddingLeft=7;row.style.overflow=Overflow.Hidden;row.style.whiteSpace=WhiteSpace.NoWrap;
+                    row.style.textOverflow=TextOverflow.Ellipsis;
+                    button.Add(row);cache[key]=row;
+                    return row;
+                }
+                AddLine(name+"-title",title,Get(flow.rewardLabel)??exemplar);
+                AddLine(product.label,product.caption,Get(sample.label)??exemplar);
+                cache[name]=button;exemplar.parent.Add(button);
+                Array.Resize(ref rule.inventory,rule.inventory.Length+1);rule.inventory[rule.inventory.Length-1]=product;
+            }else{
+                Show(sample.widget,true);Text(flow.rewardLabel,title);
+                shelf=exemplar.parent;
+                shelf.style.overflow=Overflow.Hidden;
+                shelf.RegisterCallback<WheelEvent>(ShelfWheel);
+                exemplar.RegisterCallback<GeometryChangedEvent>(MeasureShelf);
+            }
+            product.source=item;product.title=title;
+            if(item.trial!=null){
+                item.trial.product=product;
+                if(!String.IsNullOrEmpty(item.trial.generation)){
+                    string original=product.caption;
+                    int cut=original.IndexOf('·');
+                    if(cut>0&&!Number.IsMatch(original.Substring(0,cut))){
+                        product.quantityPrefix=item.trial.generation+" ";
+                        product.caption=product.quantityPrefix+original.Substring(cut);
+                        Text(product.label,product.caption);
+                    }
+                }
+                product.samples=new Outcome[product.count];
+                for(int i=0;i<product.count;i++)product.samples[i]=Draw(item.trial.pair);
+                RefreshTotals();
+            }
+            awards[item]=product;rewards.Add(product);selected=product;
+            Get(product.widget).tooltip=title+" · "+product.caption;
+            ArrangeRewards(true);
+        }
+        void ShelfWheel(WheelEvent evt){
+            float before=shelfOffset;
+            shelfOffset+=(evt.delta.x+evt.delta.y)*.04f;
+            ArrangeRewards(false);
+            if(!Mathf.Approximately(shelfOffset,before))evt.StopPropagation();
+        }
+        // UXML declarations can be stylesheet values rather than inline style.
+        // Measure once while visible, keeping proportions if the first lot runs out.
+        void MeasureShelf(GeometryChangedEvent evt){
+            if(!(evt.newRect.width>0&&evt.newRect.height>0&&shelf.layout.width>0&&shelf.layout.height>0))return;
+            shelfStart=evt.newRect.x/shelf.layout.width;
+            shelfTop=evt.newRect.y/shelf.layout.height;
+            shelfWidth=evt.newRect.width/shelf.layout.width;
+            shelfHeight=evt.newRect.height/shelf.layout.height;
+            ((VisualElement)evt.target).UnregisterCallback<GeometryChangedEvent>(MeasureShelf);
+            ArrangeRewards(true);
+        }
+        void ArrangeRewards(bool reveal){
+            if(shelf==null||rewards.Count==0||!(shelfWidth>0))return;
+            float start=shelfStart,width=shelfWidth;
+            float gap=.006f;
+            int visible=rewards.FindAll(p=>p.count>0).Count;
+            float max=Mathf.Max(0,(width+gap)*visible-(1-start));
+            shelfOffset=reveal?max:Mathf.Clamp(shelfOffset,0,max);
+            float left=start-shelfOffset;
+            foreach(var p in rewards){
+                if(p.count<=0)continue;
+                var row=Get(p.widget);row.style.left=Length.Percent(100*left);
+                row.style.top=Length.Percent(100*shelfTop);
+                row.style.width=Length.Percent(100*width);
+                row.style.height=Length.Percent(100*shelfHeight);
+                Show(p.widget,left>=start-.001f&&left+width<=1.001f);
+                left+=width+gap;
+            }
+        }
+        bool Place(string id){
+            var rule=flow.placement;
+            if(rule==null||!rule.template||rule.inventory==null||rule.inventory.Length==0)return false;
+            var product=Array.Find(rule.inventory,p=>p.control==id);
+            if(product!=null||id==rule.trigger){
+                SelectProduct(product??(selected?.count>0?selected:Array.Find(rule.inventory,p=>p.count>0&&
+                    (p.source!=null||Array.Find(flow.timeline,s=>s.reward==p.widget)==null))));
+                Close();return true;
+            }
+            foreach(var m in flow.modes)if(id==m.control){placing=false;return false;}
+            var slot=Array.Find(rule.slots,s=>Has(s.open,id));
+            if(slot==null)return false;
+            if(slot.reclaimed){
+                foreach(var card in flow.cards)if(Has(card.open,id)){Show(card.root,false);Show(card.@base,true);foreach(var k in card.extras)Show(k,false);}
+            }
+            if(slot.instance){RefreshSlot(slot);if(slot.sample!=null)Report(slot);return true;}
+            if(!placing||!slot.target||selected==null||selected.count<=0)return false;
+            Close();
+            var motion=rule.motion;
+            var next=selected.samples!=null&&selected.samples.Length>=selected.count?selected.samples[selected.samples.Length-selected.count]:null;
+            if(next!=null&&rule.variants?.Length>0&&flow.pairTable?.supplies!=null){
+                foreach(var variant in rule.variants){
+                    if(!variant.template)continue;
+                    var src=Array.Find(flow.pairTable.supplies,s=>s.widget==variant.widget);
+                    if(src?.codes?.Length>0&&Array.TrueForAll(src.codes,k=>k==next.code)){
+                        motion=variant;break;
+                    }
+                }
+            }
+            slot.animation=motion;
+            slot.age=0;slot.elapsedSeconds=0;slot.animated=null;
+            var template=motion?.template?motion.template:rule.template;
+            var instance=slot.instance=Instantiate(template,template.parent);
+            var offset=rule.offset;
+            instance.position=slot.target.position+(slot.reclaimed?Vector3.zero:new Vector3(offset[0],offset[1],offset[2]));
+            if(motion?.template)motion.Sample(slot);
+            else instance.localScale=rule.template.localScale*.02f;
+            instance.gameObject.SetActive(true);
+            Show(slot.widget,false);
+            var entry=Get(selected.widget);
+            var name=entry?.Q<Label>();
+            if(name!=null&&name.name!=selected.label&&!String.IsNullOrEmpty(name.text)){
+                slot.caption=name.text;
+                instance.name=name.text;
+                RefreshSlot(slot);
+            }
+            if(selected.samples!=null&&selected.samples.Length>=selected.count){
+                slot.sample=selected.samples[selected.samples.Length-selected.count];
+                slot.trial=selected.source?.trial;
+                if(slot.trial!=null)slot.trial.growing++;
+                if(!String.IsNullOrEmpty(slot.trial?.generation)&&Get(slot.widget) is Button button){
+                    slot.key=button.text;
+                    slot.caption=slot.trial.generation;
+                    RefreshSlot(slot);
+                }
+            }
+            selected.count--;
+            RefreshTotals();
+            UpdateCounts(1);
+            int start=selected.quantityPrefix?.Length??0;
+            Text(selected.label,selected.quantityPrefix+Number.Replace(selected.caption.Substring(start),selected.count.ToString(CultureInfo.InvariantCulture),1));
+            if(!String.IsNullOrEmpty(entry?.tooltip)){
+                // Change only a trailing quantity, not an earlier name or product number.
+                string old=(selected.count+1).ToString(CultureInfo.InvariantCulture);
+                int n=entry.tooltip.LastIndexOf(old,StringComparison.Ordinal);
+                if(n>=0)entry.tooltip=entry.tooltip.Remove(n,old.Length).Insert(n,selected.count.ToString(CultureInfo.InvariantCulture));
+            }
+            if(selected.count==0){Show(selected.widget,false);ArrangeRewards(false);}
+            return true;
+        }
+        void RefreshSlot(Slot slot){
+            if(String.IsNullOrEmpty(slot.caption)||!(Get(slot.widget) is Button target)||String.IsNullOrEmpty(target.text))return;
+            string key=target.text.Trim();
+            if(key.Length==0)return;
+            var title=key+" · "+slot.caption;
+            foreach(string alias in slot.open)
+                if(controlNames.TryGetValue(alias,out var name)&&Get(name) is Button button)button.tooltip=title;
+            ShowSlotState(slot,target,key,true);
+        }
+        // A new group starts at the confirmed transaction, not when the
+        // resulting stock is selected. Snapshot both actors here so later
+        // selections, renames and removals cannot change a past experiment.
+        Card ActorCard(Item item)=>Array.Find(flow.cards,c=>Has(c.items,item.root));
+        string ActorName(Item item){
+            if(!String.IsNullOrEmpty(item.parent?.key)&&item.parent.trial!=null)
+                return item.parent.trial.generation+" · "+item.parent.key;
+            var edit=ActorCard(item)?.edit;
+            return item.parent?.caption??edit?.current??edit?.name??"";
+        }
+        string Code(Item item){
+            if(item.parent!=null)return item.parent.sample?.code;
+            string key=ActorCard(item)?.root;
+            return Array.Find(flow.pairTable.actors,a=>a.root==key)?.code;
+        }
+        void StartPair(Item item,Item source){
+            var table=flow.pairTable;
+            if(table?.pairs==null||table.pairs.Length==0||item.trial!=null)return;
+            string a=Code(item),b=Code(source);
+            var pair=Array.Find(table.pairs,p=>p.a==a&&p.b==b);
+            if(pair==null||pair.cells==null||pair.cells.Length==0)return;
+            var from=item.parent?.trial?.generation;
+            bool same=from!=null&&item!=source&&item.parent.trial==source.parent?.trial;
+            var transition=Array.Find(table.transitions??Array.Empty<Transition>(),t=>
+                t.a==a&&t.b==b&&t.self==(item==source)&&t.same==same&&(t.from??"")==(from??""));
+            item.trial=new Trial{item=item,pair=pair,name=ActorName(item)+" ("+a+") × "+ActorName(source)+" ("+b+")",
+                plainName=ActorName(item)+" × "+ActorName(source),generation=transition?.generation,kind=transition?.label};
+            trials.Add(item.trial);
+        }
+        Outcome Draw(Pair pair){
+            double u=generator.NextDouble();
+            foreach(var c in pair.cells)if((u-=c.weight)<0)return c;
+            return pair.cells[pair.cells.Length-1];
+        }
+        void Mature(Slot s){
+            if(s.trial!=null){s.trial.growing--;s.trial.measured.Add(s.sample);}
+            var actor=Array.Find(flow.pairTable.actors,a=>a.code==s.sample.code);
+            var card=Array.Find(flow.cards,c=>c.root==actor?.root);
+            if(card?.model){
+                // Authored variants also carry differences in geometry, not
+                // just a different label on a single captured template.
+                var instance=Instantiate(card.model,s.instance.parent);
+                instance.position=s.instance.position;instance.name=s.instance.name;
+                instance.gameObject.SetActive(true);
+                s.instance.gameObject.SetActive(false);Destroy(s.instance.gameObject);s.instance=instance;
+                var items=Array.FindAll(flow.items,i=>i.parent==null&&Has(card.items,i.root));
+                s.children=Array.ConvertAll(items,i=>{
+                    var copy=JsonUtility.FromJson<Item>(JsonUtility.ToJson(i));
+                    copy.parent=s;copy.original=i.original;copy.step=-1;copy.consumed=new HashSet<int>();
+                    return copy;
+                });
+                int n=flow.items.Length;
+                Array.Resize(ref flow.items,n+s.children.Length);s.children.CopyTo(flow.items,n);
+            }
+            s.caption+=" · "+s.sample.code+" · "+s.sample.category;
+            RefreshSlot(s);
+            RefreshTotals();
+        }
+        void DismissReport(){
+            report?.RemoveFromHierarchy();report=null;
+        }
+        Slot reportSlot;
+        Trial activeTrial;
+        float reportScroll;
+        bool showCodes=true,showCells;
+        public string lastReportPath { get; private set; }
+        public string Csv(){
+            var lines=new System.Text.StringBuilder();
+            string Escape(string value){
+                value=value??"";
+                if(Regex.IsMatch(value,@"^\s*[=+@-]"))value="'"+value;
+                return "\""+value.Replace("\"","\"\"")+"\"";
+            }
+            var keys=new List<string>();
+            foreach(var a in flow.pairTable.actors){
+                if(!keys.Contains(a.category))keys.Add(a.category);
+                if(!keys.Contains(a.code))keys.Add(a.code);
+            }
+            var header=new List<string>{"批次","代次","类型","组合","已成熟","库存","生长中"};
+            foreach(var key in keys){header.Add(key+" 实测");header.Add(key+" 理论概率");header.Add(key+" 期望数");}
+            lines.AppendLine(String.Join(",",header.ConvertAll(Escape)));
+            int n=0;
+            foreach(var t in trials){
+                int count=t.measured.Count;
+                var row=new List<string>{(++n).ToString(),t.generation,t.kind,t.name,count.ToString(),(t.product?.count??0).ToString(),t.growing.ToString()};
+                foreach(var key in keys){
+                    bool Match(Outcome c)=>c.code==key||c.category==key;
+                    float w=0;
+                    foreach(var cell in t.pair.cells)if(Match(cell))w+=cell.weight;
+                    row.Add(t.measured.FindAll(Match).Count.ToString());
+                    row.Add(w.ToString(CultureInfo.InvariantCulture));row.Add((count*w).ToString(CultureInfo.InvariantCulture));
+                }
+                lines.AppendLine(String.Join(",",row.ConvertAll(Escape)));
+            }
+            return lines.ToString();
+        }
+        void ExportReport(Button button){
+            try{
+                string path=System.IO.Path.Combine(Application.persistentDataPath,"Observations-"+DateTime.Now.ToString("yyyyMMdd-HHmmss-fff",CultureInfo.InvariantCulture)+".csv");
+                using(var stream=new System.IO.FileStream(path,System.IO.FileMode.CreateNew,System.IO.FileAccess.Write))
+                using(var writer=new System.IO.StreamWriter(stream,new System.Text.UTF8Encoding(true)))writer.Write(Csv());
+                button.text="已导出 CSV";button.tooltip=lastReportPath=path;
+                Debug.Log("CSV: "+path,this);
+            }catch(Exception ex){button.text="导出失败";button.tooltip=ex.Message;}
+        }
+        string Status(Trial t){
+            if(t.product==null)return t.item.step<0?"":flow.timeline[t.item.step].status;
+            return "库存 "+t.product.count+"    生长中 "+t.growing+"    已成熟 "+t.measured.Count;
+        }
+        void RefreshTotals(){
+            if(trials.Count==0)return;
+            int total=0;
+            foreach(var t in trials)total+=t.measured.Count;
+            var table=flow.pairTable;
+            foreach(string k in table.totals??Array.Empty<string>())Text(k,total.ToString());
+            if(!String.IsNullOrEmpty(table.countText))Text(table.count,Number.Replace(table.countText,trials.Count.ToString(),1));
+            Text(table.status,Status(trials[trials.Count-1]));
+            if(report!=null)Report(reportSlot);
+        }
+        void OpenChild(Item item){
+            DismissReport();Close();
+            var state=Array.Find(owner.states,s=>Has(item.open,s.control)&&s.setPreview);
+            if(state==null)return;
+            Show(item.root,true);Get(item.root)?.BringToFront();owner.previews.Show(state.preview);
+            current=item;DisplayOwner(item);Render();
+        }
+        // Structural grid and table measurements are copied from a live
+        // reporting dialog. Rebuild cells on demand from the current ledger.
+        void DrawReport(VisualElement overlay,ReportLayout layout){
+            var table=flow.pairTable;
+            Color Parse(string s,Color fallback)=>ColorUtility.TryParseHtmlString(s,out Color c)?c:fallback;
+            Color white=Color.white,ink=Parse(layout.ink,new Color(.13f,.25f,.19f));
+            Color pale=Parse(layout.pale,new Color(.95f,.96f,.93f)),edge=Parse(layout.border,pale);
+            Color accent=Parse(layout.accent,pale),tone=Parse(layout.tone,pale);
+            float size=Mathf.Clamp(layout.size,10,22);
+            void Radius(VisualElement e,float n){
+                e.style.borderTopLeftRadius=e.style.borderTopRightRadius=e.style.borderBottomLeftRadius=e.style.borderBottomRightRadius=n;
+            }
+            void Stroke(VisualElement e,Color c,float n=1){
+                e.style.borderTopWidth=e.style.borderRightWidth=e.style.borderBottomWidth=e.style.borderLeftWidth=n;
+                e.style.borderTopColor=e.style.borderRightColor=e.style.borderBottomColor=e.style.borderLeftColor=c;
+            }
+            void Pad(VisualElement e,float x,float y){
+                e.style.paddingLeft=e.style.paddingRight=x;e.style.paddingTop=e.style.paddingBottom=y;
+            }
+            VisualElement Box(VisualElement parent,bool row=false,float h=0,float top=0){
+                var e=new VisualElement();parent.Add(e);
+                e.style.flexShrink=0;e.style.minWidth=0;
+                if(row){e.style.flexDirection=FlexDirection.Row;e.style.alignItems=Align.Center;}
+                if(h>0)e.style.minHeight=h;
+                if(top>0)e.style.marginTop=top;
+                return e;
+            }
+            void Grow(VisualElement e){e.style.flexBasis=0;e.style.flexGrow=1;e.style.minWidth=0;}
+            Label L(VisualElement parent,string text,float font=0,bool bold=false,float top=0){
+                var l=new Label(text??""){enableRichText=false};
+                parent.Add(l);l.style.marginLeft=l.style.marginRight=l.style.marginBottom=0;
+                l.style.marginTop=top;l.style.color=ink;l.style.fontSize=font>0?font:size;
+                l.style.whiteSpace=WhiteSpace.Normal;l.style.unityTextAlign=TextAnchor.MiddleLeft;
+                l.style.minHeight=(font>0?font:size)*1.45f;
+                if(bold)l.style.unityFontStyleAndWeight=FontStyle.Bold;
+                return l;
+            }
+            Button B(VisualElement p,string text,Action run,bool primary=false){
+                var b=new Button(run){text=text,enableRichText=false};
+                p.Add(b);Pad(b,12,6);b.style.fontSize=size;
+                b.style.color=primary?white:ink;b.style.backgroundColor=primary?ink:white;
+                b.style.backgroundImage=StyleKeyword.None;
+                Stroke(b,primary?ink:edge);Radius(b,5);b.style.minHeight=31;
+                b.style.marginLeft=0;b.style.marginRight=6;return b;
+            }
+            string At(string[] list,int i,string fallback="")=>list!=null&&i<list.Length&&!String.IsNullOrWhiteSpace(list[i])?list[i]:fallback;
+            var panel=Box(overlay);panel.style.height=layout.height;panel.style.width=layout.width;
+            panel.style.maxHeight=Length.Percent(96);panel.style.maxWidth=Length.Percent(96);
+            panel.style.backgroundColor=Parse(layout.paper,pale);Radius(panel,14);
+            var head=Box(panel,true,layout.header);Pad(head,layout.padding,0);
+            Grow(L(head,table.title,22,true));var close=B(head,"×",DismissReport);close.style.fontSize=20;Stroke(close,edge,0);
+            close.style.backgroundColor=Color.clear;
+            head.style.borderBottomWidth=1;head.style.borderBottomColor=edge;
+            var scroll=new ScrollView();Grow(scroll);panel.Add(scroll);
+            if(reportScroll>0){
+                float y=reportScroll;
+                scroll.schedule.Execute(()=>scroll.scrollOffset=new Vector2(0,y)).ExecuteLater(1);
+            }
+            var body=Box(scroll);Pad(body,layout.padding,20);
+            int total=0,stock=0,ready=0;
+            foreach(var t in trials){
+                total+=t.measured.Count;stock+=t.product?.count??0;
+                if(t.product==null&&t.item.step==flow.timeline.Length-2)ready++;
+            }
+            var topBar=Box(body,true,34);
+            Grow(L(topBar,layout.subtitle));
+            Button save=null;
+            save=B(topBar,layout.actions?.Length==2?layout.actions[1]:"导出 CSV",()=>ExportReport(save));
+            void Summary(VisualElement into,string[] captions,int[] values,bool top){
+                var line=Box(into,true,top?layout.tileHeight:0,17);line.style.alignItems=Align.Stretch;
+                if(top){line.style.backgroundColor=white;Stroke(line,edge);Radius(line,8);}
+                for(int i=0;i<values.Length;i++){
+                    var tile=Box(line);Grow(tile);Pad(tile,top?20:10,top?13:9);
+                    if(!top){tile.style.backgroundColor=pale;Radius(tile,5);if(i>0)tile.style.marginLeft=10;}
+                    else if(i>0){tile.style.borderLeftColor=edge;tile.style.borderLeftWidth=1;}
+                    L(tile,captions[i],top?size:size-1);
+                    var val=Box(tile,true,0,5);L(val,values[i].ToString(),top?layout.numberSize:layout.numberSize*.7f);
+                    if(top)L(val,"  "+layout.units[i]);
+                }
+            }
+            Summary(body,layout.overview,new[]{trials.Count,ready,stock,total},true);
+            var flags=Box(body,true,24,12);
+            Button Flag(int i,bool value,Action change){
+                var b=B(flags,(value?"■  ":"□  ")+layout.flags[i],()=>{change();Report();});
+                b.style.backgroundColor=Color.clear;Stroke(b,edge,0);Pad(b,0,0);b.style.marginRight=18;b.style.minHeight=22;
+                return b;
+            }
+            Flag(0,showCodes,()=>showCodes=!showCodes);Flag(1,showCells,()=>showCells=!showCells);
+            Grow(Box(flags));L(flags,paused?"Ⅱ":speed.ToString("0.##")+"×");
+            var nav=Box(body,true,layout.groupHeight,15);nav.style.alignItems=Align.Stretch;
+            if(activeTrial==null||!trials.Contains(activeTrial))activeTrial=trials[trials.Count-1];
+            int Group(Trial t){
+                if(!String.IsNullOrEmpty(t.generation))for(int i=0;i<layout.groups.Length;i++)
+                    if(layout.groups[i].Normalize(System.Text.NormalizationForm.FormKC)==t.generation)return i;
+                return layout.groups.Length-1;
+            }
+            string Title(Trial t)=>String.IsNullOrEmpty(t.product?.title)?t.plainName:t.product.title;
+            for(int i=0;i<layout.groups.Length;i++){
+                var group=Box(nav);Grow(group);Pad(group,13,12);if(i>0)group.style.marginLeft=10;
+                Stroke(group,edge);Radius(group,8);group.style.backgroundColor=accent;
+                L(group,layout.groups[i],18,true);
+                var members=trials.FindAll(t=>Group(t)==i);
+                int sum=0;foreach(var member in members)sum+=member.measured.Count;
+                L(group,members.Count+" "+layout.units[0]+"   ·   "+layout.overview[3]+" "+sum+" "+layout.units[3],size-1,false,4);
+                if(members.Count==0)L(group,layout.notes[i],size-1,false,10);
+                foreach(var entry in members){
+                    var button=B(group,Title(entry)+"\n"+Status(entry),()=>{activeTrial=entry;Report();});
+                    button.style.unityTextAlign=TextAnchor.MiddleLeft;button.style.height=50;button.style.marginTop=8;
+                    button.style.whiteSpace=WhiteSpace.Normal;
+                    if(entry==activeTrial){Stroke(button,ink);button.style.borderLeftWidth=3;}
+                }
+            }
+            var trial=activeTrial;
+            int count=trial.measured.Count,available=trial.product?.count??0;
+            var detail=Box(body,false,0,20);detail.style.backgroundColor=white;
+            Radius(detail,8);Stroke(detail,edge);Pad(detail,20,20);
+            var badge=L(detail,layout.groups[Group(trial)]);badge.style.backgroundColor=ink;badge.style.color=white;
+            badge.style.alignSelf=Align.FlexStart;Pad(badge,9,4);Radius(badge,4);
+            L(detail,Title(trial),18,true,7);L(detail,showCodes?trial.name:trial.plainName,14,false,4);
+            L(detail,trial.kind+"    ·    #"+(trials.IndexOf(trial)+1),size,false,4);
+            var steps=Box(detail,true,50,18);steps.style.alignItems=Align.Stretch;
+            int last=layout.sequence.Length-1;
+            int active=count>0?last:trial.product!=null?last-1:trial.item.step==flow.timeline.Length-2?last-2:1;
+            for(int i=0;i<=last;i++){
+                var part=Box(steps);Grow(part);part.style.borderTopWidth=3;
+                part.style.borderTopColor=i<active?ink:i==active?new Color(.69f,.51f,.21f):edge;
+                if(i>0)part.style.marginLeft=7;
+                L(part,(i<active?"✓":(i+1).ToString())+"   "+layout.sequence[i],size,true,6);
+                if(i>=last-1)L(part,(i==last?count:trial.growing+count).ToString(),size-1);
+            }
+            var next=Box(detail,false,0,12);next.style.backgroundColor=accent;Pad(next,15,15);Radius(next,7);
+            L(next,Status(trial),13,true);L(next,trial.pair.ratio,12,false,5);
+            var options=Box(next,true,0,10);
+            if(available>0)B(options,layout.counts[0]+"  ("+available+")",()=>{SelectProduct(trial.product);DismissReport();Close();},true);
+            var candidate=Array.Find(flow.placement.slots,s=>s.trial==trial&&s.instance&&s.children!=null)
+                ??Array.Find(flow.placement.slots,s=>s.trial==trial&&s.instance);
+            if(candidate!=null)B(options,"查看  "+candidate.key,()=>Report(candidate));
+            if(trial.growing>0&&!String.IsNullOrEmpty(flow.rate)&&controlNames.TryGetValue(flow.rate,out string key)&&Get(key) is DropdownField rate&&rate.choices.Count>0){
+                B(options,rate.choices[rate.choices.Count-1],()=>{paused=false;rate.index=rate.choices.Count-1;Report();});
+            }
+            Summary(detail,layout.counts,new[]{available,trial.growing,count},false);
+            var section=Box(detail,true,0,22);section.name="comparison";
+            Grow(L(section,layout.caption,15,true));L(section,"n = "+count);
+            int Observed(string value,bool code=false)=>trial.measured.FindAll(c=>(code?c.code:c.category)==value).Count;
+            float Weight(string value,bool code=false){
+                float sum=0;
+                foreach(var cell in trial.pair.cells)if((code?cell.code:cell.category)==value)sum+=cell.weight;
+                return sum;
+            }
+            var pair=Box(detail,true,0,16);pair.style.alignItems=Align.Stretch;
+            for(int i=0;i<2;i++){
+                var box=Box(pair);Grow(box);Pad(box,14,14);box.style.backgroundColor=pale;Radius(box,7);if(i==1)box.style.marginLeft=12;
+                L(box,layout.highlights[i],size-1);
+                L(box,i==0?String.Join(" ∶ ",Array.ConvertAll(layout.rows,row=>Observed(row).ToString())):trial.pair.ratio,20,false,8);
+            }
+            string Percent(float value)=>(value*100).ToString("0.#",CultureInfo.InvariantCulture)+"%";
+            void GridRow(string[] data,float[] widths,bool heading=false){
+                var line=Box(detail,true,layout.row,heading?13:0);line.style.alignItems=Align.Stretch;
+                if(heading)line.style.backgroundColor=tone;
+                for(int i=0;i<data.Length;i++){
+                    var cell=L(line,data[i]);cell.style.width=Length.Percent(widths[i]);
+                    cell.style.unityTextAlign=TextAnchor.MiddleCenter;
+                    Stroke(cell,edge,.5f);
+                }
+            }
+            GridRow(layout.headings,layout.widths,true);
+            foreach(var row in layout.rows){
+                int actual=Observed(row);float probability=Weight(row);
+                GridRow(new[]{row,count==0?"—":actual.ToString(),count==0?"—":Percent((float)actual/count),Percent(probability),
+                    count==0?"—":(count*probability).ToString("0.#",CultureInfo.InvariantCulture)+" "+layout.units[3]},layout.widths);
+            }
+            for(int k=0;k<2;k++){
+                var line=Box(detail,true,0,8);L(line,layout.legend[k],size-1).style.width=48;
+                var track=Box(line,true,12);Grow(track);Radius(track,5);track.style.backgroundColor=pale;
+                track.style.overflow=Overflow.Hidden;
+                for(int j=0;j<layout.rows.Length;j++){
+                    var row=layout.rows[j];
+                    float v=k==0?(count>0?(float)Observed(row)/count:0):Weight(row);
+                    if(v<=0)continue;
+                    var part=Box(track,false,12);part.style.width=Length.Percent(v*100);
+                    part.style.backgroundColor=Parse(At(layout.colors,j),ink);
+                }
+            }
+            if(showCodes){
+                L(detail,layout.subheading,12,true,18);
+                GridRow(layout.columns,layout.columnWidths,true);
+                var actual=new string[layout.columns.Length];var theory=new string[actual.Length];
+                actual[0]=layout.legend[0];theory[0]=layout.legend[1];
+                for(int i=1;i<actual.Length;i++){
+                    string code=layout.columns[i].Split(' ','·')[0];
+                    actual[i]=count>0?Observed(code,true).ToString():"—";
+                    theory[i]=Percent(Weight(code,true));
+                }
+                GridRow(actual,layout.columnWidths);GridRow(theory,layout.columnWidths);
+            }
+            if(showCells){
+                var grid=Box(detail,false,0,16);grid.name="cell-matrix";grid.style.width=340;
+                var cells=trial.pair.cells;
+                bool axes=trial.pair.columnLabels?.Length*trial.pair.rowLabels?.Length==cells.Length;
+                int cols=axes?trial.pair.columnLabels.Length:Mathf.CeilToInt(Mathf.Sqrt(cells.Length));
+                Label MatrixCell(VisualElement row,string value,bool header){
+                    var label=L(row,value);Grow(label);Stroke(label,edge,.5f);label.style.unityTextAlign=TextAnchor.MiddleCenter;
+                    if(header)label.style.backgroundColor=tone;
+                    return label;
+                }
+                L(grid,String.IsNullOrEmpty(layout.matrixTitle)?At(layout.flags,1):layout.matrixTitle,12,true,0);
+                if(axes){
+                    var header=Box(grid,true,32,7);header.style.alignItems=Align.Stretch;
+                    MatrixCell(header,String.IsNullOrEmpty(layout.corner)?"×":layout.corner,true);
+                    foreach(var axis in trial.pair.columnLabels)MatrixCell(header,axis,true);
+                }
+                for(int n=0;n<cells.Length;n+=cols){
+                    var row=Box(grid,true,32);row.style.alignItems=Align.Stretch;
+                    if(axes)MatrixCell(row,trial.pair.rowLabels[n/cols],true);
+                    for(int j=n;j<Math.Min(n+cols,cells.Length);j++){
+                        MatrixCell(row,(showCodes?cells[j].code:cells[j].category)+(axes?"":"  "+Percent(cells[j].weight)),false);
+                    }
+                }
+            }
+            if(!String.IsNullOrEmpty(layout.footer))L(detail,layout.footer,size-1,false,16);
+            var footer=Box(body,true,0,20);
+            B(footer,table.title+" ↑",()=>scroll.scrollOffset=Vector2.zero);
+        }
+
+        void Report(Slot focus=null){
+            reportScroll=focus==null&&reportSlot==null?(report?.Q<ScrollView>()?.scrollOffset.y??0):0;
+            HideCapturedReport();DismissReport();reportSlot=focus;
+            var table=flow.pairTable;
+            var overlay=report=new VisualElement{name="native-observations"};
+            overlay.style.position=Position.Absolute;
+            overlay.style.left=overlay.style.right=overlay.style.top=overlay.style.bottom=0;
+            overlay.style.alignItems=Align.Center;overlay.style.justifyContent=Justify.Center;
+            overlay.style.backgroundColor=new Color(.035f,.08f,.06f,.45f);root.Add(overlay);
+            if(focus==null&&table.layout?.Compatible()==true&&trials.Count>0){
+                DrawReport(overlay,table.layout);return;
+            }
+            var panel=new VisualElement();
+            panel.style.width=Length.Percent(74);panel.style.height=Length.Percent(78);
+            panel.style.maxWidth=1080;panel.style.backgroundColor=new Color(.965f,.966f,.942f);
+            panel.style.paddingLeft=panel.style.paddingRight=26;
+            panel.style.paddingTop=panel.style.paddingBottom=20;
+            panel.style.borderTopLeftRadius=panel.style.borderTopRightRadius=panel.style.borderBottomLeftRadius=panel.style.borderBottomRightRadius=16;
+            overlay.Add(panel);
+            void Line(VisualElement box,string text,int size=17,bool bold=false){
+                var row=new Label(text);row.enableRichText=false;
+                row.style.fontSize=size;row.style.whiteSpace=WhiteSpace.Normal;
+                row.style.color=new Color(.13f,.25f,.19f);
+                row.style.marginTop=row.style.marginBottom=5;
+                if(bold)row.style.unityFontStyleAndWeight=FontStyle.Bold;
+                box.Add(row);
+            }
+            Button Action(VisualElement box,string text,System.Action onClick){
+                var button=new Button(onClick){text=text};
+                button.style.color=Color.white;button.style.fontSize=17;button.style.height=36;
+                button.style.backgroundColor=new Color(.18f,.36f,.26f);
+                button.style.paddingLeft=button.style.paddingRight=16;button.style.alignSelf=Align.FlexStart;
+                box.Add(button);
+                return button;
+            }
+            var header=new VisualElement();header.style.flexDirection=FlexDirection.Row;
+            header.style.justifyContent=Justify.SpaceBetween;panel.Add(header);
+            Line(header,table.title??"记录",24,true);Action(header,"关闭  ×",DismissReport);
+            var scroll=new ScrollView();scroll.style.flexGrow=1;panel.Add(scroll);
+            if(focus!=null){
+                Line(scroll,(String.IsNullOrEmpty(focus.key)?"":focus.key+" · ")+focus.caption,21,true);
+                if(focus.children!=null){
+                    var actions=new VisualElement();actions.style.flexDirection=FlexDirection.Row;scroll.Add(actions);
+                    int ordinal=0;
+                    foreach(var child in focus.children){
+                        var stages=Stages(child);
+                        string status=child.step<0?child.startLabel:stages[child.step].status;
+                        Action(actions,(++ordinal)+" · "+status,()=>OpenChild(child));
+                    }
+                }else Line(scroll,"生长中  "+Mathf.FloorToInt(focus.age/flow.placement.duration*100)+"%");
+            }
+            if(trials.Count==0){Line(scroll,(Get(table.status) as Label)?.text??"暂无记录");return;}
+            int total=0,growing=0,available=0;
+            foreach(var trial in trials){total+=trial.measured.Count;growing+=trial.growing;available+=trial.product?.count??0;}
+            Line(scroll,"共 "+trials.Count+" 组     库存 "+available+"     生长中 "+growing+"     已成熟 "+total+"     仅统计已成熟的样本");
+            if(focus==null){
+                var toolbar=new VisualElement();toolbar.style.flexDirection=FlexDirection.Row;scroll.Add(toolbar);
+                Action(toolbar,showCodes?"隐藏编码":"显示编码",()=>{showCodes=!showCodes;Report();});
+                Action(toolbar,showCells?"隐藏组合表":"显示组合表",()=>{showCells=!showCells;Report();});
+                Button export=null;export=Action(toolbar,"导出结果 CSV",()=>ExportReport(export));
+            }
+            for(int i=trials.Count-1;i>=0;i--){
+                var t=trials[i];if(focus?.trial!=null&&focus.trial!=t)continue;
+                var box=new VisualElement();
+                box.style.backgroundColor=Color.white;box.style.marginTop=12;
+                box.style.paddingLeft=box.style.paddingRight=18;box.style.paddingTop=box.style.paddingBottom=14;
+                box.style.flexShrink=0;scroll.Add(box);
+                Line(box,"#"+(i+1)+"    "+t.generation+"   "+t.kind+"    "+(showCodes?t.name:t.plainName),20,true);
+                Line(box,Status(t)+"    理论比例  "+t.pair.ratio);
+                void Row(Func<Outcome,string> field){
+                    var weights=new Dictionary<string,float>();
+                    foreach(var actor in table.actors){
+                        string key=field(new Outcome{code=actor.code,category=actor.category});
+                        weights[key]=0;
+                    }
+                    foreach(var cell in t.pair.cells)weights[field(cell)]+=cell.weight;
+                    var parts=new List<string>();
+                    foreach(var value in weights){
+                        int measured=t.measured.FindAll(o=>field(o)==value.Key).Count;
+                        parts.Add(value.Key+"    "+value.Value.ToString("0.##%",CultureInfo.InvariantCulture)+"   /   "+(value.Value*t.measured.Count).ToString("0.##")+"   /   "+measured);
+                    }
+                    Line(box,String.Join("         ",parts));
+                }
+                Line(box,"理论概率  /  期望数  /  观察数",15,true);
+                if(showCodes)Row(c=>c.code);
+                Row(c=>c.category);
+                if(showCells){
+                    int index=0;var cells=new List<string>();
+                    foreach(var cell in t.pair.cells)cells.Add((++index)+". "+(showCodes?cell.code+"  ":"")+cell.category+"  "+cell.weight.ToString("0.##%",CultureInfo.InvariantCulture));
+                    Line(box,String.Join("      ",cells));
+                }
+                if(t.product?.count>0)Action(box,"选择此批次",()=>{SelectProduct(t.product);DismissReport();Close();});
+                if(focus==null){
+                    var slot=Array.Find(flow.placement.slots,s=>s.trial==t&&s.children!=null);
+                    if(slot!=null)Action(box,"查看成熟样本  ·  "+slot.key,()=>Report(slot));
+                }
+            }
+        }
+        void UpdateCounts(int delta){
+            var label=flow.placement?.counts;
+            if(label==null||String.IsNullOrEmpty(label.text))return;
+            countDelta+=delta;
+            int sign=-(int)label.duration;
+            Text(label.key,Number.Replace(label.text,m=>int.TryParse(m.Value,out int n)?
+                (n+countDelta*(sign=-sign)).ToString(CultureInfo.InvariantCulture):m.Value,2));
+        }
+        // Only propagate metadata when the same position in equivalent
+        // cards contains an independent token in the captured template.
+        string Caption(Item item,string text){
+            if(item==null||String.IsNullOrEmpty(text))return text;
+            var card=Array.Find(flow.cards,c=>Has(c.items,item.root));
+            string authored=flow.cards[0].edit?.name,local=ActorName(item);
+            if(String.IsNullOrEmpty(authored)||String.IsNullOrEmpty(local)||!text.Contains(authored))return text;
+            string result=text;
+            if(!String.IsNullOrEmpty(item.original)&&!String.IsNullOrEmpty(flow.openText)){
+                var a=Number.Match(flow.openText);var b=Number.Match(item.original);
+                if(a.Success&&b.Success&&a.Value!=b.Value&&text.Contains(a.Value))
+                    result=Number.Replace(result,m=>m.Value==a.Value?b.Value:m.Value);
+            }
+            if(card!=flow.cards[0]&&Get(card.root) is VisualElement localRoot&&Get(flow.cards[0].root) is VisualElement firstRoot){
+                var from=firstRoot.Query<Label>().ToList();var to=localRoot.Query<Label>().ToList();
+                if(from.Count==to.Count)for(int i=0;i<from.Count;i++){
+                    string token=from[i].text,other=to[i].text;
+                    if(String.IsNullOrEmpty(token)||String.IsNullOrEmpty(other)||token==other||token==authored||
+                        token==flow.cards[0].edit.current||Number.IsMatch(token)||!text.Contains(token))continue;
+                    result=Regex.Replace(result,@"(?<![\p{L}\p{N}])"+Regex.Escape(token)+@"(?![\p{L}\p{N}])",_=>other);
+                }
+            }
+            return result.Replace(authored,local);
+        }
+        void RefreshSource(Stage stage){
+            var authored=flow.cards[0].edit?.name;
+            if(String.IsNullOrEmpty(stage.mode)||String.IsNullOrEmpty(authored)||Get(stage.root)==null)return;
+            Get(stage.root).Query<Label>().ForEach(label=>{
+                if(!templates.TryGetValue(label,out var value)){
+                    if(String.IsNullOrEmpty(label.text)||!label.text.Contains(authored))return;
+                    templates[label]=value=label.text;
+                }
+                // The capture may already have selected a source. Never
+                // report that selection before a corresponding user gesture.
+                label.text=carried==null?value.Replace(authored,"—"):Caption(carried,value);
+            });
+        }
+        void ApplyConsumed(){
+            if(current.consumed.Count==0||flow.targets==null)return;
+            foreach(int index in current.consumed){
+                if(index<0||index>=flow.targets.Length)continue;
+                var part=flow.targets[index];
+                if(part.model&&part.model.gameObject.activeSelf)part.model.gameObject.SetActive(false);
+                if(current.dots?.Length>index)Show(current.dots[index],false);
+            }
+            Show(current.start,false);
+            for(int i=0;i<(current.modes?.Length??0)&&i<flow.modes.Length;i++)
+                if(flow.modes[i].collect)Show(current.modes[i],false);
+            var counter=Get(current.counter);
+            if(!String.IsNullOrEmpty(current.countText)){
+                string value=Number.Replace(current.countText,current.consumed.Count.ToString(),1);
+                Get(current.root)?.Query<Label>().ForEach(label=>{
+                    if(!templates.TryGetValue(label,out var text)){
+                        if(String.IsNullOrEmpty(label.text)||!label.text.Contains(current.countText))return;
+                        templates[label]=text=label.text;
+                    }
+                    if(text.Contains(current.countText))label.text=text.Replace(current.countText,value);
+                });
+            }
+            var markers=Get(current.markers);
+            void Mark(VisualElement group,bool hide){
+                if(group==null)return;
+                foreach(var element in group.Children()){
+                    if(!(element is Label text)||!int.TryParse(text.text,out int n)||!current.consumed.Contains(n-1))continue;
+                    if(hide)element.style.display=DisplayStyle.None;
+                    else {text.text="✓";text.tooltip="";text.style.opacity=.6f;}
+                }
+            }
+            Mark(markers,true);Mark(counter?.parent,false);
+        }
+        void Advance(Item item,int index){
+            item.step=index;item.elapsed=0;
+            Stage stage=Stages(item)[index];
+            if(item.parent==null)Text(item.status,stage.status);
+            if(!String.IsNullOrEmpty(stage.reward)){
+                Award(item,stage);
+            }
+            if(item==current)Render();
+            if(item.trial!=null)RefreshTotals();
+        }
+        void Render(){
+            HideStages();PoseAll(flow.@base);
+            foreach(var t in flow.targets??Array.Empty<Target>())if(t.model)t.model.gameObject.SetActive(true);
+            bool original=current.step<0;
+            Show(current.zone,original);
+            Show(current.markers,original&&(!(Get(current.markerToggle) is Toggle toggle)||toggle.value));
+            AttachMarkers(original?current:null);
+            if(original){
+                if(current.mode<(flow.modes?.Length??0)){
+                    var m=flow.modes[current.mode];
+                    PoseAll(m.poses);Text(current.caption,m.caption);
+                    ApplyConsumed();
+                    Tool(m);
+                }
+                return;
+            }
+            var stage=Stages(current)[current.step];
+            Show(stage.root,true);Get(stage.root)?.BringToFront();PoseAll(stage.poses);
+            foreach(var tool in flow.modes)if(tool.target)tool.target.gameObject.SetActive(false);
+            if(current.secondary&&current.transferring){
+                var mode=Array.Find(flow.modes,m=>m.transfer);
+                if(mode!=null){PoseAll(mode.poses);Tool(mode);}
+            }
+            ApplyConsumed();
+            RefreshSource(stage);
+            string title=stage.title;
+            if(!String.IsNullOrEmpty(current.startLabel)&&!String.IsNullOrEmpty(stage.status)&&current.original!=null)
+                title=current.original.Replace(current.startLabel,stage.status);
+            Text(current.title,title);Text(current.header,stage.heading);Progress(stage);
+        }
+        static readonly Regex Number=new Regex(@"[0-9]+(?:\.[0-9]+)?",RegexOptions.CultureInvariant);
+        float nextProgress;
+        void Progress(Stage stage){
+            if(stage.duration<=0)return;
+            float ratio=Mathf.Clamp01(current.elapsed/stage.duration);
+            var bar=Get(stage.bar);
+            if(bar!=null)bar.style.width=Length.Percent(100*ratio);
+            if(!String.IsNullOrEmpty(stage.text))Text(stage.timer,Number.Replace(stage.text,m=>
+                float.TryParse(m.Value,NumberStyles.Float,CultureInfo.InvariantCulture,out float n)?
+                    (n*(1-ratio)).ToString("F1",CultureInfo.InvariantCulture):m.Value,1));
+        }
+        public void Step(float seconds){
+            if(paused||flow?.timeline==null||flow.items==null||seconds<=0)return;
+            var timer=flow.clock;
+            if(timer!=null&&timer.duration>0&&!String.IsNullOrEmpty(timer.text)){
+                clockElapsed+=seconds*speed;
+                int tick=Mathf.FloorToInt(clockElapsed/timer.duration);
+                if(tick!=clockTick){
+                    clockTick=tick;
+                    clockText=Number.Replace(timer.text,m=>int.TryParse(m.Value,out int n)?
+                        (n+tick).ToString(CultureInfo.InvariantCulture):m.Value,1);
+                }
+            }
+            var rule=flow.placement;
+            if(rule!=null&&rule.template)foreach(var slot in rule.slots){
+                if(!slot.instance||slot.age>=rule.duration)continue;
+                // Round only the sampled time, not every accumulated frame.
+                slot.elapsedSeconds+=(double)seconds*speed;
+                slot.age=(float)slot.elapsedSeconds;
+                if(slot.animation?.template)slot.animation.Sample(slot);
+                else slot.instance.localScale=rule.template.localScale*Mathf.Clamp(slot.age/rule.duration,.02f,1f);
+                if(slot.age>=rule.duration){
+                    if(slot.sample!=null)Mature(slot);
+                    else if(rule.motion?.template){
+                        var final=Instantiate(rule.template,rule.template.parent);
+                        final.position=slot.instance.position;final.name=slot.instance.name;
+                        slot.instance.gameObject.SetActive(false);Destroy(slot.instance.gameObject);
+                        slot.instance=final;final.gameObject.SetActive(true);
+                    }
+                    slot.animated=null;
+                }
+            }
+            foreach(var item in flow.items){
+                if(item.step<0)continue;
+                float delta=seconds*speed;
+                var stages=Stages(item);
+                while(item.step+1<stages.Length){
+                    float duration=stages[item.step].duration;
+                    if(duration<=0)break;
+                    item.elapsed+=delta;
+                    if(item.elapsed<duration)break;
+                    delta=item.elapsed-duration;Advance(item,item.step+1);
+                }
+            }
+            if(current!=null&&current.step>=0&&Time.unscaledTime>=nextProgress){
+                Progress(Stages(current)[current.step]);nextProgress=Time.unscaledTime+.1f;
+            }
+        }
+        void ReleaseTool(){
+            if(grip!=null){if(pointer>=0)grip.ReleasePointer(pointer);grip.RemoveFromHierarchy();}
+            grip=null;pointer=-1;activeTool=null;
+        }
+        void Tool(Mode mode){
+            if(!mode.target||String.IsNullOrEmpty(mode.grip)||flow.targets==null)return;
+            activeTool=mode;
+            grip=new Button{name="native-drag-handle",text=mode.grip};
+            grip.style.position=Position.Absolute;grip.style.backgroundColor=new Color(.96f,.98f,.91f,.95f);
+            grip.style.color=new Color(.17f,.28f,.19f);grip.style.fontSize=12;
+            grip.style.height=32;grip.style.width=136;
+            grip.style.borderBottomLeftRadius=grip.style.borderBottomRightRadius=grip.style.borderTopLeftRadius=grip.style.borderTopRightRadius=10;
+            grip.RegisterCallback<PointerDownEvent>(e=>{
+                if(e.button!=0||pointer>=0||!owner.previews.CurrentView)return;
+                pointer=e.pointerId;origin=e.position;BeginTip();
+                grip.CapturePointer(pointer);e.StopImmediatePropagation();
+            },TrickleDown.TrickleDown);
+            grip.RegisterCallback<PointerMoveEvent>(e=>{
+                if(pointer!=e.pointerId||done)return;
+                MoveTip(grabTip+((Vector2)e.position-origin),Time.unscaledTime);e.StopPropagation();
+            });
+            grip.RegisterCallback<PointerUpEvent>(e=>{
+                if(pointer!=e.pointerId)return;
+                grip.ReleasePointer(pointer);pointer=-1;e.StopPropagation();EndTip();
+            });
+            grip.RegisterCallback<PointerCaptureOutEvent>(e=>pointer=-1);
+            Get(current.canvas)?.Add(grip);
+        }
+        Vector2 Project(Transform point){
+            var box=Get(current.canvas).worldBound;
+            var p=owner.previews.CurrentView.WorldToViewportPoint(point.position);
+            return new Vector2(box.x+p.x*box.width,box.yMax-p.y*box.height);
+        }
+        public void BeginTip(){
+            if(activeTool==null||!activeTool.target||!owner.previews.CurrentView)return;
+            done=false;touch=-1;distance=0;
+            grabTip=lastTip=Project(activeTool.target);
+            depth=owner.previews.CurrentView.WorldToViewportPoint(activeTool.target.position).z;
+        }
+        public void EndTip(){if(current!=null)Render();}
+        public void MoveTip(Vector2 tip,float clock){
+            if(activeTool==null||!activeTool.target||!owner.previews.CurrentView||done)return;
+            var box=Get(current.canvas).worldBound;
+            var view=owner.previews.CurrentView;
+            if(box.width<=0||box.height<=0)return;
+            if(depth<=0)depth=view.WorldToViewportPoint(activeTool.target.position).z;
+            activeTool.target.position=view.ViewportToWorldPoint(new Vector3((tip.x-box.x)/box.width,(box.yMax-tip.y)/box.height,depth));
+            int hit=-1;float radius=box.height*.025f;
+            for(int i=0;i<(activeTool.transfer?1:flow.targets.Length);i++){
+                var part=activeTool.transfer?flow.destination:flow.targets[i].point;
+                if(!part||!activeTool.transfer&&current.consumed.Contains(i))continue;
+                float d=Vector2.Distance(Project(part),tip);if(d<radius){hit=i;radius=d;}
+            }
+            if(activeTool.pull&&touch>=0){
+                if(Vector2.Distance(tip,contact)>=box.height*.08f&&clock-since>=.08f){
+                    done=true;current.consumed.Add(touch);
+                    var target=flow.targets[touch];if(target.model)target.model.gameObject.SetActive(false);
+                    if(current.consumed.Count==flow.targets.Length&&flow.branch?.Length>0){
+                        current.secondary=true;Advance(current,0);
+                    }
+                }
+            }else if(hit<0||hit!=touch){
+                touch=hit;contact=tip;distance=0;since=clock;
+            }else if(!activeTool.pull){
+                distance+=Vector2.Distance(lastTip,tip);
+                if(distance>=box.height*.024f&&clock-since>=.12f){
+                    if(activeTool.collect&&current.consumed.Count==0){
+                        done=true;carried=current;Show(flow.indicator,true);Text(flow.feedback,Caption(current,flow.feedbackText));
+                    }else if(activeTool.transfer&&carried!=null){
+                        done=true;current.secondary=false;current.transferring=false;StartPair(current,carried);Advance(current,0);
+                    }
+                }
+            }
+            lastTip=tip;
+        }
+        // Match the captured labels to projected targets by the displayed
+        // ordinal. Redraw the leader lines only when their endpoints move.
+        sealed class Anchor{
+            public VisualElement dot;
+            public Label label;
+            public Transform point;
+            public Vector2 from,to;
+            public bool shown;
+        }
+        VisualElement markerLayer;
+        readonly List<Anchor> anchors=new List<Anchor>();
+        void DisconnectMarkers(){
+            if(markerLayer!=null)markerLayer.generateVisualContent-=DrawLeaders;
+            markerLayer=null;anchors.Clear();
+        }
+        void AttachMarkers(Item item){
+            DisconnectMarkers();
+            if(item?.dots==null||flow.targets==null||item.dots.Length==0)return;
+            var group=Get(item.markers);
+            if(group==null)return;
+            for(int i=0;i<item.dots.Length;i++){
+                var dot=Get(item.dots[i]);
+                var point=i<flow.targets.Length?flow.targets[i].point:i==flow.targets.Length?flow.destination:null;
+                if(dot==null||!point||item.consumed.Contains(i))continue;
+                Label label=null;
+                foreach(var child in group.Children())
+                    if(child is Label text&&int.TryParse(text.text,out int n)&&n==i+1){label=text;break;}
+                anchors.Add(new Anchor{dot=dot,label=label,point=point});
+            }
+            if(anchors.Count==0)return;
+            markerLayer=group;group.generateVisualContent+=DrawLeaders;
+        }
+        void DrawLeaders(MeshGenerationContext context){
+            var p=context.painter2D;
+            p.lineWidth=.75f;p.strokeColor=new Color(.25f,.32f,.19f,.33f);
+            foreach(var anchor in anchors){
+                if(!anchor.shown||anchor.label==null)continue;
+                var begin=anchor.from;var end=anchor.to;
+                p.BeginPath();p.MoveTo(begin);
+                p.QuadraticCurveTo(new Vector2((begin.x+end.x)*.5f,begin.y),end);
+                p.Stroke();
+            }
+        }
+        void UpdateMarkers(){
+            if(markerLayer==null||current==null||!owner.previews||!owner.previews.CurrentView||
+                markerLayer.resolvedStyle.display==DisplayStyle.None)return;
+            var canvas=Get(current.canvas);if(canvas==null||!(canvas.worldBound.width>0))return;
+            var rect=canvas.worldBound;
+            var cam=owner.previews.CurrentView;
+            bool changed=false;
+            foreach(var a in anchors){
+                var pt=cam.WorldToViewportPoint(a.point.position);
+                bool visible=a.point.gameObject.activeInHierarchy&&pt.z>cam.nearClipPlane&&pt.z<cam.farClipPlane&&pt.x>0&&pt.x<1&&pt.y>0&&pt.y<1;
+                if(visible!=a.shown||!visible&&a.dot.resolvedStyle.visibility==Visibility.Visible){
+                    changed=true;a.shown=visible;
+                    a.dot.style.visibility=visible?Visibility.Visible:Visibility.Hidden;
+                    if(a.label!=null)a.label.style.visibility=visible?Visibility.Visible:Visibility.Hidden;
+                }
+                if(!visible)continue;
+                var to=markerLayer.WorldToLocal(new Vector2(rect.x+rect.width*pt.x,rect.yMax-rect.height*pt.y));
+                var from=a.label==null?to:markerLayer.WorldToLocal(a.label.worldBound.center);
+                if((a.to-to).sqrMagnitude<.04f&&(a.from-from).sqrMagnitude<.04f)continue;
+                changed=true;a.to=to;a.from=from;
+                a.dot.style.left=to.x-a.dot.layout.width*.5f;a.dot.style.top=to.y-a.dot.layout.height*.5f;
+            }
+            if(changed)markerLayer.MarkDirtyRepaint();
+        }
+        void LateUpdate(){
+            // A recorded selector change may include an incidental clock
+            // snapshot. A running clock owns that label, even while paused.
+            if(!String.IsNullOrEmpty(clockText))Text(flow.clock.key,clockText);
+            UpdateMarkers();
+            if(grip==null||activeTool==null||current==null||!owner.previews.CurrentView)return;
+            var box=Get(current.canvas).worldBound;
+            var tip=Project(activeTool.target);
+            grip.style.left=tip.x-box.x+activeTool.dx-68;
+            grip.style.top=tip.y-box.y+activeTool.dy-16;
+        }
+        void Update(){Step(Time.deltaTime);}
+    }
+}

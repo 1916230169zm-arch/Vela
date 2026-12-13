@@ -1,0 +1,85 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.UIElements;
+
+namespace __NAMESPACE__
+{
+    [DisallowMultipleComponent]
+    public class NativePresentationStates : MonoBehaviour
+    {
+        [Serializable] public class Line {
+            public string text;public float x,y,w,h,size,spacing;public bool bold,italic;public Color color;
+        }
+        [Serializable] public class Item {
+            public string target,label,baseLabel,tooltip;public bool tooltipChanged,tooltipOnly;public string[] baseRuns;public Line[] runs;
+            public bool rect;public float x,y,w,h,baseX,baseY,baseW,baseH;
+        }
+        [Serializable] public class State {public string control,baseLanguage,alternateLanguage;public Item[] items;}
+        public NativeInteractionUI sourceUI;
+        public State presentation;
+        public bool IsAlternate {get{return restore.Count>0;}}
+        readonly List<Action> restore=new List<Action>();
+
+#if UNITY_EDITOR
+        public static void Install(string source,NativeInteractionUI ui)
+        {
+            string path=source+"/native-presentations.json";
+            if(!System.IO.File.Exists(path))return;
+            var state=JsonUtility.FromJson<State>(System.IO.File.ReadAllText(path));
+            if(state==null||state.items==null||state.items.Length==0)return;
+            var c=ui.gameObject.AddComponent<NativePresentationStates>();c.sourceUI=ui;c.presentation=state;
+        }
+#endif
+        void OnEnable(){NativeInteractionUI.ControlInvoked+=Select;}
+        void OnDisable(){NativeInteractionUI.ControlInvoked-=Select;ResetView();}
+        void ResetView(){for(int i=restore.Count-1;i>=0;i--)restore[i]();restore.Clear();}
+        void Select(NativeInteractionUI ui,string control){
+            if(ui!=sourceUI||presentation==null||control!=presentation.control)return;
+            if(restore.Count>0){ResetView();ui.SetMediaLabelLanguage(false);return;}
+            var root=ui.Document.rootVisualElement;
+            foreach(var item in presentation.items){
+                var el=root.Q<VisualElement>(item.target);if(el==null)continue;
+                if(item.tooltipChanged){var old=el.tooltip;restore.Add(()=>el.tooltip=old);el.tooltip=item.tooltip;}
+                if(item.tooltipOnly)continue;
+                var text=el as TextElement;
+                if(text!=null&&!String.IsNullOrEmpty(item.baseLabel)&&text.text!=item.baseLabel)continue;
+                if(text!=null){string old=text.text;restore.Add(()=>text.text=old);text.text=item.label;}
+                foreach(string name in item.baseRuns??new string[0]){
+                    var line=root.Q<Label>(name);if(line==null)continue;
+                    var old=line.style.display;restore.Add(()=>line.style.display=old);line.style.display=DisplayStyle.None;
+                }
+                if(item.rect&&el.resolvedStyle.position==Position.Absolute){
+                    // UITK returns default inline StyleLengths for values sourced
+                    // from imported UXML. Restore the measured authored units.
+                    restore.Add(()=>RectStyle(el,item.baseX,item.baseY,item.baseW,item.baseH));
+                    RectStyle(el,item.x,item.y,item.w,item.h);
+                }
+                foreach(var part in item.runs??new Line[0]){
+                    var label=new Label(part.text){pickingMode=PickingMode.Ignore};
+                    SetBox(label,part);el.Add(label);restore.Add(label.RemoveFromHierarchy);
+                }
+                if(text==null&&!String.IsNullOrEmpty(item.label)&&(item.runs==null||item.runs.Length==0)){
+                    var label=new Label(item.label){pickingMode=PickingMode.Ignore};
+                    label.style.position=Position.Absolute;label.style.left=label.style.right=label.style.top=label.style.bottom=0;
+                    el.Add(label);restore.Add(label.RemoveFromHierarchy);
+                }
+            }
+            ui.SetMediaLabelLanguage(true);
+        }
+        static void RectStyle(VisualElement el,float x,float y,float w,float h)
+        {
+            var s=el.style;s.left=Length.Percent(x*100);s.top=Length.Percent(y*100);
+            s.width=Length.Percent(w*100);s.height=Length.Percent(h*100);
+        }
+        static void SetBox(Label label,Line p)
+        {
+            var s=label.style;s.position=Position.Absolute;
+            s.left=Length.Percent(p.x*100);s.top=Length.Percent(p.y*100);s.width=Length.Percent(p.w*100);s.height=Length.Percent(p.h*100);
+            s.marginLeft=s.marginRight=s.marginTop=s.marginBottom=0;s.paddingLeft=s.paddingRight=s.paddingTop=s.paddingBottom=0;
+            s.color=p.color;s.fontSize=p.size;s.letterSpacing=p.spacing;s.whiteSpace=WhiteSpace.NoWrap;s.overflow=Overflow.Visible;
+            s.unityFontStyleAndWeight=p.bold?(p.italic?FontStyle.BoldAndItalic:FontStyle.Bold):(p.italic?FontStyle.Italic:FontStyle.Normal);
+            s.unityTextAlign=TextAnchor.MiddleLeft;
+        }
+    }
+}

@@ -1,0 +1,60 @@
+using System;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
+using UnityEngine;
+
+namespace __NAMESPACE__
+{
+    // Owns a single completed Worker invocation. Numeric result buffers stay in process.
+    public sealed class NativeWorkerResult : IDisposable
+    {
+        const string Library="ThreeSourceWorker_1";
+        [DllImport(Library,CallingConvention=CallingConvention.Cdecl)] static extern IntPtr sw_create();
+        [DllImport(Library,CallingConvention=CallingConvention.Cdecl)] static extern int sw_run(IntPtr ctx,byte[] program,byte[] adapter,byte[] input);
+        [DllImport(Library,CallingConvention=CallingConvention.Cdecl)] static extern int sw_array(IntPtr ctx,byte[] path,[Out] float[] values,int count);
+        [DllImport(Library,CallingConvention=CallingConvention.Cdecl)] static extern int sw_number(IntPtr ctx,byte[] path,out double value);
+        [DllImport(Library,CallingConvention=CallingConvention.Cdecl)] static extern IntPtr sw_error(IntPtr ctx);
+        [DllImport(Library,CallingConvention=CallingConvention.Cdecl)] static extern void sw_free(IntPtr ctx);
+        static byte[] Utf8(string value){return Encoding.UTF8.GetBytes(value+"\0");}
+        static string Quote(string s)
+        {
+            var result=new StringBuilder("\"");
+            foreach(char c in s){
+                if(c=='"'||c=='\\')result.Append('\\').Append(c);
+                else if(c<32)result.Append("\\u").Append(((int)c).ToString("x4"));
+                else result.Append(c);
+            }
+            return result.Append('"').ToString();
+        }
+        static byte[] PathBytes(string[] path){return Utf8("["+string.Join(",",path.Select(Quote).ToArray())+"]");}
+        IntPtr handle;
+        public readonly string workerUrl;
+        NativeWorkerResult(string url){workerUrl=url;handle=sw_create();if(handle==IntPtr.Zero)throw new OutOfMemoryException();}
+        public static NativeWorkerResult Compute(string url,string program,string adapter,string edits)
+        {
+#if UNITY_EDITOR_WIN || (!UNITY_EDITOR && UNITY_STANDALONE_WIN)
+            var result=new NativeWorkerResult(url);
+            try {
+                if(sw_run(result.handle,Utf8(program),Utf8(adapter),Utf8(edits))==0)
+                    throw new InvalidOperationException(Marshal.PtrToStringAnsi(sw_error(result.handle)));
+                return result;
+            }catch{result.Dispose();throw;}
+#else
+            throw new PlatformNotSupportedException("此源程序计算插件支持 Windows x64。");
+#endif
+        }
+        public bool TryGetArray(string[] path,out float[] values)
+        {
+            values=null;if(handle==IntPtr.Zero)return false;
+            var keys=PathBytes(path);int count=sw_array(handle,keys,null,0);
+            if(count<0)return false;
+            values=new float[count];return sw_array(handle,keys,values,count)==count;
+        }
+        public bool TryGetNumber(string[] path,out double value)
+        {
+            value=0;return handle!=IntPtr.Zero && sw_number(handle,PathBytes(path),out value)!=0;
+        }
+        public void Dispose(){if(handle!=IntPtr.Zero){sw_free(handle);handle=IntPtr.Zero;}}
+    }
+}

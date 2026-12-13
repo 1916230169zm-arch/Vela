@@ -1,0 +1,578 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Runtime.CompilerServices;
+
+namespace __NAMESPACE__ {
+    // Interprets the small, serialized rule set produced during capture.
+    // Only dictionary members and explicitly registered functions are accessible.
+    public sealed partial class NativeRuleVM {
+        [Serializable] public class Program {
+            public Node[] nodes;
+            public int root;
+            public string[] vars;
+            public int[] values;
+        }
+        [Serializable] public class Node {
+            public string op, s;
+            public double n;
+            public int[] a;
+            public string[] keys;
+        }
+        public delegate object Fn(object[] args);
+
+        sealed class Scope : Dictionary<string,object> {
+            public Scope parent;
+            public bool captured;
+            public Scope() : base(StringComparer.Ordinal) { }
+            public Scope Owner(string key) {
+                Scope scope = this;
+                while (scope.parent != null && !scope.ContainsKey(key)) scope = scope.parent;
+                return scope;
+            }
+            public object Lookup(string key) {
+                for (Scope s = this; s != null; s = s.parent)
+                    if (s.TryGetValue(key, out object result)) return result;
+                return null;
+            }
+        }
+        sealed class Function {
+            public Scope closure;
+            public Node node;
+        }
+        // JS Set keeps insertion order. Deleting and adding during a for-of
+        // iteration must neither invalidate the iterator nor reuse the old slot.
+        sealed class ValueSet : IEnumerable<object> {
+            static readonly object NullKey=new object(),Removed=new object();
+            readonly Dictionary<object,int> slots=new Dictionary<object,int>();
+            readonly List<object> order=new List<object>();
+            int iterators;
+            public int Count=>slots.Count;
+            public bool Contains(object value)=>slots.ContainsKey(value??NullKey);
+            public bool Add(object value){
+                object key=value??NullKey;
+                if(slots.ContainsKey(key))return false;
+                if(order.Count>=MaxItems&&iterators==0)Compact();
+                Limit(order.Count+1);
+                slots.Add(key,order.Count);order.Add(value);return true;
+            }
+            public void UnionWith(IEnumerable<object> data){foreach(var value in data)Add(value);}
+            public bool Remove(object value){
+                object key=value??NullKey;
+                if(!slots.TryGetValue(key,out int pos))return false;
+                slots.Remove(key);order[pos]=Removed;
+                if(iterators==0&&order.Count>Count*2+32)Compact();
+                return true;
+            }
+            void Compact(){
+                order.RemoveAll(x=>ReferenceEquals(x,Removed));
+                for(int i=0;i<order.Count;i++)slots[order[i]??NullKey]=i;
+            }
+            public void Clear(){
+                slots.Clear();
+                if(iterators==0)order.Clear();
+                else for(int i=0;i<order.Count;i++)order[i]=Removed;
+            }
+            public IEnumerator<object> GetEnumerator(){
+                iterators++;
+                try{for(int i=0;i<order.Count;i++)if(!ReferenceEquals(order[i],Removed))yield return order[i];}
+                finally{if(--iterators==0&&order.Count>Count*2+32)Compact();}
+            }
+            System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator()=>GetEnumerator();
+        }
+        static IEnumerable<object> StringItems(string text){
+            Limit(text.Length);
+            for(int i=0;i<text.Length;i++){
+                if(char.IsSurrogatePair(text,i)){yield return text.Substring(i,2);i++;}
+                else yield return text[i].ToString();
+            }
+        }
+        enum Flow { Normal, Return, Break, Continue }
+        const int MaxItems = 65536, MaxString = 65536;
+        static readonly object Yes = true, No = false;
+        // Array index arithmetic produces the same small integer values each frame.
+        // Intern these immutable values without retaining arbitrary floating point inputs.
+        static readonly object[] integers = new object[4096];
+        static object Box(double value) {
+            int i = (int)value;
+            if ((uint)i >= integers.Length || value != i) return value;
+            return integers[i] ?? (integers[i] = value);
+        }
+        static readonly object[] Empty = Array.Empty<object>();
+        static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+        readonly Scope global = new Scope();
+        readonly Stack<Scope> free = new Stack<Scope>();
+        readonly Stack<object[]>[] argumentPool = {
+            null, new Stack<object[]>(), new Stack<object[]>(), new Stack<object[]>(), new Stack<object[]>()
+        };
+        readonly Node[] nodes;
+        readonly object[] cached;
+        readonly bool[] arithmetic;
+        readonly int root;
+        int steps, depth, calls;
+        Flow flow;
+
+        public NativeRuleVM(Program p) {
+            if (p == null || p.nodes == null || p.nodes.Length > 500000)
+                throw new ArgumentException("Invalid native rule graph.");
+            root = p.root;
+            nodes = p.nodes;
+            cached = new object[nodes.Length];
+            arithmetic = new bool[nodes.Length];
+            for (int i = 0; i < nodes.Length; i++) {
+                Node n = nodes[i];
+                if (n == null) continue;
+                if (n.a == null) n.a = Array.Empty<int>();
+                if (n.keys == null) n.keys = Array.Empty<string>();
+                if (n.op == "num") cached[i] = Box(n.n);
+                if (n.op == "bool") cached[i] = Bool(n.n != 0);
+                arithmetic[i] = n.op == "bin" && n.a.Length == 2 &&
+                    (n.s == "*" || n.s == "/" || n.s == "-" || n.s == "%" || n.s == "**" ||
+                    n.s == "+" && KnownNumber(n.a[0], i) && KnownNumber(n.a[1], i));
+            }
+            Builtins();
+            steps = 1000000;
+            if (p.vars != null && p.values != null)
+                for (int i = 0; i < Math.Min(p.vars.Length, p.values.Length); ++i)
+                    Set(p.vars[i], Eval(p.values[i], global));
+        }
+        public void Init() {
+            flow = Flow.Normal;
+            steps = 1000000;
+            try { Eval(root, global); }
+            finally { flow = Flow.Normal; }
+        }
+        public object Get(string key) => global.Lookup(key);
+        public void Set(string key, object value) => global[key] = value;
+        public object Call(object function, params object[] args) {
+            if (calls == 0 && depth == 0) steps = 300000;
+            return Invoke(function, args ?? Empty, null);
+        }
+
+        static object Bool(bool value) => value ? Yes : No;
+        static bool Truth(object x) {
+            if (x == null) return false;
+            if (x is bool b) return b;
+            if (x is string s) return s.Length > 0;
+            if (x is double d) return d != 0 && !double.IsNaN(d);
+            if (x is float f) return f != 0 && !float.IsNaN(f);
+            if (x is int i) return i != 0;
+            return true;
+        }
+        static double Num(object x) {
+            if (x is double d) return d;
+            if (x is bool b) return b ? 1 : 0;
+            if (x is float f) return f;
+            if (x is int i) return i;
+            if (x == null) return 0;
+            if (x is string s) {
+                if (string.IsNullOrWhiteSpace(s)) return 0;
+                if (double.TryParse(s, NumberStyles.Float, Inv, out d)) return d;
+            }
+            return double.NaN;
+        }
+        static string Text(object x) {
+            if (x is string s) return s;
+            if (x is double d) return d == 0 ? "0" : d.ToString("G15", Inv);
+            if (x is bool b) return b ? "true" : "false";
+            return x == null ? "null" : Convert.ToString(x, Inv);
+        }
+        static bool Same(object x, object y) {
+            if ((x is double || x is float || x is int) && (y is double || y is float || y is int))
+                return Num(x) == Num(y);
+            return Equals(x, y);
+        }
+        static int Index(object k) {
+            if (k is double value) return value >= 0 && value < int.MaxValue && value == (int)value ? (int)value : -1;
+            if (k is int i) return i;
+            if (k is string s && (s.Length == 1 || !s.StartsWith("0", StringComparison.Ordinal)) &&
+                int.TryParse(s, NumberStyles.None, Inv, out int v)) return v;
+            return -1;
+        }
+        public static object Read(object value, string key) => ReadAt(value, key);
+        // Keep fixed arrays cheap and preserve their reference identity when
+        // an alias pushes to an array captured by several closures.
+        static readonly ConditionalWeakTable<object[],List<object>> grown=new ConditionalWeakTable<object[],List<object>>();
+        static IList<object> Items(object[] source) =>
+            grown.TryGetValue(source,out var items) ? (IList<object>)items : source;
+        static List<object> Mutable(object[] source) => grown.GetValue(source, x=>new List<object>(x));
+        static object ReadAt(object value, object key) {
+            if (value is ValueSet set && key as string == "size") return Box(set.Count);
+            if (value is Dictionary<string,object> d)
+                return d.TryGetValue(Text(key), out object got) ? got : null;
+            if (value is float[] numbers) {
+                if (key as string == "length") return Box(numbers.Length);
+                int j=Index(key);
+                return (uint)j<(uint)numbers.Length?Box(numbers[j]):null;
+            }
+            if (value is object[] arr) {
+                var items=Items(arr);
+                if (key as string == "length") return Box(items.Count);
+                int i = Index(key);
+                if ((uint)i < (uint)items.Count) return items[i];
+            } else if (value is string s) {
+                if (key as string == "length") return Box(s.Length);
+                int i = Index(key);
+                if ((uint)i < (uint)s.Length) return s[i].ToString();
+            }
+            return null;
+        }
+        public static void Write(object value, string key, object x) => WriteAt(value, key, x);
+        static void WriteAt(object value, object key, object x) {
+            if (value is Dictionary<string,object> d) {
+                string name = Text(key);
+                if (d.Count < MaxItems || d.ContainsKey(name)) d[name] = x;
+            } else if (value is float[] numbers) {
+                int j=Index(key);
+                if ((uint)j<(uint)numbers.Length) numbers[j]=(float)Num(x);
+            } else if (value is object[] arr) {
+                int i = Index(key);
+                if(key as string=="length"){
+                    int length=Index(x);
+                    if(length<0)return;
+                    Limit(length);
+                    var list=Mutable(arr);
+                    if(length<list.Count)list.RemoveRange(length,list.Count-length);
+                    while(list.Count<length)list.Add(null);
+                }else if(i>=0){
+                    var items=Items(arr);
+                    if(i<items.Count)items[i]=x;
+                    else{
+                        Limit(i+1);
+                        var list=Mutable(arr);
+                        while(list.Count<i)list.Add(null);
+                        list.Add(x);
+                    }
+                }
+            }
+        }
+
+        object Invoke(object value, object[] args, object self) {
+            if (calls >= 48) throw new InvalidOperationException("Native rule call depth exceeded.");
+            if (value is Fn host) {
+                ++calls;
+                try { return host(args); }
+                finally { --calls; }
+            }
+            if (!(value is Function function)) return null;
+            var scope = free.Count == 0 ? new Scope() : free.Pop();
+            scope.parent = function.closure;
+            var prev = flow;
+            flow = Flow.Normal;
+            ++calls;
+            try {
+                Node fn = function.node;
+                if (self != null) scope["this"] = self;
+                for (int i = 0; i < fn.keys.Length; i++)
+                    scope[fn.keys[i]] = i < args.Length ? args[i] : null;
+                object result = Eval(fn.a[0], scope);
+                return flow == Flow.Return ? result : null;
+            } finally {
+                --calls;
+                flow = prev;
+                if (!scope.captured && free.Count < 64) {
+                    scope.Clear();
+                    scope.parent = null;
+                    free.Push(scope);
+                }
+            }
+        }
+
+        object Eval(int id, Scope scope) {
+            if ((uint)id >= nodes.Length || nodes[id] == null) return null;
+            if (arithmetic[id]) return Box(Arithmetic(id, scope));
+            if (--steps < 0 || depth >= 240) throw new InvalidOperationException("Native rule execution budget exceeded.");
+            var n = nodes[id];
+            if (cached[id] != null) return cached[id];
+            switch (n.op) {
+                case "str": return n.s ?? "";
+                case "null": return null;
+                case "id": return scope.Lookup(n.s);
+                case "fn":
+                    scope.captured = true;
+                    return new Function { node = n, closure = scope };
+            }
+            ++depth;
+            try { return Run(id, n, scope); }
+            finally { --depth; }
+        }
+        // Keep JS '+' coercion unless both operands are known numbers.
+        bool KnownNumber(int index, int before) => (uint)index < before && (arithmetic[index] || cached[index] is double);
+        // Evaluate numeric subexpressions directly. Only box at value boundaries.
+        double Arithmetic(int id, Scope scope) {
+            if ((uint)id >= nodes.Length || !arithmetic[id]) return Num(Eval(id, scope));
+            if (--steps < 0 || depth >= 240) throw new InvalidOperationException("Native rule execution budget exceeded.");
+            Node n = nodes[id];
+            ++depth;
+            try {
+                double x = Arithmetic(n.a[0], scope), y = Arithmetic(n.a[1], scope);
+                switch (n.s) {
+                    case "+": return x + y;
+                    case "*": return x * y;
+                    case "-": return x - y;
+                    case "/": return x / y;
+                    case "%": return x % y;
+                    default: return Math.Pow(x, y);
+                }
+            } finally { --depth; }
+        }
+        object Run(int id, Node n, Scope scope) {
+            int[] a = n.a;
+            switch (n.op) {
+                case "ref": return Eval((int)n.n, global);
+                case "memo": return cached[id] = Eval(a[0], scope);
+                case "float32": {
+                    var numbers = new float[a.Length];
+                    cached[id] = numbers;
+                    for (int i=0;i<a.Length;i++) numbers[i]=(float)Arithmetic(a[i],scope);
+                    return numbers;
+                }
+                case "setData": {
+                    Limit(a.Length);
+                    var set = new ValueSet();
+                    cached[id] = set;
+                    foreach (var item in a) set.Add(Eval(item, scope));
+                    return set;
+                }
+                case "obj": {
+                    var map = new Dictionary<string,object>(a.Length, StringComparer.Ordinal);
+                    if (n.s == "data") cached[id] = map;
+                    for (int i = 0; i < Math.Min(a.Length, n.keys.Length); ++i)
+                        map[n.keys[i]] = Eval(a[i], scope);
+                    return map;
+                }
+                case "arr": {
+                    if (n.s != "data") for (int j = 0; j < a.Length; j++)
+                        if ((uint)a[j] < nodes.Length && nodes[a[j]].op == "spread")
+                            return Expand(a,0,scope);
+                    var array = new object[a.Length];
+                    if (n.s == "data") cached[id] = array;
+                    for (int i = 0; i < a.Length; ++i) array[i] = Eval(a[i], scope);
+                    return array;
+                }
+                case "get": return ReadAt(Eval(a[0], scope), Eval(a[1], scope));
+                case "let": return scope[n.s] = a.Length > 0 ? Eval(a[0], scope) : null;
+                case "assign": case "set": case "post": case "pre": {
+                    if ((uint)a[0] >= nodes.Length) return null;
+                    Node target = nodes[a[0]];
+                    object receiver, key;
+                    if (target.op == "id") {
+                        receiver = scope.Owner(target.s);
+                        key = target.s;
+                    } else if (target.op == "get") {
+                        receiver = Eval(target.a[0], scope);
+                        key = Eval(target.a[1], scope);
+                    } else return null;
+                    if (n.op=="assign" && receiver is float[] numbers && a.Length>1 &&
+                        (n.s=="-="||n.s=="*="||n.s=="/="||n.s=="="||n.s=="+=")) {
+                        // The value of a statement is discarded. Preserve typed-array rounding
+                        // and evaluate the receiver/index/RHS once, without boxing the result.
+                        int i=Index(key);
+                        bool valid=(uint)i<(uint)numbers.Length;
+                        double number=valid?numbers[i]:double.NaN;
+                        double right;
+                        if(n.s=="+=" && (uint)a[1]<nodes.Length && !arithmetic[a[1]]) {
+                            object operand=Eval(a[1],scope);
+                            if(operand is string){if(valid)numbers[i]=(float)Num(Binary("+",number,operand));return null;}
+                            right=Num(operand);
+                        }else right=Arithmetic(a[1],scope);
+                        if(valid)numbers[i]=(float)(n.s=="-="?number-right:n.s=="+="?number+right:n.s=="*="?number*right:n.s=="/="?number/right:right);
+                        return null;
+                    }
+                    object old = ReadAt(receiver, key), next;
+                    if (n.op == "post" || n.op == "pre") next = Box(Num(old) + (n.s == "--" ? -1 : 1));
+                    else if (n.s == "-=") next = Box(Num(old) - Arithmetic(a[1], scope));
+                    else if (n.s == "+=" && old is double d && (uint)a[1] < nodes.Length && arithmetic[a[1]])
+                        next = Box(d + Arithmetic(a[1], scope));
+                    else {
+                        if (n.s == "&&=" && !Truth(old) || n.s == "||=" && Truth(old) || n.s == "??=" && old != null)
+                            return old;
+                        object right = Eval(a[1], scope);
+                        next = n.s == "=" || n.s == "&&=" || n.s == "||=" || n.s == "??=" ? right :
+                            Binary(n.s, old, right);
+                    }
+                    WriteAt(receiver, key, next);
+                    return n.op == "post" ? old : next;
+                }
+                case "bin": {
+                    if((uint)a[0]<nodes.Length && nodes[a[0]].op=="get" && (uint)a[1]<nodes.Length &&
+                       nodes[a[1]].op=="num" && cached[a[1]] is double bound && (n.s=="<"||n.s=="<="||n.s==">"||n.s==">=")) {
+                        int[] get=nodes[a[0]].a;
+                        var collection=Eval(get[0],scope);
+                        var index=Eval(get[1],scope);
+                        if(collection is float[] numbers){
+                            int j=Index(index);
+                            if((uint)j<(uint)numbers.Length){
+                                var number=numbers[j];
+                                return Bool(n.s=="<"?number<bound:n.s=="<="?number<=bound:n.s==">"?number>bound:number>=bound);
+                            }
+                        }
+                        return Binary(n.s,ReadAt(collection,index),cached[a[1]]);
+                    }
+                    object x = Eval(a[0], scope);
+                    if (n.s == "&&") return Truth(x) ? Eval(a[1], scope) : x;
+                    if (n.s == "||") return Truth(x) ? x : Eval(a[1], scope);
+                    if (n.s == "??") return x ?? Eval(a[1], scope);
+                    return Binary(n.s, x, Eval(a[1], scope));
+                }
+                case "un": {
+                    object x = Eval(a[0], scope);
+                    switch (n.s) {
+                        case "!": return Bool(!Truth(x));
+                        case "-": return -Num(x);
+                        case "+": return Num(x);
+                        case "~": return (double)~Int(Num(x));
+                        case "typeof": return x == null ? "undefined" : x is string ? "string" : x is bool ? "boolean" :
+                            x is Fn || x is Function ? "function" : x is double || x is float || x is int ? "number" : "object";
+                    }
+                    return null;
+                }
+                case "if": return Truth(Eval(a[0], scope)) ? Eval(a[1], scope) : a.Length > 2 ? Eval(a[2], scope) : null;
+                case "call": {
+                    object self = null, callable;
+                    string key = null;
+                    if ((uint)a[0] >= nodes.Length) return null;
+                    Node target = nodes[a[0]];
+                    if (target.op == "get") {
+                        self = Eval(target.a[0], scope);
+                        key = Text(Eval(target.a[1], scope));
+                        callable = Read(self, key);
+                    } else callable = Eval(a[0], scope);
+                    // User functions bind parameter values to scopes and never receive
+                    // the temporary argument vector. Host callbacks may retain theirs.
+                    int argc=a.Length-1;
+                    for (int i=1; i<a.Length; i++) if ((uint)a[i]<nodes.Length && nodes[a[i]].op=="spread") {
+                        var expanded=Expand(a,1,scope);
+                        return callable!=null?Invoke(callable,expanded,self):self==null?null:Method(self,key,expanded);
+                    }
+                    var pool=(callable is Function || callable==null) && argc>0 && argc<argumentPool.Length?argumentPool[argc]:null;
+                    object[] args = argc==0 ? Empty : pool!=null&&pool.Count>0?pool.Pop():new object[argc];
+                    try {
+                        for (int i = 1; i < a.Length; ++i) args[i - 1] = Eval(a[i], scope);
+                        if (callable != null) return Invoke(callable, args, self);
+                        return self == null ? null : Method(self, key, args);
+                    }finally{
+                        if(pool!=null&&pool.Count<32){Array.Clear(args,0,argc);pool.Push(args);}
+                    }
+                }
+                case "block": {
+                    object result = null;
+                    for (int i = 0; i < a.Length && flow == Flow.Normal; ++i) result = Eval(a[i], scope);
+                    return result;
+                }
+                case "return": {
+                    object result = a.Length > 0 ? Eval(a[0], scope) : null;
+                    flow = Flow.Return;
+                    return result;
+                }
+                case "continue": flow = Flow.Continue; return null;
+                case "break": flow = Flow.Break; return null;
+                case "for": {
+                    Eval(a[0], scope);
+                    int iterations = 0;
+                    while (a[1] < 0 || Truth(Eval(a[1], scope))) {
+                        Limit(++iterations);
+                        object result = Eval(a[3], scope);
+                        if (flow == Flow.Return) return result;
+                        bool stop = flow == Flow.Break;
+                        flow = Flow.Normal;
+                        if (stop) break;
+                        Eval(a[2], scope);
+                    }
+                    return null;
+                }
+                case "of": {
+                    object sequence=Eval(a[0],scope);
+                    if(sequence is ValueSet||sequence is string){
+                        IEnumerable<object> items=sequence is string text?StringItems(text):(ValueSet)sequence;
+                        int iterations=0;
+                        foreach(object item in items){
+                            Limit(++iterations);
+                            scope[n.s]=item;
+                            object result=Eval(a[1],scope);
+                            if(flow==Flow.Return)return result;
+                            bool stop=flow==Flow.Break;
+                            flow=Flow.Normal;
+                            if(stop)break;
+                        }
+                        return null;
+                    }
+                    var numbers=sequence as float[];
+                    var data=sequence is object[] source?Items(source):null;
+                    int count=numbers?.Length??data?.Count??0;
+                    Limit(count);
+                    for (int i = 0; i < count; ++i) {
+                        scope[n.s] = numbers!=null?Box(numbers[i]):data[i];
+                        object result = Eval(a[1], scope);
+                        if (flow == Flow.Return) return result;
+                        bool stop = flow == Flow.Break;
+                        flow = Flow.Normal;
+                        if (stop) break;
+                    }
+                    return null;
+                }
+            }
+            return null;
+        }
+        object[] Expand(int[] args,int start,Scope scope) {
+            var output=new List<object>(args.Length);
+            for(int i=start;i<args.Length;i++){
+                int id=args[i];
+                if((uint)id<nodes.Length&&nodes[id].op=="spread"){
+                    var items=Eval(nodes[id].a[0],scope);
+                    int before=output.Count;
+                    if(items is object[] array) { var list=Items(array);Limit(before+list.Count);output.AddRange(list); }
+                    else if(items is float[] numbers) { Limit(before+numbers.Length); foreach(float x in numbers)output.Add(Box(x)); }
+                    else if(items is ValueSet set) { Limit(before+set.Count); output.AddRange(set); }
+                    else if(items is string str) { Limit(before+str.Length); output.AddRange(StringItems(str)); }
+                    else throw new InvalidOperationException("Native rule spread requires an iterable.");
+                    if((steps-=output.Count-before)<0)throw new InvalidOperationException("Native rule collection budget exceeded.");
+                }else{
+                    Limit(output.Count+1);
+                    output.Add(Eval(id,scope));
+                }
+            }
+            return output.ToArray();
+        }
+        static void Limit(int count) {
+            if (count > MaxItems) throw new InvalidOperationException("Native rule iteration limit exceeded.");
+        }
+        static int Int(double d) => unchecked((int)(long)(d % 4294967296.0));
+        static object Binary(string op, object x, object y) {
+            switch (op) {
+                case "===": return Bool(Same(x, y));
+                case "!==": return Bool(!Same(x, y));
+                case "==": case "!=":
+                    bool equal = Same(x, y) || x != null && y != null && (x is bool || y is bool || (x is string) != (y is string)) && Num(x) == Num(y);
+                    return Bool(op == "==" ? equal : !equal);
+                case "+": case "+=":
+                    if (x is string || y is string) {
+                        string left = Text(x), right = Text(y);
+                        if (left.Length + right.Length > MaxString) throw new InvalidOperationException("Native rule string limit exceeded.");
+                        return left + right;
+                    }
+                    return Box(Num(x) + Num(y));
+            }
+            double a = Num(x), b = Num(y);
+            if ((op == "<" || op == "<=" || op == ">" || op == ">=") && x is string s && y is string t) { a = string.CompareOrdinal(s, t); b = 0; }
+            switch (op) {
+                case "-": case "-=": return Box(a - b);
+                case "*": case "*=": return Box(a * b);
+                case "/": case "/=": return a / b;
+                case "%": case "%=": return Box(a % b);
+                case "**": case "**=": return Math.Pow(a, b);
+                case "<": return Bool(a < b);
+                case "<=": return Bool(a <= b);
+                case ">": return Bool(a > b);
+                case ">=": return Bool(a >= b);
+                case "&": case "&=": return (double)(Int(a) & Int(b));
+                case "|": case "|=": return (double)(Int(a) | Int(b));
+                case "^": case "^=": return (double)(Int(a) ^ Int(b));
+                case "<<": case "<<=": return (double)(Int(a) << Int(b));
+                case ">>": case ">>=": return (double)(Int(a) >> Int(b));
+                case ">>>": case ">>>=": return (double)(unchecked((uint)Int(a)) >> Int(b));
+                default: return null;
+            }
+        }
+    }
+}

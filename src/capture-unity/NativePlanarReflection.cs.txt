@@ -1,0 +1,200 @@
+using UnityEngine;
+using UnityEngine.Rendering;
+namespace __NAMESPACE__
+{
+    [ExecuteAlways,RequireComponent(typeof(Renderer))]
+    public sealed class NativePlanarReflection : MonoBehaviour
+    {
+        public Vector4 localPlane=new Vector4(0,1,0,0);
+        [Range(.1f,1)] public float resolution=.5f;
+        [Tooltip("固定尺寸的反射贴图。设置为零后按相机比例缩放。")]
+        public Vector2Int sourceSize;
+        [Tooltip("固定尺寸反射在视点静止时的最短刷新间隔。零为每帧刷新。")]
+        [Range(0,.25f)] public float stationaryInterval;
+        Matrix4x4 lastSurface;
+        Vector4 lastPlane;
+        public bool requiresSceneDepth;
+        public bool glossOnly;
+        float nextGlossUpdate;
+        Matrix4x4 lastView;
+        public Transform anchor;
+        public bool rawProjection,flipVertical,localProjection;
+        public Transform reflectionRoot;
+        public NativePlanarReflection sharedWith;
+        internal void InvalidateMirror()
+        {
+            lastFrame=-1;nextGlossUpdate=0;
+        }
+        Renderer[] excluded;
+        readonly System.Collections.Generic.List<Renderer> hiddenDuringPass=new System.Collections.Generic.List<Renderer>();
+        Camera lastEye;
+        int lastFrame=-1;
+        Matrix4x4 lastProjection;
+        [System.Serializable] public class Contact {
+            public Transform target;
+            public string property;
+            public int axis;
+            public float strength,w;
+            public NativeMotionPlayback motion;
+            [HideInInspector] public float[] samples;
+            public float Weight(){
+                if(!Application.isPlaying||!motion||motion.sampleInterval<=0||samples==null||samples.Length<2)return strength;
+                float t=motion.PathTime;
+                if(motion.ending==MotionEnd.Loop&&motion.duration>0)t=Mathf.Repeat(t,motion.duration);
+                float frame=Mathf.Max(0,t/motion.sampleInterval);
+                int i=Mathf.Min(samples.Length-2,(int)frame);
+                return Mathf.Lerp(samples[i],samples[i+1],frame-i);
+            }
+        }
+        public System.Collections.Generic.List<Contact> contacts=new System.Collections.Generic.List<Contact>();
+        Renderer surface;
+        Camera reflection;
+        RenderTexture image;
+        MaterialPropertyBlock properties;
+        static bool rendering;
+        public static void Attach(Renderer surface)
+        {
+            foreach(var material in surface.sharedMaterials){
+                if(!material || (!material.HasProperty("_Transmission") && !material.IsKeywordEnabled("THREE_LIVE_PLANAR") &&
+                    !(material.HasProperty("_SourceTime")&&material.HasProperty("_PlanarPlane"))))continue;
+                var component=surface.gameObject.AddComponent<NativePlanarReflection>();
+                component.localPlane=material.GetVector("_PlanarPlane");
+                component.resolution=material.GetFloat("_PlanarScale");
+                if(material.HasProperty("_SourceMirrorSize")){
+                    var size=material.GetVector("_SourceMirrorSize");
+                    component.sourceSize=new Vector2Int(Mathf.RoundToInt(size.x),Mathf.RoundToInt(size.y));
+                    component.stationaryInterval=1f/30f;
+                }
+                component.requiresSceneDepth=material.HasProperty("_Transmission")||material.HasProperty("_SourceTime");break;
+            }
+        }
+        void OnEnable(){Camera.onPreCull+=RequestSceneDepth;}
+        void RequestSceneDepth(Camera eye)
+        {
+            if(requiresSceneDepth && !rendering && eye && eye.cameraType!=CameraType.Reflection &&
+               (eye.cullingMask & (1<<gameObject.layer))!=0)
+                eye.depthTextureMode|=DepthTextureMode.Depth;
+        }
+        void OnWillRenderObject()
+        {
+            var eye=Camera.current;
+            if(!enabled || rendering || !eye || eye.cameraType==CameraType.Preview ||
+               eye.cameraType==CameraType.Reflection || GraphicsSettings.currentRenderPipeline)return;
+            if(!surface)surface=GetComponent<Renderer>();
+            // Multiple receivers may use one offscreen pass. Render it from
+            // whichever receiver becomes visible first, and reuse its texture.
+            var owner=sharedWith&&sharedWith.isActiveAndEnabled?sharedWith:this;
+            owner.RenderMirror(eye);
+            if(!owner.image)return;
+            ApplyMirror(owner);
+        }
+        void RenderMirror(Camera eye)
+        {
+            if(!surface)surface=GetComponent<Renderer>();
+            bool fixedSize=sourceSize.x>0&&sourceSize.y>0;
+            int w=Mathf.Clamp(fixedSize?sourceSize.x:Mathf.RoundToInt(eye.pixelWidth*resolution),16,2048);
+            int h=Mathf.Clamp(fixedSize?sourceSize.y:Mathf.RoundToInt(eye.pixelHeight*resolution),16,2048);
+            if(image&&image.IsCreated()&&image.width==w&&image.height==h&&lastEye==eye&&
+                eye.worldToCameraMatrix==lastView&&eye.projectionMatrix==lastProjection&&
+                transform.localToWorldMatrix==lastSurface&&localPlane==lastPlane&&
+                (lastFrame==Time.frameCount||(glossOnly||Application.isPlaying&&stationaryInterval>0)&&
+                 Time.realtimeSinceStartup<nextGlossUpdate))return;
+            Vector3 localNormal=new Vector3(localPlane.x,localPlane.y,localPlane.z).normalized;
+            var normal=transform.worldToLocalMatrix.transpose.MultiplyVector(localNormal).normalized;
+            var point=transform.TransformPoint(-localPlane.w*localNormal);
+            if(Vector3.Dot(eye.transform.position-point,normal)<0)normal=-normal;
+            float d=-Vector3.Dot(normal,point);
+            var mirror=Matrix4x4.identity;
+            for(int i=0;i<3;i++){
+                for(int j=0;j<3;j++)mirror[i,j]-=2*normal[i]*normal[j];
+                mirror[i,3]=-2*normal[i]*d;
+            }
+            if(!reflection){
+                var holder=new GameObject("Planar reflection camera",typeof(Camera));
+                holder.hideFlags=HideFlags.HideAndDontSave;reflection=holder.GetComponent<Camera>();reflection.enabled=false;
+            }
+            if(image && (image.width!=w || image.height!=h)){reflection.targetTexture=null;Release(image);image=null;}
+            if(!image){
+                var format=eye.allowHDR&&SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.ARGBHalf)?RenderTextureFormat.ARGBHalf:RenderTextureFormat.Default;
+                image=new RenderTexture(w,h,24,format){name="Planar reflection",hideFlags=HideFlags.HideAndDontSave};
+                image.Create();
+            }
+            reflection.CopyFrom(eye);reflection.enabled=false;reflection.useOcclusionCulling=false;reflection.targetTexture=image;
+            reflection.cameraType=CameraType.Reflection;
+            reflection.depthTextureMode=DepthTextureMode.None;
+            reflection.allowMSAA=false;
+            reflection.transform.SetPositionAndRotation(mirror.MultiplyPoint3x4(eye.transform.position),
+                Quaternion.LookRotation(mirror.MultiplyVector(eye.transform.forward),mirror.MultiplyVector(eye.transform.up)));
+            var view=eye.worldToCameraMatrix*mirror;
+            if(rawProjection){
+                // The source draws with a proper camera rotation, not a
+                // negative-determinant view. Preserve the UV perturbation axis.
+                view=Matrix4x4.Scale(flipVertical?new Vector3(1,-1,1):new Vector3(-1,1,1))*view;
+                reflection.clearFlags=CameraClearFlags.SolidColor;
+                reflection.backgroundColor=Color.clear;
+            }
+            reflection.worldToCameraMatrix=view;
+            var p=view.MultiplyPoint(point+.01f*normal);var n=view.MultiplyVector(normal).normalized;
+            reflection.projectionMatrix=rawProjection?eye.projectionMatrix:eye.CalculateObliqueMatrix(new Vector4(n.x,n.y,n.z,-Vector3.Dot(n,p)));
+            bool invert=GL.invertCulling,hidden=surface.forceRenderingOff;
+            try{
+                rendering=true;surface.forceRenderingOff=true;GL.invertCulling=rawProjection?invert:!invert;
+                if(rawProjection){
+                    if(excluded==null)excluded=System.Array.FindAll(transform.root.GetComponentsInChildren<Renderer>(true),
+                        r=>reflectionRoot&&!r.transform.IsChildOf(reflectionRoot)||r.TryGetComponent(out NativePlanarReflection other)&&other.sharedWith==this);
+                    foreach(var r in excluded)if(r&&!r.forceRenderingOff){hiddenDuringPass.Add(r);r.forceRenderingOff=true;}
+                }
+                reflection.Render();
+                lastView=eye.worldToCameraMatrix;lastProjection=eye.projectionMatrix;
+                lastFrame=Time.frameCount;lastEye=eye;
+                lastSurface=transform.localToWorldMatrix;lastPlane=localPlane;
+                nextGlossUpdate=Time.realtimeSinceStartup+(glossOnly ? .08f : stationaryInterval);
+            }finally{
+                foreach(var r in hiddenDuringPass)if(r)r.forceRenderingOff=false;
+                hiddenDuringPass.Clear();
+                GL.invertCulling=invert;surface.forceRenderingOff=hidden;rendering=false;
+            }
+        }
+        void ApplyMirror(NativePlanarReflection owner)
+        {
+            if(properties==null)properties=new MaterialPropertyBlock();
+            surface.GetPropertyBlock(properties);
+            if(glossOnly)properties.SetFloat("_LiveGloss",1);
+            var vp=owner.reflection.projectionMatrix*owner.reflection.worldToCameraMatrix;
+            properties.SetTexture("_PlanarReflectionTex",owner.image);
+            properties.SetMatrix("_PlanarVP",vp);
+            var bias=rawProjection?Matrix4x4.identity:Matrix4x4.TRS(Vector3.one*.5f,Quaternion.identity,Vector3.one*.5f);
+            var flip=Matrix4x4.Scale(new Vector3(1,1,-1));
+            properties.SetMatrix("_TuMirror",bias*vp*(localProjection?transform.localToWorldMatrix*flip:flip));
+            if(anchor){
+                properties.SetMatrix("_TuAnchorInv",flip*anchor.worldToLocalMatrix*flip);
+                Vector3 pos=anchor.position,dir=anchor.forward;
+                properties.SetVector("_TuAnchorPose",new Vector4(pos.x,-pos.z,Mathf.Atan2(-dir.x,dir.z),1));
+                foreach(var c in contacts){
+                    if(!c.target || string.IsNullOrEmpty(c.property))continue;
+                    var axis=c.axis==0?Vector3.right:c.axis==1?Vector3.up:Vector3.back;
+                    var start=anchor.InverseTransformPoint(c.target.position);
+                    var direction=anchor.InverseTransformVector(c.target.TransformVector(axis));
+                    float t=Mathf.Abs(direction.y)>.0001f?-start.y/direction.y:0;
+                    var hit=anchor.TransformPoint(start+direction*t);
+                    float weight=t>0&&c.target.gameObject.activeInHierarchy?c.Weight():0;
+                    properties.SetVector(c.property,new Vector4(hit.x,-hit.z,weight,c.w));
+                }
+            }
+            properties.SetFloat("_PlanarReady",1);surface.SetPropertyBlock(properties);
+        }
+        void OnDisable()
+        {
+            excluded=null;
+            Camera.onPreCull-=RequestSceneDepth;
+            if(surface && properties!=null){
+                surface.GetPropertyBlock(properties);properties.SetFloat("_PlanarReady",0);
+                properties.SetTexture("_PlanarReflectionTex",Texture2D.blackTexture);
+                surface.SetPropertyBlock(properties);
+            }
+            if(reflection){reflection.targetTexture=null;Release(reflection.gameObject);}
+            if(image)Release(image);
+        }
+        static void Release(Object item){if(Application.isPlaying)Destroy(item);else DestroyImmediate(item);}
+    }
+}

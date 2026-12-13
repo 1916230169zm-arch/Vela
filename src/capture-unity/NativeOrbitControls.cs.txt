@@ -1,0 +1,370 @@
+using System;
+using UnityEngine;
+using UnityEngine.UIElements;
+#if ENABLE_INPUT_SYSTEM && !ENABLE_LEGACY_INPUT_MANAGER
+using UnityEngine.InputSystem;
+#endif
+
+namespace __NAMESPACE__
+{
+    [Serializable]
+    public class NativeOrbitSettings
+    {
+        [HideInInspector] public string node;
+        public Vector3 target, cursor, up=Vector3.up;
+        public bool active=true,enableRotate=true,enableZoom=true,enablePan=true,screenSpacePanning=true;
+        public bool enableDamping,autoRotate,zoomToCursor,limitAzimuth,keyPan;
+        public Vector2 customAngles,keyAngles;
+        public Vector3 homePosition;
+        public Vector3 homeTarget;
+        public bool restoreCenter,zeroKey,doubleClick,doubleTap;
+        public int tapMilliseconds,tapInterval,tapMotion;
+        public float equalZoom,plusZoom,minusZoom;
+        [Serializable] public class Framing {
+            public int cols,rows;
+            public float min,max,theta;
+            [HideInInspector] public Vector4[] grid;
+            public float[] response;
+            public Vector4 At(float az,float polar){
+                float col=Mathf.Repeat((az-theta)*cols/(2*Mathf.PI),cols);
+                float row=Mathf.Clamp01((polar-min)/(max-min))*rows;
+                int x=Mathf.Min((int)col,cols-1),y=Mathf.Min((int)row,rows-1);
+                int a=y*cols+x,b=y*cols+(x+1)%cols;
+                return Vector4.Lerp(Vector4.Lerp(grid[a],grid[b],col-x),Vector4.Lerp(grid[a+cols],grid[b+cols],col-x),row-y);
+            }
+            public float Weight(float ratio){
+                float p=Mathf.Clamp01(ratio)*response.Length;
+                int i=Mathf.Min((int)p,response.Length-1);
+                return Mathf.Lerp(i==0?0:response[i-1],response[i],p-i);
+            }
+        }
+        public Framing framing;
+        public float wheelExponent,idleSeconds;
+        public string resetControl,spaceButton;
+        public string resetKey,toggleControl,toggleKey;
+        public string[] toggleElements;
+        public NativeWalkProfile walk;
+        public bool homeKey;
+        [Range(0,1)] public float dampingFactor=.05f;
+        public float rotateSpeed=1,zoomSpeed=1,panSpeed=1,autoRotateSpeed=2,keyPanSpeed=7;
+        public float minDistance,maxDistance=1e20f,minZoom,maxZoom=1e20f,minTargetRadius,maxTargetRadius=1e20f;
+        [Tooltip("垂直轨道角，以度为单位。")] public float minPolarAngle, maxPolarAngle=180;
+        [Tooltip("水平轨道角，以度为单位。")] public float minAzimuthAngle=-180,maxAzimuthAngle=180;
+        [HideInInspector] public float orthoHalf;
+        [Tooltip("左、中、右键对应的操作。0 旋转，1 缩放，2 平移。")] public int[] mouse={0,1,2};
+        public int[] touch={0,2};
+        public string[] keys={"ArrowLeft","ArrowUp","ArrowRight","ArrowDown"};
+    }
+
+    [RequireComponent(typeof(Camera))]
+    public class NativeOrbitControls : MonoBehaviour
+    {
+        [Serializable] public sealed class Translation {public string key;public float x,z,speed;[NonSerialized] public KeyCode code;}
+        [Serializable] public sealed class Mode {public bool pan,rotate,zoom;public float near,far,min,max;public Translation[] keys;}
+        public Translation[] navigationKeys;
+        public void ApplyMode(Mode mode){
+            if(mode==null||!(mode.far>0))return;
+            settings.enablePan=mode.pan;settings.enableRotate=mode.rotate;settings.enableZoom=mode.zoom;
+            settings.minDistance=mode.near;settings.maxDistance=mode.far;
+            settings.minPolarAngle=mode.min;settings.maxPolarAngle=mode.max;
+            navigationKeys=mode.keys;
+            foreach(var binding in navigationKeys??Array.Empty<Translation>())Enum.TryParse(binding.key,true,out binding.code);
+            ClearInertia();
+        }
+        public void Translate(Vector2 velocity,float seconds){
+            var up=settings.up.normalized;
+            var forward=Vector3.ProjectOnPlane(settings.target-transform.position,up).normalized;
+            var move=(Vector3.Cross(up,forward)*velocity.x+forward*velocity.y)*seconds;
+            transform.position+=move;settings.target+=move;
+        }
+        void ReadTranslation(){
+            if(navigationKeys==null||navigationKeys.Length==0)return;
+            Vector2 delta=Vector2.zero;float speed=0;
+            foreach(var input in navigationKeys)if(NativeSceneInput.Held(input.code)){
+                delta+=new Vector2(input.x,input.z)*input.speed;
+                speed=Mathf.Max(speed,input.speed);
+            }
+            if(speed>0)Translate(Vector2.ClampMagnitude(delta,speed),Time.deltaTime);
+        }
+        public NativeOrbitSettings settings=new NativeOrbitSettings();
+        Camera view;
+        NativeInteractionUI ui;
+        NativeViewportController viewport;
+        Vector2 previousPointer, pendingAngles;
+        Vector3 pendingPan;
+        float zoomScale=1,pinchDistance;
+        int button=-1,previousTouchCount;
+        bool ignoredTouch;
+        bool tap,hidden;
+        Vector2 origin;
+        NativePointNavigation navigation;
+        Vector3 homeTarget;
+        Vector2 zoomPoint;
+        bool cursorZoom;
+        float lastMouse=-1,lastTap=-1,fingerTime;
+        Vector2 mouseOrigin,fingerOrigin,mousePress;
+        bool single,clickCandidate;
+
+        void Awake(){
+            view=GetComponent<Camera>();viewport=GetComponent<NativeViewportController>();
+            navigation=GetComponent<NativePointNavigation>();homeTarget=settings.target;
+        }
+        void Start(){foreach(var item in FindObjectsOfType<NativeInteractionUI>())if(item.gameObject.scene==gameObject.scene){ui=item;break;}}
+        float idleTime;
+        void OnEnable(){NativeInteractionUI.ControlInvoked+=HandleButton;}
+        void OnDisable(){NativeInteractionUI.ControlInvoked-=HandleButton;ClearInertia();}
+        public void ClearInertia(){button=-1;previousTouchCount=0;pendingAngles=Vector2.zero;pendingPan=Vector3.zero;zoomScale=1;idleTime=0;cursorZoom=single=clickCandidate=false;lastTap=lastMouse=-1;}
+        void HandleButton(NativeInteractionUI source,string code){
+            if(source==ui&&!string.IsNullOrEmpty(settings.resetControl)&&code==settings.resetControl)Home();
+            if(source==ui&&!string.IsNullOrEmpty(settings.toggleControl)&&code==settings.toggleControl)ToggleInterface();
+        }
+        public void ToggleInterface(){
+            if(!ui||settings.toggleElements==null)return;
+            hidden=!hidden;
+            foreach(var key in settings.toggleElements){
+                var element=ui.Document.rootVisualElement.Q<VisualElement>(key);
+                if(element!=null)element.style.visibility=hidden?new StyleEnum<Visibility>(Visibility.Hidden):new StyleEnum<Visibility>(StyleKeyword.Null);
+            }
+        }
+        public void Home(){
+            ClearInertia();tap=false;
+            if(navigation)navigation.StopWalking();
+            if(settings.restoreCenter&&!navigation)settings.target=settings.homeTarget;
+            transform.position=settings.homePosition+(navigation?settings.target-homeTarget:Vector3.zero);
+            transform.LookAt(settings.target,settings.up);
+        }
+        public bool DoubleTap(bool touch){
+            if(!settings.active||!(touch?settings.doubleTap:settings.doubleClick))return false;
+            Home();return true;
+        }
+        public bool Shortcut(KeyCode key){
+            if(!settings.active)return false;
+            if(settings.homeKey&&key==KeyCode.Home||settings.zeroKey&&(key==KeyCode.Alpha0||key==KeyCode.Keypad0)){
+                Home();return true;
+            }
+            float zoom=key==KeyCode.Equals?settings.equalZoom:key==KeyCode.Plus||key==KeyCode.KeypadPlus?settings.plusZoom:
+                key==KeyCode.Minus||key==KeyCode.KeypadMinus?settings.minusZoom:0;
+            if(!(zoom>0))return false;
+            zoomScale*=zoom;cursorZoom=false;idleTime=0;return true;
+        }
+        void Gestures(int fingers,Vector2 touch,Vector2 point){
+            float now=Time.unscaledTime;
+            if(settings.doubleTap){
+                if(fingers==1&&previousTouchCount==0){single=!OverUI(touch);fingerOrigin=touch;fingerTime=now;}
+                if(fingers>1){single=false;lastTap=-1;}
+                if(fingers==0&&previousTouchCount==1){
+                    if(single&&(settings.tapMilliseconds<=0||(now-fingerTime)*1000<settings.tapMilliseconds)&&
+                        (settings.tapMotion<=0||(previousPointer-fingerOrigin).sqrMagnitude<settings.tapMotion*settings.tapMotion)){
+                        float interval=settings.tapInterval>0?settings.tapInterval:400;
+                        if(lastTap>=0&&(now-lastTap)*1000<interval)DoubleTap(true);else lastTap=now;
+                    }
+                    single=false;
+                }
+            }
+            if(!settings.doubleClick)return;
+            if(fingers!=0||previousTouchCount!=0){clickCandidate=false;lastMouse=-1;return;}
+            if(MouseDown(0)){
+                mousePress=point;clickCandidate=!OverUI(point);
+                if(!clickCandidate)lastMouse=-1;
+            }
+            if(!clickCandidate)return;
+            // Treat a drag as a cancelled click even if the pointer returns.
+            if((point-mousePress).sqrMagnitude>=36){clickCandidate=false;lastMouse=-1;return;}
+            if(MouseHeld(0))return;
+            clickCandidate=false;
+            if(OverUI(point)){lastMouse=-1;return;}
+            if(lastMouse>=0&&now-lastMouse<.45f&&(point-mouseOrigin).sqrMagnitude<36)DoubleTap(false);
+            else {lastMouse=now;mouseOrigin=point;}
+        }
+        public void SubmitShortcut(){
+            if(!ui||string.IsNullOrEmpty(settings.spaceButton))return;
+            var root=ui.Document.rootVisualElement;
+            var control=root.Q<UnityEngine.UIElements.Button>(settings.spaceButton);
+            if(control==null||!control.enabledInHierarchy||control.resolvedStyle.display==DisplayStyle.None)return;
+            using(var e=NavigationSubmitEvent.GetPooled()){e.target=control;control.SendEvent(e);}
+        }
+        [NonSerialized] public bool inTransition;
+        bool OverUI(Vector2 point){return (viewport && viewport.isActiveAndEnabled && !viewport.TryPointer(point,out _)) || (ui && ui.OverControl(point));}
+
+        public void Drag(int action,Vector2 pixels,float height,bool modifier=false)
+        {
+            if(!settings.active || height<1)return;
+            if(modifier && action!=1)action=action==0?2:0;
+            if(action==0 && settings.enableRotate){
+                if(settings.customAngles!=Vector2.zero)pendingAngles+=Vector2.Scale(pixels,settings.customAngles)*Mathf.Rad2Deg;
+                else pendingAngles-=pixels*(360*settings.rotateSpeed/height);
+            }
+            if(action==1 && settings.enableZoom)Wheel(pixels.y,previousPointer);
+            if(action==2 && settings.enablePan){
+                if(!view)view=GetComponent<Camera>();
+                float span=view.orthographic?view.orthographicSize:Vector3.Distance(transform.position,settings.target)*Mathf.Tan(.5f*view.fieldOfView*Mathf.Deg2Rad);
+                var vertical=settings.screenSpacePanning?transform.up:Vector3.Cross(transform.right,settings.up).normalized;
+                pendingPan+=(-transform.right*pixels.x+vertical*pixels.y)*(2*span*settings.panSpeed/height);
+            }
+        }
+
+        public void Wheel(float deltaPixels,Vector2 point)
+        {
+            if(!settings.active||!settings.enableZoom)return;
+            idleTime=0;
+            zoomScale*=settings.wheelExponent!=0?Mathf.Exp(Mathf.Clamp(deltaPixels*settings.wheelExponent,-10,10)):
+                Mathf.Pow(.95f,-Mathf.Clamp(deltaPixels*.01f*settings.zoomSpeed,-1000,1000));zoomPoint=point;cursorZoom=true;
+        }
+
+        public void Step(float elapsed,bool idle)
+        {
+            if(!settings.active)return;
+            if(!view)view=GetComponent<Camera>();
+            var s=settings;var up=s.up.sqrMagnitude>.001f?s.up.normalized:Vector3.up;
+            var basis=Quaternion.FromToRotation(Vector3.up,up);
+            var offset=Quaternion.Inverse(basis)*(transform.position-s.target);
+            float distance=Mathf.Max(.000001f,offset.magnitude);
+            float azimuth=Mathf.Atan2(offset.x,-offset.z)*Mathf.Rad2Deg;
+            float polar=Mathf.Acos(Mathf.Clamp(offset.y/distance,-1,1))*Mathf.Rad2Deg;
+            float priorAz=azimuth,priorPolar=polar;
+            idleTime=idle?idleTime+elapsed:0;
+            if(idle && s.autoRotate && idleTime>=s.idleSeconds)pendingAngles.x-=6f*s.autoRotateSpeed*elapsed;
+            float amount=s.enableDamping?Mathf.Clamp01(s.dampingFactor):1f;
+            azimuth+=pendingAngles.x*amount;polar+=pendingAngles.y*amount;
+            if(s.limitAzimuth){
+                float min=s.minAzimuthAngle,max=s.maxAzimuthAngle;
+                if(min < -180)min+=360;else if(min>180)min-=360;
+                if(max < -180)max+=360;else if(max>180)max-=360;
+                azimuth=min<=max?Mathf.Clamp(azimuth,min,max):(azimuth>(min+max)*.5f?Mathf.Max(min,azimuth):Mathf.Min(max,azimuth));
+            }
+            polar=Mathf.Clamp(Mathf.Clamp(polar,s.minPolarAngle,s.maxPolarAngle),.0001f,179.9999f);
+            float scale=zoomScale;
+            if(view.orthographic){
+                float baseSize=s.orthoHalf>0?s.orthoHalf:view.orthographicSize;
+                float oldSize=view.orthographicSize;
+                view.orthographicSize=baseSize/Mathf.Clamp(baseSize/Mathf.Max(.000001f,oldSize*scale),Mathf.Max(.000001f,s.minZoom),Mathf.Max(.000001f,s.maxZoom));
+                scale=view.orthographicSize/oldSize;
+            }else{
+                float next=Mathf.Clamp(distance*scale,Mathf.Max(.000001f,s.minDistance),Mathf.Max(.000001f,s.maxDistance));scale=next/distance;distance=next;
+            }
+            if(s.zoomToCursor && cursorZoom && !Mathf.Approximately(1,scale)){
+                Vector2 uv;
+                Ray ray=viewport && viewport.isActiveAndEnabled && viewport.TryPointer(zoomPoint,out uv)?
+                    view.ViewportPointToRay(uv):view.ScreenPointToRay(zoomPoint);
+                var plane=new Plane(transform.forward,s.target);
+                float t;
+                if(!view.orthographic&&s.screenSpacePanning){
+                    s.target+=(ray.direction-transform.forward)*(offset.magnitude-distance);
+                }else if(plane.Raycast(ray,out t))s.target+=(ray.GetPoint(t)-s.target)*(1-scale)/(view.orthographic?scale:1f);
+            }
+            s.target+=pendingPan*amount;
+            var delta=s.target-s.cursor;
+            if(delta.sqrMagnitude>.00000001f)s.target=s.cursor+delta.normalized*Mathf.Clamp(delta.magnitude,s.minTargetRadius,s.maxTargetRadius);
+            float theta=azimuth*Mathf.Deg2Rad,phi=polar*Mathf.Deg2Rad;
+            var f=s.framing;
+            if(f!=null&&f.cols>1&&f.rows>0&&f.max>f.min&&f.grid?.Length==f.cols*(f.rows+1)&&f.response?.Length>0&&
+               (azimuth!=priorAz||polar!=priorPolar)){
+                Vector4 prev=f.At(priorAz*Mathf.Deg2Rad,priorPolar*Mathf.Deg2Rad),next=f.At(theta,phi);
+                if(prev.w>0&&next.w>0){
+                    float weight=f.Weight(distance/prev.w);
+                    s.target+=(Vector3)(next-prev)*weight;
+                    distance*=Mathf.Lerp(1,next.w/prev.w,weight);
+                }
+            }
+            transform.position=s.target+basis*new Vector3(Mathf.Sin(phi)*Mathf.Sin(theta),Mathf.Cos(phi),-Mathf.Sin(phi)*Mathf.Cos(theta))*distance;
+            transform.rotation=Quaternion.LookRotation(s.target-transform.position,up);
+            pendingPan*=1-amount;pendingAngles*=1-amount;zoomScale=1;cursorZoom=false;
+        }
+
+        void LateUpdate()
+        {
+            if(inTransition||!settings.active || !view || !view.enabled)return;
+            ReadTranslation();
+            if(!string.IsNullOrEmpty(settings.resetKey)&&KeyDown(settings.resetKey))Home();
+            if(!string.IsNullOrEmpty(settings.toggleKey)&&KeyDown(settings.toggleKey))ToggleInterface();
+            if(settings.homeKey&&NativeSceneInput.Down(KeyCode.Home))Shortcut(KeyCode.Home);
+            if(settings.zeroKey&&(NativeSceneInput.Down(KeyCode.Alpha0)||NativeSceneInput.Down(KeyCode.Keypad0)))Shortcut(KeyCode.Alpha0);
+            if((settings.equalZoom>0||settings.plusZoom>0)&&NativeSceneInput.Down(KeyCode.Equals))
+                Shortcut(NativeSceneInput.Held(KeyCode.LeftShift)||NativeSceneInput.Held(KeyCode.RightShift)?KeyCode.Plus:KeyCode.Equals);
+            if(settings.plusZoom>0&&NativeSceneInput.Down(KeyCode.KeypadPlus))Shortcut(KeyCode.Plus);
+            if(settings.minusZoom>0&&(NativeSceneInput.Down(KeyCode.Minus)||NativeSceneInput.Down(KeyCode.KeypadMinus)))Shortcut(KeyCode.Minus);
+            if(settings.keyAngles!=Vector2.zero){
+                int x=(NativeSceneInput.Down(KeyCode.LeftArrow)?1:0)-(NativeSceneInput.Down(KeyCode.RightArrow)?1:0);
+                int y=(NativeSceneInput.Down(KeyCode.UpArrow)?1:0)-(NativeSceneInput.Down(KeyCode.DownArrow)?1:0);
+                if(x!=0||y!=0){pendingAngles+=Vector2.Scale(new Vector2(x,y),settings.keyAngles)*Mathf.Rad2Deg;idleTime=0;}
+            }
+            if(!string.IsNullOrEmpty(settings.spaceButton)&&NativeSceneInput.Down(KeyCode.Space))SubmitShortcut();
+            Vector2 point=NativeSceneInput.Pointer();
+            float height=Mathf.Max(1,view.pixelHeight);
+            Vector2 a=Vector2.zero,b=Vector2.zero;
+            int fingers=ReadTouches(ref a,ref b);
+            Gestures(fingers,a,point);
+            if(navigation&&navigation.enabled){
+                Vector2 hit=fingers>0?a:point;
+                if((fingers==1&&previousTouchCount==0)||(fingers==0&&MouseDown(0))){
+                    tap=!OverUI(hit);origin=hit;
+                }
+                if(fingers>1||(fingers>0||previousTouchCount==0)&&(hit-origin).sqrMagnitude>25)tap=false;
+                if(tap&&fingers==0&&(previousTouchCount==1||!MouseHeld(0))){
+                    tap=false;
+                    if(previousTouchCount==1)hit=previousPointer;
+                    if(!OverUI(hit)){
+                        Vector2 uv;
+                        if(!viewport||!viewport.isActiveAndEnabled)uv=view.ScreenToViewportPoint(hit);
+                        else if(!viewport.TryPointer(hit,out uv))return;
+                        navigation.PickViewport(uv);
+                    }
+                }
+            }
+            if(fingers>0){
+                button=-1;Vector2 center=fingers==1?a:(a+b)*.5f;
+                float separation=fingers>1?Vector2.Distance(a,b):0;
+                if(previousTouchCount==0)ignoredTouch=OverUI(a);
+                if(!ignoredTouch && previousTouchCount==fingers){
+                    var d=center-previousPointer;d.y=-d.y;
+                    int mode=settings.touch[fingers==1?0:1];
+                    if(fingers==2 && settings.enableZoom && pinchDistance>.1f && separation>.1f){
+                        zoomScale*=Mathf.Pow(pinchDistance/separation,settings.zoomSpeed);zoomPoint=center;cursorZoom=true;
+                    }
+                    if(fingers==1 || mode==2 || mode==3)Drag(fingers==1?(mode==1?2:0):mode==2?2:0,d,height);
+                }
+                previousPointer=center;pinchDistance=separation;
+            }else{
+                bool modifier=Modifier();
+                if(button>=0&&!MouseHeld(button))button=-1;
+                if(button<0){
+                    for(int i=0;i<3;i++)if(MouseDown(i)&&!OverUI(point)){button=i;previousPointer=point;break;}
+                }
+                if(button>=0){
+                    var d=point-previousPointer;d.y=-d.y;if(!tap)Drag(settings.mouse[button],d,height,modifier);
+                }
+                var wheel=NativeSceneInput.Scroll();
+                if(wheel!=0&&!OverUI(point))Wheel(wheel,point);
+                previousPointer=point;
+                if(settings.keyPan && settings.keys!=null && settings.keys.Length==4){
+                    for(int i=0;i<4;i++)if(KeyDown(settings.keys[i])){
+                        var d=i==0?Vector2.right:i==1?Vector2.up:i==2?Vector2.left:Vector2.down;
+                        Drag(modifier?0:2,d*(modifier?1:settings.keyPanSpeed),height);
+                    }
+                }
+            }
+            previousTouchCount=fingers;Step(Time.deltaTime,button<0 && fingers==0);
+        }
+
+        static bool KeyDown(string name)
+        {
+            KeyCode key;
+            if(name=="ArrowLeft")key=KeyCode.LeftArrow;else if(name=="ArrowUp")key=KeyCode.UpArrow;
+            else if(name=="ArrowRight")key=KeyCode.RightArrow;else if(name=="ArrowDown")key=KeyCode.DownArrow;
+            else if(!Enum.TryParse(name!=null&&name.StartsWith("Key")?name.Substring(3):name,true,out key))return false;
+            return NativeSceneInput.Down(key);
+        }
+#if ENABLE_INPUT_SYSTEM && !ENABLE_LEGACY_INPUT_MANAGER
+        static UnityEngine.InputSystem.Controls.ButtonControl Button(int i){var m=Mouse.current;return m==null?null:i==0?m.leftButton:i==1?m.middleButton:m.rightButton;}
+        internal static bool MouseHeld(int i){var b=Button(i);return b!=null&&b.isPressed;}
+        internal static bool MouseDown(int i){var b=Button(i);return b!=null&&b.wasPressedThisFrame;}
+        static bool Modifier(){var k=Keyboard.current;return k!=null&&(k.shiftKey.isPressed||k.ctrlKey.isPressed||k.leftMetaKey.isPressed||k.rightMetaKey.isPressed);}
+        static int ReadTouches(ref Vector2 a,ref Vector2 b){var t=Touchscreen.current;if(t==null)return 0;int n=0;foreach(var f in t.touches)if(f.press.isPressed){if(n++==0)a=f.position.ReadValue();else{b=f.position.ReadValue();break;}}return n;}
+#else
+        internal static bool MouseHeld(int i){return Input.GetMouseButton(i==1?2:i==2?1:0);}
+        internal static bool MouseDown(int i){return Input.GetMouseButtonDown(i==1?2:i==2?1:0);}
+        static bool Modifier(){return Input.GetKey(KeyCode.LeftShift)||Input.GetKey(KeyCode.RightShift)||Input.GetKey(KeyCode.LeftControl)||Input.GetKey(KeyCode.RightControl)||Input.GetKey(KeyCode.LeftCommand)||Input.GetKey(KeyCode.RightCommand);}
+        static int ReadTouches(ref Vector2 a,ref Vector2 b){int n=Mathf.Min(Input.touchCount,2);if(n>0)a=Input.GetTouch(0).position;if(n>1)b=Input.GetTouch(1).position;return n;}
+#endif
+    }
+}

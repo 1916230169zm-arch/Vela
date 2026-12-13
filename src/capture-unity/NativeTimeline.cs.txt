@@ -1,0 +1,309 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.UIElements;
+#if UNITY_EDITOR
+using UnityEditor;
+#endif
+namespace __NAMESPACE__ {
+    [DefaultExecutionOrder(250)] public sealed class NativeTimeline : MonoBehaviour {
+        [Serializable] public class Frame { public float time,near,far,fov; public string world; public float[] p,q,bg,fog,ambient; public bool cut; public Transform root; }
+        [Serializable] public class VertexStream {
+            public string node,name;
+            public long offset;
+            public int count,channel;
+            public float[] times;
+            public MeshFilter filter;
+            public NativeVertexClip clip;
+            Vector3[] points;
+            Vector4[] uv;
+            float[] values;
+            float prev=-1;
+            public void Apply(float t) {
+                if(!filter||!filter.gameObject.activeInHierarchy||!clip||times==null||times.Length<2||t==prev)return;
+                int j=Array.BinarySearch(times,t);
+                if(j<0)j=Mathf.Max(0,~j-1);
+                int k=Mathf.Min(times.Length-1,j+1);
+                float u=times[k]-times[j]>.5f?0:Mathf.InverseLerp(times[j],times[k],t);
+                var mesh=filter.sharedMesh;
+                if(!mesh||clip.samples==null||clip.samples.LongLength!=12L*mesh.vertexCount*times.Length)return;
+                if(values==null){
+                    values=new float[clip.samples.Length/4];Buffer.BlockCopy(clip.samples,0,values,0,clip.samples.Length);
+                    if(channel==0)points=new Vector3[mesh.vertexCount];else uv=new Vector4[mesh.vertexCount];
+                }
+                int n=mesh.vertexCount,lo=j*n*3,hi=k*n*3;
+                for(int i=0;i<n;i++,lo+=3,hi+=3){
+                    var p=Vector3.LerpUnclamped(new Vector3(values[lo],values[lo+1],values[lo+2]),
+                        new Vector3(values[hi],values[hi+1],values[hi+2]),u);
+                    if(channel==0){p.z=-p.z;points[i]=p;}else uv[i]=p;
+                }
+                if(channel==0){mesh.vertices=points;mesh.RecalculateBounds();}
+                else mesh.SetUVs(channel,uv);
+                prev=t;
+            }
+        }
+        [Serializable] public class DrawStream {
+            public string node;
+            public MeshFilter filter;
+            public float[] times;
+            public int[] starts,counts;
+            int previous=-1;
+            int[] sourceIndices,adjusted;
+            MeshTopology topology;
+            public void Apply(float t){
+                if(!filter||!filter.gameObject.activeInHierarchy||times==null||times.Length==0||
+                   starts?.Length!=times.Length||counts?.Length!=times.Length)return;
+                int i=Array.BinarySearch(times,t);
+                if(i<0)i=Mathf.Max(0,~i-1);
+                if(i==previous)return;
+                var mesh=filter.sharedMesh;
+                if(!mesh||mesh.subMeshCount!=1)return;
+                if(sourceIndices==null){
+                    sourceIndices=mesh.GetIndices(0);topology=mesh.GetTopology(0);
+                }
+                int start=Mathf.Clamp(starts[i],0,sourceIndices.Length);
+                int n=Mathf.Clamp(counts[i],0,sourceIndices.Length-start);
+                if(topology==MeshTopology.Triangles)n-=n%3;
+                if(topology==MeshTopology.Lines)n-=n%2;
+                if(topology==MeshTopology.LineStrip&&n<2)n=0;
+                if(topology==MeshTopology.Triangles&&start%3!=0){
+                    // Restore source winding before reversing each triangle
+                    // relative to the new, potentially unaligned offset.
+                    if(adjusted==null)adjusted=new int[sourceIndices.Length];
+                    for(int j=0;j<n;j++){
+                        int src=start+j+(j%3==1?1:j%3==2?-1:0);
+                        adjusted[j]=sourceIndices[src+(src%3==1?1:src%3==2?-1:0)];
+                    }
+                    mesh.SetIndices(adjusted,0,n,topology,0,false);
+                }else mesh.SetIndices(sourceIndices,start,n,topology,0,false);
+                previous=i;
+            }
+        }
+        [Serializable] public class Sample { public float time; public float[] v; }
+        [Serializable] public class Track { public string node,world; public Transform target,root; public Sample[] keys; }
+        [Serializable] public class Parameter { public string node,property; public Renderer target;public float[] times,values;public bool opacity,visibility; }
+        [Serializable] public class Marker { public string id,title,caption,texture; public float time; public Texture2D image; }
+        [Serializable] public class Shortcut { public string code,action; public float delta; public KeyCode key; }
+        [Serializable] public class Data {
+            public float duration;public string[] worlds,controls;
+            public string slider,clock,overlay,menu,panel,label,toggle,fullscreen;
+            public Marker[] cues,chapters;
+            public Shortcut[] shortcuts;
+            public Frame[] shots;
+            public Track[] tracks;
+            public Parameter[] uniforms;
+            public VertexStream[] deformation;
+            public DrawStream[] draws;
+        }
+        public Data source;
+        public Camera eye;
+        public NativeInteractionUI ui;
+        public bool playing=true;
+        [Min(0)] public float speed=1;
+        public float seconds;
+        public Transform[] roots;
+        Slider slider;
+        VisualElement captions,popup,bar;
+        Label clock,title;
+        VisualElement[] icons;
+        bool open;
+        int second=-1,chapter=-2,currentCue=-2;
+        Transform active;
+        float touched;
+        Vector2 lastPointer;
+        MaterialPropertyBlock block;
+        readonly Dictionary<MeshFilter,Mesh> original=new Dictionary<MeshFilter,Mesh>();
+        readonly List<Mesh> dynamicMeshes=new List<Mesh>();
+        Frame atmosphere;
+        static int Find(int count,Func<int,float> time,float t){
+            int lo=0,hi=count;
+            while(lo<hi){int m=(lo+hi)/2;if(time(m)<=t)lo=m+1;else hi=m;}
+            return lo-1;
+        }
+        static int At(Sample[] keys,float t){
+            int lo=0,hi=keys.Length;
+            while(lo<hi){int m=(lo+hi)/2;if(keys[m].time<=t)lo=m+1;else hi=m;}
+            return lo-1;
+        }
+        static Vector3 V(float[] a,int n=0){return new Vector3(a[n],a[n+1],-a[n+2]);}
+        static Quaternion Q(float[] a,int n=0){return new Quaternion(-a[n],-a[n+1],a[n+2],a[n+3]);}
+        static Vector3 S(float[] a){return new Vector3(a[7],a[8],a[9]);}
+        static void Set(VisualElement el,bool show){if(el!=null)el.style.display=show?DisplayStyle.Flex:DisplayStyle.None;}
+        VisualElement Get(string id){
+            if(string.IsNullOrEmpty(id))return null;
+            var b=Array.Find(ui.bindings,e=>e.id==id);
+            return b==null?null:ui.Document.rootVisualElement.Q<VisualElement>(b.elementName);
+        }
+        void OnEnable(){NativeInteractionUI.ControlInvoked+=Click;NativeInteractionUI.NumericInvoked+=Move;}
+        void OnDisable(){NativeInteractionUI.ControlInvoked-=Click;NativeInteractionUI.NumericInvoked-=Move;}
+        void Prepare(MeshFilter filter){
+            if(!filter||!filter.sharedMesh||original.ContainsKey(filter))return;
+            original.Add(filter,filter.sharedMesh);
+            var instance=Instantiate(filter.sharedMesh);instance.MarkDynamic();
+            filter.sharedMesh=instance;dynamicMeshes.Add(instance);
+        }
+        void Start(){
+            foreach(var d in source.deformation??Array.Empty<VertexStream>())if(d.clip)Prepare(d.filter);
+            foreach(var d in source.draws??Array.Empty<DrawStream>())Prepare(d.filter);
+            slider=Get(source.slider) as Slider;bar=slider?.parent;
+            captions=Get(source.overlay);popup=Get(source.panel);title=Get(source.label) as Label;clock=Get(source.clock) as Label;
+            var toggle=Get(source.toggle);
+            if(toggle!=null&&toggle.childCount==2)icons=new[]{toggle[0],toggle[1]};
+            touched=Time.unscaledTime;
+            if(bar!=null)bar.style.opacity=1;
+            Menu(false);Seek(seconds);UpdateIcons();
+        }
+        void OnDestroy(){
+            foreach(var p in original)if(p.Key&&dynamicMeshes.Contains(p.Key.sharedMesh))p.Key.sharedMesh=p.Value;
+            foreach(var mesh in dynamicMeshes)if(mesh)Destroy(mesh);
+        }
+        static bool Same(float[] a,float[] b){
+            if(a==b)return true;
+            if(a==null||b==null||a.Length!=b.Length)return false;
+            for(int i=0;i<a.Length;i++)if(a[i]!=b[i])return false;
+            return true;
+        }
+        public static void EnvironmentAt(Frame frame,Frame prior=null){
+            var f=frame.fog;
+            if(f!=null&&!Same(f,prior?.fog)){
+                RenderSettings.fog=f.Length==6;
+                if(f.Length==6){
+                    RenderSettings.fogColor=new Color(f[0],f[1],f[2]).gamma;
+                    RenderSettings.fogMode=f[3]>0?FogMode.ExponentialSquared:FogMode.Linear;
+                    RenderSettings.fogDensity=f[3];RenderSettings.fogStartDistance=f[4];RenderSettings.fogEndDistance=f[5];
+                }
+            }
+            var v=frame.ambient;
+            if(v?.Length==9&&!Same(v,prior?.ambient)){
+                RenderSettings.ambientSkyColor=new Color(v[0],v[1],v[2]).gamma;
+                RenderSettings.ambientGroundColor=new Color(v[3],v[4],v[5]).gamma;
+                RenderSettings.ambientEquatorColor=new Color(v[6],v[7],v[8]).gamma;
+            }
+        }
+        void UpdateIcons(){if(icons!=null){Set(icons[0],playing);Set(icons[1],!playing);}}
+        void Menu(bool value){open=value;Set(popup,open);touched=Time.unscaledTime;}
+        public void Toggle(){
+            if(!playing&&seconds>=source.duration)Seek(0);
+            playing=!playing;touched=Time.unscaledTime;UpdateIcons();
+        }
+        void Click(NativeInteractionUI sender,string id){
+            if(sender!=ui)return;
+            touched=Time.unscaledTime;
+            if(id==source.menu)Menu(!open);
+            else if(id==source.fullscreen)Screen.fullScreen=!Screen.fullScreen;
+            else if(source.controls!=null&&Array.IndexOf(source.controls,id)>=0){if(open&&id!=source.toggle)Menu(false);else Toggle();}
+            else foreach(var c in source.chapters)if(id==c.id){Menu(false);Seek(c.time);break;}
+        }
+        void Move(NativeInteractionUI sender,string id,string ev,float value){
+            if(sender==ui&&id==source.slider){touched=Time.unscaledTime;Seek(value);}
+        }
+        void Update(){
+            var mouse=NativeSceneInput.Pointer();
+            if(mouse!=lastPointer){touched=Time.unscaledTime;lastPointer=mouse;}
+            foreach(var k in source.shortcuts)if(k.key!=KeyCode.None&&NativeSceneInput.Down(k.key)){
+                if(k.action=="toggle")Toggle();
+                if(k.action=="menu")Menu(!open);
+                if(k.action=="skip")Seek(seconds+k.delta);
+                if(k.action=="first")Seek(0);
+                if(k.action=="last")Seek(source.duration);
+                touched=Time.unscaledTime;
+            }
+            if(open&&NativeSceneInput.Down(KeyCode.Escape))Menu(false);
+            if(bar!=null)bar.style.opacity=playing&&!open&&!bar.worldBound.Contains(RuntimePanelUtils.ScreenToPanel(bar.panel,new Vector2(mouse.x,Screen.height-mouse.y)))?
+                Mathf.Clamp01(1-(Time.unscaledTime-touched-2.2f)*4):1;
+            if(playing&&!(slider!=null&&slider.panel!=null&&slider.panel.GetCapturingElement(PointerId.mousePointerId) is VisualElement grabbed&&(grabbed==slider||slider.Contains(grabbed))))
+                Seek(seconds+Time.deltaTime*speed);
+        }
+        public void Seek(float t){
+            seconds=t=Mathf.Clamp(t,0,source.duration);
+            if(t>=source.duration){playing=false;UpdateIcons();}
+            var frames=source.shots;
+            int i=Mathf.Max(0,Find(frames.Length,k=>frames[k].time,t));
+            var a=frames[i];var b=frames[Mathf.Min(i+1,frames.Length-1)];
+            float f=b.cut?0:Mathf.InverseLerp(a.time,b.time,t);
+            if(a.root!=active){
+                active=a.root;
+                foreach(var r in roots)if(r)r.gameObject.SetActive(r==active);
+            }
+            eye.transform.SetPositionAndRotation(Vector3.Lerp(V(a.p),V(b.p),f),Quaternion.Slerp(Q(a.q),Q(b.q),f));
+            eye.fieldOfView=Mathf.Lerp(a.fov,b.fov,f);
+            eye.nearClipPlane=a.near;eye.farClipPlane=a.far;
+            EnvironmentAt(a,atmosphere);atmosphere=a;
+            if(a.bg?.Length==3)NativePipeline.SetBackground(eye,new Color(a.bg[0],a.bg[1],a.bg[2]).gamma);
+            foreach(var tr in source.tracks){
+                if(tr.root!=active||!tr.target||tr.keys.Length==0)continue;
+                int j=At(tr.keys,t);var o=tr.target;
+                bool visible=j>=0&&tr.keys[j].v[10]>.5f;
+                if(o.gameObject.activeSelf!=visible)o.gameObject.SetActive(visible);
+                if(j<0)continue;
+                var ka=tr.keys[j];var kb=tr.keys[Mathf.Min(j+1,tr.keys.Length-1)];
+                float u=b.cut&&kb.time>=b.time?0:Mathf.InverseLerp(ka.time,kb.time,t);
+                o.SetLocalPositionAndRotation(Vector3.Lerp(V(ka.v),V(kb.v),u),Quaternion.Slerp(Q(ka.v,3),Q(kb.v,3),u));
+                o.localScale=Vector3.Lerp(S(ka.v),S(kb.v),u);
+            }
+            if(Application.isPlaying&&dynamicMeshes.Count>0){
+                foreach(var stream in source.deformation??Array.Empty<VertexStream>())stream.Apply(t);
+                foreach(var stream in source.draws??Array.Empty<DrawStream>())stream.Apply(t);
+            }
+            foreach(var u in source.uniforms??Array.Empty<Parameter>()){
+                if(!u.target||!u.target.gameObject.activeInHierarchy||u.times.Length==0)continue;
+                int j=Array.BinarySearch(u.times,t);if(j<0)j=Mathf.Max(0,~j-1);
+                int k=Mathf.Min(j+1,u.times.Length-1);
+                float mix=b.cut||u.times[k]-u.times[j]>.5f?0:Mathf.InverseLerp(u.times[j],u.times[k],t);
+                if(u.visibility){u.target.forceRenderingOff=u.values[j]<.5f;continue;}
+                if(block==null)block=new MaterialPropertyBlock();
+                float value=Mathf.Lerp(u.values[j],u.values[k],mix);
+                u.target.GetPropertyBlock(block);
+                if(u.opacity){
+                    var mat=u.target.sharedMaterial;
+                    if(!mat||!mat.HasProperty("_Tint"))continue;
+                    var tint=block.HasVector("_Tint")?block.GetVector("_Tint"):mat.GetVector("_Tint");
+                    tint.w=value;block.SetVector("_Tint",tint);
+                }else block.SetFloat(u.property,value);
+                u.target.SetPropertyBlock(block);
+            }
+            if(slider!=null)slider.SetValueWithoutNotify(t);
+            if(second!=(int)t){second=(int)t;if(clock!=null)clock.text=second/60+":"+(second%60).ToString("00");}
+            int section=Find(source.chapters.Length,k=>source.chapters[k].time,t);
+            if(section!=chapter){chapter=section;if(title!=null&&chapter>=0)title.text=source.chapters[chapter].title;}
+            int pos=Find(source.cues.Length,k=>source.cues[k].time,t);
+            if(captions!=null&&pos!=currentCue){
+                currentCue=pos;
+                captions.style.backgroundImage=pos>=0&&source.cues[pos].image?new StyleBackground(source.cues[pos].image):new StyleBackground(StyleKeyword.None);
+            }
+        }
+#if UNITY_EDITOR
+        public static void Install(Data data,Dictionary<string,Transform> nodes,Camera cam,NativeInteractionUI controls,string folder){
+            if(data?.shots==null||data.shots.Length<2||data.duration<=0||string.IsNullOrEmpty(data.slider))return;
+            var timeline=cam.gameObject.AddComponent<NativeTimeline>();timeline.source=data;timeline.eye=cam;timeline.ui=controls;
+            EnvironmentAt(data.shots[0]);
+            timeline.roots=Array.ConvertAll(data.worlds,id=>nodes[id]);
+            foreach(var frame in data.shots)frame.root=nodes[frame.world];
+            foreach(var tr in data.tracks){tr.target=nodes[tr.node];tr.root=nodes[tr.world];}
+            foreach(var d in data.draws??Array.Empty<DrawStream>()){
+                var target=nodes[d.node];
+                if(!target.TryGetComponent<MeshFilter>(out var filter)||!filter.sharedMesh||filter.sharedMesh.subMeshCount!=1)continue;
+                if(filter.sharedMesh.GetTopology(0)==MeshTopology.Triangles&&d.counts!=null&&
+                   Array.Exists(d.counts,v=>v%3!=0))continue;
+                d.filter=filter;
+            }
+            foreach(var u in data.uniforms??Array.Empty<Parameter>()){
+                var target=nodes[u.node];u.target=target.GetComponent<Renderer>();
+                if(!u.target&&target.childCount==1&&target.GetChild(0).TryGetComponent<NativeSprite>(out var sprite))
+                    u.target=sprite.GetComponent<Renderer>();
+            }
+            foreach(var k in data.shortcuts){
+                string name=k.code.StartsWith("Key")?k.code.Substring(3):k.code.StartsWith("Arrow")?k.code.Substring(5)+"Arrow":k.code;
+                Enum.TryParse(name,true,out k.key);
+            }
+            foreach(var cue in data.cues){
+                if(string.IsNullOrEmpty(cue.texture)||!cue.texture.StartsWith("textures/ui-")||cue.texture.Contains(".."))continue;
+                var path=folder+"/"+cue.texture;
+                var imp=AssetImporter.GetAtPath(path) as TextureImporter;
+                if(imp){imp.mipmapEnabled=false;imp.textureCompression=TextureImporterCompression.Uncompressed;imp.npotScale=TextureImporterNPOTScale.None;imp.SaveAndReimport();}
+                cue.image=AssetDatabase.LoadAssetAtPath<Texture2D>(path);
+            }
+        }
+#endif
+    }
+}

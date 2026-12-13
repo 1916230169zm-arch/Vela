@@ -1,0 +1,111 @@
+using UnityEngine;
+using UnityEngine.UIElements;
+
+namespace __NAMESPACE__
+{
+    [DisallowMultipleComponent,RequireComponent(typeof(Camera))]
+    public class NativeViewportController : MonoBehaviour
+    {
+        public NativeInteractionUI sourceUI;
+        public Color pageBackground=Color.white;
+        [Range(.1f,2f)] public float renderScale=1;
+        Camera view,backdrop;
+        VisualElement canvas;
+        Image image;
+        RenderTexture frame,previousTarget;
+
+        void OnEnable()
+        {
+            if(!Application.isPlaying)return;
+            view=GetComponent<Camera>();
+            previousTarget=view.targetTexture;
+            // Keep the scene off the screen while the UIDocument is laying out its first frame.
+            Resize(1,1);
+            var clear=new GameObject("Page background");
+            clear.hideFlags=HideFlags.DontSave;
+            clear.transform.SetParent(transform,false);
+            backdrop=clear.AddComponent<Camera>();
+            backdrop.depth=view.depth-1;
+            backdrop.targetDisplay=view.targetDisplay;
+            backdrop.cullingMask=0;
+            backdrop.clearFlags=CameraClearFlags.SolidColor;
+            backdrop.backgroundColor=pageBackground;
+            backdrop.useOcclusionCulling=false;
+            backdrop.allowHDR=false;
+            backdrop.allowMSAA=false;
+            NativePipeline.SetupCamera(backdrop);
+        }
+
+        void LateUpdate()
+        {
+            if(canvas==null || canvas.panel==null){
+                canvas=sourceUI?sourceUI.MainCanvas:null;
+                if(canvas==null || canvas.panel==null)return;
+                if(image!=null)image.RemoveFromHierarchy();
+                image=new Image{name="native-camera-output",pickingMode=PickingMode.Ignore,scaleMode=ScaleMode.StretchToFill,image=frame};
+                image.style.position=Position.Absolute;
+                image.style.left=image.style.top=image.style.right=image.style.bottom=0;
+                canvas.hierarchy.Insert(0,image);
+            }
+            Rect box=canvas.worldBound;
+            Rect page=canvas.panel.visualTree.worldBound;
+            if(!(box.width>0 && box.height>0 && page.width>0 && page.height>0))return;
+            int limit=Mathf.Max(1,SystemInfo.maxTextureSize);
+            var settings=sourceUI.Document.panelSettings;
+            var target=settings?settings.targetTexture:null;
+            float pixelWidth=target?target.width:Screen.width;
+            float pixelHeight=target?target.height:Screen.height;
+            float width=box.width*pixelWidth/page.width*renderScale, height=box.height*pixelHeight/page.height*renderScale;
+            float scale=Mathf.Min(1,limit/Mathf.Max(width,height));
+            Resize(Mathf.Max(1,Mathf.RoundToInt(width*scale)),Mathf.Max(1,Mathf.RoundToInt(height*scale)));
+        }
+
+        void Resize(int width,int height)
+        {
+            if(frame && frame.width==width && frame.height==height)return;
+            var next=new RenderTexture(width,height,24,RenderTextureFormat.ARGB32){
+                name="Three.js viewport",hideFlags=HideFlags.DontSave,
+                filterMode=FilterMode.Bilinear,wrapMode=TextureWrapMode.Clamp
+            };
+            next.Create();
+            var old=frame;
+            frame=next;
+            view.targetTexture=next;
+            view.aspect=(float)width/height;
+            if(image!=null)image.image=next;
+            Release(old);
+        }
+
+        public bool TryPointer(Vector2 screenPoint,out Vector2 uv)
+        {
+            uv=Vector2.zero;
+            if(canvas==null || canvas.panel==null)return false;
+            var point=RuntimePanelUtils.ScreenToPanel(canvas.panel,new Vector2(screenPoint.x,Screen.height-screenPoint.y));
+            var rect=canvas.contentRect;
+            var local=canvas.WorldToLocal(point);
+            if(rect.width<=0 || rect.height<=0 || !rect.Contains(local))return false;
+            for(var el=canvas;el!=null;el=el.parent){
+                var style=el.resolvedStyle;
+                if(style.display==DisplayStyle.None || style.visibility!=Visibility.Visible ||
+                    ((el is ScrollView || el.style.overflow.value==Overflow.Hidden) && !el.worldBound.Contains(point)))return false;
+            }
+            uv=new Vector2((local.x-rect.x)/rect.width,1-(local.y-rect.y)/rect.height);
+            return true;
+        }
+
+        void OnDisable()
+        {
+            if(image!=null){image.RemoveFromHierarchy();image=null;}
+            if(view && view.targetTexture==frame){view.targetTexture=previousTarget;view.ResetAspect();}
+            if(backdrop){backdrop.enabled=false;Destroy(backdrop.gameObject);}
+            Release(frame);
+            canvas=null;frame=null;backdrop=null;
+        }
+
+        static void Release(RenderTexture target)
+        {
+            if(!target)return;
+            target.Release();Destroy(target);
+        }
+    }
+}

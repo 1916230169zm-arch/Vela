@@ -1,0 +1,112 @@
+using UnityEngine;
+using UnityEngine.UIElements;
+
+namespace __NAMESPACE__ {
+    public sealed partial class NativeRestartCamera {
+        [System.Serializable] public class ExpandedControl {
+            public string key;
+            public float x,y,w,h,font;
+            [System.NonSerialized] internal VisualElement target;
+            [System.NonSerialized] internal StyleLength left,top,width,height,fontSize;
+        }
+        public bool expanded {get; private set;}
+        VisualElement originalParent,expandedBox;
+        int originalIndex;
+        StyleLength originalX,originalY,originalWidth,originalHeight;
+        StyleFloat topBorder,bottomBorder,leftBorder,rightBorder;
+
+        // UI Toolkit may expose StyleKeyword.Null for declarations authored
+        // directly in UXML. Clearing an override then loses their resolved
+        // layout. Save the live parent-relative bounds before reparenting.
+        static StyleLength Placement(StyleLength style,float value,float extent){
+            if(style.keyword==StyleKeyword.Undefined||extent<=0||float.IsNaN(value)||float.IsInfinity(value))return style;
+            return Length.Percent(100f*value/extent);
+        }
+        void SetExpandedControls(bool on){
+            foreach(var item in profile.fullControls??System.Array.Empty<ExpandedControl>()){
+                if(on){
+                    var target=ui.FindControl(item.key);
+                    if(target==null||target==expandedBox||!expandedBox.Contains(target)||item.w<=0||item.h<=0)continue;
+                    if(grid!=null&&!running&&!ended&&!(target.layout.width>0&&target.layout.height>0))continue;
+                    var style=target.style;
+                    item.target=target;
+                    var layout=target.layout;
+                    var parent=target.parent;
+                    var r=parent.resolvedStyle;
+                    float w=parent.layout.width-r.borderLeftWidth-r.borderRightWidth;
+                    float h=parent.layout.height-r.borderTopWidth-r.borderBottomWidth;
+                    item.left=Placement(style.left,layout.x-r.borderLeftWidth,w);
+                    item.top=Placement(style.top,layout.y-r.borderTopWidth,h);
+                    item.width=Placement(style.width,layout.width,w);
+                    item.height=Placement(style.height,layout.height,h);
+                    item.fontSize=style.fontSize;
+                    style.left=Length.Percent(item.x*100);style.top=Length.Percent(item.y*100);
+                    style.width=Length.Percent(item.w*100);style.height=Length.Percent(item.h*100);
+                    if(item.font>0)style.fontSize=item.font;
+                }else if(item.target!=null){
+                    var style=item.target.style;
+                    style.left=item.left;style.top=item.top;
+                    style.width=item.width;style.height=item.height;
+                    if(item.font>0)style.fontSize=item.fontSize;
+                    item.target=null;
+                }
+            }
+        }
+        void UpdateExpandButton(){
+            if(!ui||string.IsNullOrEmpty(profile?.expandKey)||!(ui.FindControl(profile.expandKey) is Button button))return;
+            button.tooltip=expanded?profile.exitLabel:profile.expandLabel;
+            if(!profile.iconOnly||button.Q("native-expand-icon")!=null)return;
+            button.text="";
+            var icon=new VisualElement{name="native-expand-icon",pickingMode=PickingMode.Ignore};
+            var s=icon.style;
+            s.position=Position.Absolute;
+            s.left=s.top=s.right=s.bottom=Length.Percent(24);
+            for(int i=0;i<4;i++){
+                var edge=new VisualElement{pickingMode=PickingMode.Ignore};
+                var t=edge.style;
+                t.position=Position.Absolute;t.width=t.height=Length.Percent(38);
+                t.borderLeftColor=t.borderRightColor=t.borderTopColor=t.borderBottomColor=button.resolvedStyle.color;
+                if((i&1)==0){t.left=0;t.borderLeftWidth=1.6f;}else{t.right=0;t.borderRightWidth=1.6f;}
+                if(i<2){t.top=0;t.borderTopWidth=1.6f;}else{t.bottom=0;t.borderBottomWidth=1.6f;}
+                icon.Add(edge);
+            }
+            button.Add(icon);
+        }
+        // Enlarge just the native viewport and its HUD, including in a
+        // windowed player. Keep the user's display mode and desktop intact.
+        public void ToggleViewport(){
+            bool resizeGrid=false;
+            if(!expanded){
+                if(!ui||string.IsNullOrEmpty(profile.viewportKey)||!ui.Document)return;
+                var root=ui.Document.rootVisualElement;
+                var box=ui.FindControl(profile.viewportKey);
+                if(box?.parent==null||root==null||box==root||!root.Contains(box))return;
+                resizeGrid=PrepareGridResize();
+                expandedBox=box;originalParent=box.parent;originalIndex=originalParent.IndexOf(box);
+                var s=box.style;
+                originalX=s.left;originalY=s.top;originalWidth=s.width;originalHeight=s.height;
+                if(grid!=null){
+                    var bounds=ReadGridRect(box);
+                    originalX=bounds[0];originalY=bounds[1];originalWidth=bounds[2];originalHeight=bounds[3];
+                }
+                topBorder=s.borderTopWidth;bottomBorder=s.borderBottomWidth;leftBorder=s.borderLeftWidth;rightBorder=s.borderRightWidth;
+                SetExpandedControls(true);
+                root.Add(box);
+                s.left=s.top=0;s.width=s.height=Length.Percent(100);
+                s.borderLeftWidth=s.borderRightWidth=s.borderTopWidth=s.borderBottomWidth=0;
+                expanded=true;
+            }else{
+                resizeGrid=PrepareGridResize();
+                SetExpandedControls(false);
+                originalParent.Insert(Mathf.Clamp(originalIndex,0,originalParent.childCount),expandedBox);
+                var s=expandedBox.style;
+                s.left=originalX;s.top=originalY;s.width=originalWidth;s.height=originalHeight;
+                s.borderLeftWidth=leftBorder;s.borderRightWidth=rightBorder;s.borderTopWidth=topBorder;s.borderBottomWidth=bottomBorder;
+                expanded=false;expandedBox=originalParent=null;
+            }
+            if(resizeGrid)GridControls();
+            if(HasRules&&running){previousFlex=null;LayoutRuleFields();}
+            UpdateExpandButton();
+        }
+    }
+}

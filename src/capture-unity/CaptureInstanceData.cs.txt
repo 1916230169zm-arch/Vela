@@ -1,0 +1,11 @@
+using UnityEngine;
+namespace __NAMESPACE__
+{
+    [PreferBinarySerialization]
+    public class CaptureInstanceData : ScriptableObject
+    {
+        public byte[] matrices, colors, variants;
+        [HideInInspector] public byte[] animationMatrices;
+        [HideInInspector] public byte[] pivotOffsets;
+    }
+}

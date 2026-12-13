@@ -1,0 +1,308 @@
+using System;
+using UnityEngine;
+using UnityEngine.UIElements;
+
+namespace __NAMESPACE__
+{
+    [DefaultExecutionOrder(100)]
+    public sealed class NativeLightCycle : MonoBehaviour
+    {
+        [Serializable] public class Shadow {public float[] projection;public int width,height;public float bias,normalBias;}
+        [Serializable] public class Parameter {
+            public string node,property;public float[] values,plane;public float scale;
+            public Renderer target;public CaptureInstances batch;
+            public NativePlanarReflection mirror;
+        }
+        [Serializable] public class Marker {public string target,text,icon;public Texture2D image;public float phase;}
+        [Serializable] public class Alternate {
+            public string control;
+            public int offset;
+            public Track[] tracks;
+            public Parameter[] uniforms;
+            public float[] fog,background;
+            public Marker[] markers;
+        }
+        [Serializable] public class Track {
+            public string node,type;
+            public float[] values;
+            public float decay,range;
+            public Shadow shadow;
+            public NativeShadowMap depth;
+            [NonSerialized] public float conversion;
+            public Light target;
+            public bool overridePosition;
+            public float At(int index,int i,float weight){
+                int j=13*index+i;
+                return Mathf.Lerp(values[j],values[j+13],weight);
+            }
+        }
+        [Serializable] public class Cycle {
+            public string label,control;
+            public float start,duration;
+            public Track[] tracks;
+            public Parameter[] uniforms;
+            public float[] fog,background;
+            public Marker[] markers;
+            public Alternate alternate;
+        }
+        public Cycle cycle;
+        // Point emitters share the forward pass with the animated spot lights.
+        // The light components remain editable and carry their live power/colour.
+        public Track[] pointEmitters;
+        public Track[] spotEmitters;
+        public bool paused,overrideLighting;
+        public float speed=1,seconds;
+        public NativeInteractionUI ui;
+        public Camera eye;
+        public bool alternate;
+        int markerMinute=-1;
+        bool wasAlternate;
+        readonly System.Collections.Generic.HashSet<string> fields=new System.Collections.Generic.HashSet<string>();
+        int lastMinute=-1;
+        TextElement display;
+        const string Prefix="_LocalLights___IMPORT_ID__";
+        const int LocalLimit=32;
+        readonly Vector4[] positions=new Vector4[LocalLimit],directions=new Vector4[LocalLimit],colors=new Vector4[LocalLimit],options=new Vector4[LocalLimit];
+        readonly System.Collections.Generic.List<Track> local=new System.Collections.Generic.List<Track>(LocalLimit);
+        readonly Matrix4x4[] matrices=new Matrix4x4[2];
+        readonly Vector4[] filters=new Vector4[2];
+        readonly System.Collections.Generic.Dictionary<Light,int> masks=new System.Collections.Generic.Dictionary<Light,int>();
+        MaterialPropertyBlock block;
+#if UNITY_EDITOR
+        // Spot lights in an initially hidden branch need the same cone,
+        // inverse-power attenuation and projection as a sampled day cycle.
+        // Read live Light values so native animation and input still own them.
+        public void InstallSpots(System.Collections.Generic.List<Track> candidates,
+            System.Collections.Generic.Dictionary<string,Transform> nodes,string source){
+            var linked=cycle?.tracks??Array.Empty<Track>();
+            int used=0,shadows=0;
+            foreach(var track in linked)if(track.target&&track.target.type==LightType.Spot){
+                used++;if(track.depth)shadows++;
+            }
+            var accepted=new System.Collections.Generic.List<Track>();
+            var package=source.Split(new[]{"/Scenes/","/Capture"},StringSplitOptions.None)[0];
+            var shader=UnityEditor.AssetDatabase.LoadAssetAtPath<Shader>(package+"/NativeShadow.shader");
+            foreach(var spot in candidates){
+                if(used>=12||Array.Exists(linked,t=>t.target==spot.target))continue;
+                if(spot.shadow!=null){
+                    if(!shader||shadows>=2||spot.target.GetComponent<NativeShadowMap>())continue;
+                    var casters=new System.Collections.Generic.List<Renderer>();
+                    var batches=new System.Collections.Generic.List<CaptureInstances>();
+                    foreach(var t in nodes.Values){
+                        if(t.TryGetComponent(out Renderer r)&&r.shadowCastingMode!=UnityEngine.Rendering.ShadowCastingMode.Off)casters.Add(r);
+                        if(t.TryGetComponent(out CaptureInstances batch)&&batch.castShadow)batches.Add(batch);
+                    }
+                    var depth=spot.target.gameObject.AddComponent<NativeShadowMap>();
+                    depth.depthShader=shader;depth.source=spot.target;depth.forLocalLight=true;
+                    depth.cacheDirectional=true;
+                    depth.casters=casters.ToArray();depth.instances=batches.ToArray();
+                    depth.width=Mathf.Clamp(spot.shadow.width,32,2048);depth.height=Mathf.Clamp(spot.shadow.height,32,2048);
+                    for(int j=0;j<16;j++)depth.projection[j]=spot.shadow.projection[j];
+                    spot.depth=depth;shadows++;
+                }
+                accepted.Add(spot);used++;
+            }
+            spotEmitters=accepted.ToArray();
+        }
+        public void SetupShadows(System.Collections.Generic.Dictionary<string,Transform> nodes,string source){
+            void Icons(Marker[] list){
+                foreach(var m in list??Array.Empty<Marker>()){
+                    if(!string.IsNullOrEmpty(m.icon)&&m.icon.StartsWith("textures/")&&!m.icon.Contains(".."))
+                        m.image=UnityEditor.AssetDatabase.LoadAssetAtPath<Texture2D>(source+"/"+m.icon);
+                }
+            }
+            Icons(cycle.markers);
+            var alt=cycle.alternate;
+            if(alt?.tracks?.Length>0){
+                Icons(alt.markers);
+                foreach(var t in alt.tracks){
+                    var original=Array.Find(cycle.tracks,k=>k.node==t.node);
+                    if(original==null)continue;
+                    t.type=original.type;t.decay=original.decay;t.target=original.target;t.overridePosition=original.overridePosition;
+                }
+                foreach(var u in alt.uniforms??Array.Empty<Parameter>())if(nodes.TryGetValue(u.node,out var elem)){
+                    u.target=elem.GetComponent<Renderer>();
+                    if(u.property=="_Emission")u.batch=elem.GetComponent<CaptureInstances>();
+                    if(u.plane?.Length==4&&u.target&&u.target.sharedMaterial&&u.target.sharedMaterial.HasProperty("_LiveGloss")
+                        &&!elem.GetComponent<NativePlanarReflection>()){
+                        u.mirror=elem.gameObject.AddComponent<NativePlanarReflection>();
+                        u.mirror.enabled=false;u.mirror.glossOnly=true;
+                        u.mirror.localPlane=new Vector4(u.plane[0],u.plane[1],u.plane[2],u.plane[3]);
+                        u.mirror.resolution=Mathf.Clamp(u.scale,.1f,1);
+                    }
+                }
+            }
+            var package=source.Split(new[]{"/Scenes/","/Capture"},StringSplitOptions.None)[0];
+            var shader=UnityEditor.AssetDatabase.LoadAssetAtPath<Shader>(package+"/NativeShadow.shader");
+            if(!shader)return;
+            var casters=new System.Collections.Generic.List<Renderer>();
+            var instances=new System.Collections.Generic.List<CaptureInstances>();
+            foreach(var t in nodes.Values){
+                if(t.TryGetComponent(out Renderer r))casters.Add(r);
+                if(t.TryGetComponent(out CaptureInstances inst))instances.Add(inst);
+            }
+            int count=0;
+            foreach(var item in cycle.tracks){
+                var light=item.target;var sh=item.shadow;
+                if(!light||light.type!=LightType.Spot||sh?.projection?.Length!=16||light.shadows==LightShadows.None||count>=2)continue;
+                var depth=light.GetComponent<NativeShadowMap>()??light.gameObject.AddComponent<NativeShadowMap>();
+                depth.depthShader=shader;depth.source=light;depth.forLocalLight=true;
+                depth.casters=casters.ToArray();depth.instances=instances.ToArray();
+                depth.width=Mathf.Clamp(sh.width,32,2048);depth.height=Mathf.Clamp(sh.height,32,2048);
+                for(int j=0;j<16;j++)depth.projection[j]=sh.projection[j];
+                item.depth=depth;count++;
+            }
+        }
+#endif
+        void OnEnable(){
+            NativeInteractionUI.ControlInvoked+=Pressed;
+            if(NativePipeline.Asset)return;
+            // Built-in forward instancing may treat excess spots as omnidirectional
+            // vertex lights. Supply their cones to the native material instead.
+            void AddSpot(Track t){
+                var light=t.target;
+                if(!light||light.type!=LightType.Spot||masks.Count>=12||masks.ContainsKey(light))return;
+                masks[light]=light.cullingMask;light.cullingMask=0;
+                t.conversion=NativeControlEffects.LightIntensity(light,1,t.decay);
+                local.Add(t);
+            }
+            foreach(var t in cycle?.tracks??Array.Empty<Track>())AddSpot(t);
+            foreach(var t in spotEmitters??Array.Empty<Track>())AddSpot(t);
+            // Forward vertex-light selection otherwise loses emitters on large
+            // instanced batches, and its attenuation depends on the light range.
+            foreach(var t in pointEmitters??Array.Empty<Track>()){
+                var light=t.target;
+                if(!light||light.type!=LightType.Point||light.shadows!=LightShadows.None||
+                   light.cookie||masks.Count>=LocalLimit||light.cullingMask!=-1)continue;
+                masks[light]=light.cullingMask;light.cullingMask=0;
+                local.Add(t);
+            }
+            Camera.onPreRender+=BindLights;
+        }
+        void OnDisable(){
+            Camera.onPreRender-=BindLights;
+            NativeInteractionUI.ControlInvoked-=Pressed;
+            foreach(var p in masks)if(p.Key)p.Key.cullingMask=p.Value;
+            masks.Clear();local.Clear();Shader.SetGlobalInt(Prefix+"Count",0);
+        }
+        void BindLights(Camera eye){
+            int count=0,shadows=0;
+            foreach(var t in local){
+                var light=t.target;
+                if(!light||!light.isActiveAndEnabled||light.intensity<.00001f)continue;
+                bool point=light.type==LightType.Point;
+                if(point)t.conversion=NativeControlEffects.LightIntensity(light,1,t.decay);
+                if(t.conversion<=0)continue;
+                var p=light.transform.position;var d=light.transform.forward;
+                var radiance=light.color.linear*(light.intensity/t.conversion/Mathf.PI);
+                int slot=-1;
+                if(t.depth&&t.depth.ActiveMap is RenderTexture map&&light.shadows!=LightShadows.None&&shadows<2){
+                    slot=shadows++;matrices[slot]=t.depth.SourceVP;
+                    filters[slot]=new Vector4(1f/map.width,1f/map.height,light.shadows==LightShadows.Soft?1:0,light.shadowStrength);
+                    Shader.SetGlobalTexture(Prefix+(slot==0?"Map0":"Map1"),map);
+                }
+                positions[count]=new Vector4(p.x,p.y,p.z,t.range>0?1/light.range:0);
+                directions[count]=point?new Vector4(0,0,0,-1):new Vector4(d.x,d.y,d.z,Mathf.Cos(light.spotAngle*.5f*Mathf.Deg2Rad));
+                colors[count]=new Vector4(radiance.r,radiance.g,radiance.b,point?0:Mathf.Cos(light.innerSpotAngle*.5f*Mathf.Deg2Rad));
+                options[count]=new Vector4(t.decay,slot,t.shadow?.bias??0,t.shadow?.normalBias??0);
+                count++;
+            }
+            Shader.SetGlobalInt(Prefix+"Count",count);
+            if(count==0)return;
+            Shader.SetGlobalVectorArray(Prefix+"Pos",positions);
+            Shader.SetGlobalVectorArray(Prefix+"Dir",directions);
+            Shader.SetGlobalVectorArray(Prefix+"Color",colors);
+            Shader.SetGlobalVectorArray(Prefix+"Params",options);
+            Shader.SetGlobalMatrixArray(Prefix+"VP",matrices);
+            if(shadows>0)Shader.SetGlobalVectorArray(Prefix+"Filter",filters);
+        }
+        void Pressed(NativeInteractionUI owner,string id){if(owner==ui&&cycle!=null&&cycle.control==id)paused=!paused;}
+        public void SwitchLighting(string control,bool restore){
+            var alt=cycle?.alternate;
+            alternate=alt?.tracks?.Length>0&&alt.control==control&&!restore;
+            foreach(var u in alt?.uniforms??Array.Empty<Parameter>())if(u.mirror)u.mirror.enabled=alternate;
+            overrideLighting=!restore&&!alternate;
+            markerMinute=-1;
+        }
+        void UpdateMarkers(Marker[] list,float phase){
+            if(list==null||list.Length==0)return;
+            fields.Clear();
+            for(int i=list.Length-1;i>=0;i--){
+                var m=list[i];
+                if(m.phase>phase||!fields.Add(m.target))continue;
+                var el=ui.FindControl(m.target);if(el==null)continue;
+                if(m.image)el.style.backgroundImage=new StyleBackground(m.image);
+                else if(el is TextElement label&&!string.IsNullOrEmpty(m.text)&&m.text!=label.text)label.text=m.text;
+            }
+        }
+        static Color SampleRGB(float[] v,float phase){
+            int last=v.Length/3-1;
+            float tick=phase*last;int k=Mathf.Min((int)tick,last-1);
+            int n=3*k;float f=tick-k;
+            return new Color(Mathf.Lerp(v[n],v[n+3],f),Mathf.Lerp(v[n+1],v[n+4],f),Mathf.Lerp(v[n+2],v[n+5],f));
+        }
+        void LateUpdate(){
+            if(cycle?.tracks==null||cycle.duration<=0||!ui)return;
+            if(!paused)seconds=Mathf.Repeat(seconds+Time.deltaTime*speed,cycle.duration);
+            float phase=Mathf.Repeat(seconds/cycle.duration,1);
+            int minute=Mathf.FloorToInt(Mathf.Repeat(cycle.start+phase*1440,1440));
+            if(display==null||display.panel==null){display=ui.Document.rootVisualElement?.Q<TextElement>(cycle.label);lastMinute=-1;}
+            if(display!=null&&minute!=lastMinute){display.text=(minute/60).ToString("00")+":"+(minute%60).ToString("00");lastMinute=minute;}
+            if(overrideLighting)return;
+            var alt=alternate&&cycle.alternate?.tracks?.Length>0?cycle.alternate:null;
+            if(alt!=null)phase=Mathf.Repeat(phase-alt.offset/Mathf.Max(1f,alt.tracks[0].values.Length/13-1),1);
+            if(markerMinute!=minute||alternate!=wasAlternate){
+                UpdateMarkers(alt?.markers??cycle.markers,phase);
+                markerMinute=minute;wasAlternate=alternate;
+            }
+            var fog=alt?.fog??cycle.fog;
+            var background=alt?.background??cycle.background;
+            if(fog?.Length>=6)RenderSettings.fogColor=SampleRGB(fog,phase).gamma;
+            if(eye&&background?.Length>=6){
+                Color c=SampleRGB(background,phase).gamma;c.a=eye.backgroundColor.a;NativePipeline.SetBackground(eye,c);
+            }
+            foreach(var u in alt?.uniforms??cycle.uniforms??Array.Empty<Parameter>()){
+                if(u.property=="_Emission"&&u.values?.Length>=6){
+                    var rgb=SampleRGB(u.values,phase);
+                    if(u.batch)u.batch.SetEmission(rgb);
+                    else if(u.target){
+                        if(block==null)block=new MaterialPropertyBlock();
+                        u.target.GetPropertyBlock(block);block.SetVector(u.property,rgb);u.target.SetPropertyBlock(block);
+                    }
+                    continue;
+                }
+                if(!u.target||u.values==null||u.values.Length<2)continue;
+                if(block==null)block=new MaterialPropertyBlock();
+                float f=phase*(u.values.Length-1);int k=Mathf.Min((int)f,u.values.Length-2);
+                u.target.GetPropertyBlock(block);block.SetFloat(u.property,Mathf.Lerp(u.values[k],u.values[k+1],f-k));
+                u.target.SetPropertyBlock(block);
+            }
+            var sky=Color.black;var ground=Color.black;bool ambient=false;
+            foreach(var t in alt?.tracks??cycle.tracks){
+                if(t.values==null||t.values.Length<26)continue;
+                int last=t.values.Length/13-1;
+                float tick=phase*last;int i=Mathf.Min((int)tick,last-1);float k=tick-i;
+                float V(int n)=>t.At(i,n,k);
+                var color=new Color(V(0),V(1),V(2));
+                if(t.type=="AmbientLight"||t.type=="HemisphereLight"){
+                    sky+=color*(V(3)/Mathf.PI);
+                    ground+=(t.type=="AmbientLight"?color:new Color(V(4),V(5),V(6)))*(V(3)/Mathf.PI);
+                    ambient=true;
+                }else if(t.target){
+                    var light=t.target;
+                    light.color=color.gamma;light.intensity=NativeControlEffects.LightIntensity(light,V(3),t.decay);
+                    if(t.overridePosition){
+                        light.transform.localPosition=new Vector3(V(10),V(11),-V(12));
+                        var dir=new Vector3(V(7),V(8),-V(9));
+                        if(dir.sqrMagnitude>.0001f)light.transform.rotation=Quaternion.LookRotation(dir,Mathf.Abs(dir.y)>.9999f?Vector3.forward:Vector3.up);
+                    }
+                }
+            }
+            if(ambient){
+                RenderSettings.ambientSkyColor=sky.gamma;
+                RenderSettings.ambientGroundColor=ground.gamma;
+                RenderSettings.ambientEquatorColor=((sky+ground)*.5f).gamma;
+            }
+        }
+    }
+}

@@ -1,0 +1,29 @@
+using System;
+using UnityEngine;
+
+namespace __NAMESPACE__
+{
+    [Serializable] public class NativeClipStart
+    {
+        public string state;
+        public bool play;
+        public float speed,weight;
+    }
+
+    [RequireComponent(typeof(Animation))]
+    public sealed class NativeClipPlayback : MonoBehaviour
+    {
+        public NativeClipStart[] sourceActions;
+        void Start()
+        {
+            var player=GetComponent<Animation>();
+            foreach(var source in sourceActions) {
+                var state=player[source.state];
+                if (!source.play || state==null) continue;
+                player.Blend(source.state,source.weight,0);
+                state.speed=source.speed;
+                state.time=source.speed<0?state.length:0;
+            }
+        }
+    }
+}

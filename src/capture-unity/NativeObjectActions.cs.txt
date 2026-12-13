@@ -1,0 +1,225 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+#if ENABLE_INPUT_SYSTEM && !ENABLE_LEGACY_INPUT_MANAGER
+using UnityEngine.InputSystem;
+#endif
+
+namespace __NAMESPACE__
+{
+    public enum NativeTrigger { KeyDown, KeyUp, ButtonClick, EveryFrame, KeyHeld, Input, Change, FirstFrame }
+    public enum NativeProperty { Position, Rotation, Scale, Visible, State, Translation }
+    public enum NativeAxis { X, Y, Z }
+    public enum NativeOperation { Set, Add, Toggle, Multiply }
+
+    [Serializable] public class NativeNumberToken
+    {
+        public string op;
+        public float value;
+        public string key;
+    }
+
+    [Serializable]
+    public class NativeObjectRule
+    {
+        public string label;
+        public Transform target;
+        public NativeTrigger trigger;
+        public KeyCode key;
+        public string buttonId;
+        public NativeProperty property;
+        public NativeAxis axis;
+        public NativeOperation operation;
+        [Tooltip("原 Three.js 局部坐标值。旋转以弧度为单位。")] public float value;
+        [Tooltip("按经过的秒数缩放数值，对应源码中的 clock.getDelta()。")] public bool perSecond;
+        public string source;
+        public NativeNumberToken[] expression, condition;
+        public string stateKey;
+        public float stateInitial;
+        [HideInInspector] public Vector3 initialRadians;
+        [HideInInspector] public string eulerOrder;
+    }
+
+    public sealed class NativeObjectActions : MonoBehaviour
+    {
+        public NativeObjectRule[] rules;
+        private readonly Dictionary<Transform,Vector3> angles = new Dictionary<Transform,Vector3>();
+        private readonly Dictionary<Transform,Quaternion> offsets = new Dictionary<Transform,Quaternion>();
+        private readonly Dictionary<string,float> states=new Dictionary<string,float>();
+        private float[] stack=new float[32];
+        private float startTime;
+        private bool updated;
+        private void Awake(){startTime=Time.unscaledTime;}
+        private void OnEnable(){NativeInteractionUI.ValueInvoked+=ControlChanged;}
+        private void OnDisable(){NativeInteractionUI.ValueInvoked-=ControlChanged;}
+        private void Update()
+        {
+            if(rules==null)return;
+            // Dispatch transitions before frame rules, as browser events run before RAF.
+            foreach(var r in rules){
+                if(r==null||!r.target)continue;
+                if((r.trigger==NativeTrigger.KeyDown || r.trigger==NativeTrigger.KeyUp) && KeyActive(r.key,r.trigger))Apply(r);
+            }
+            foreach(var r in rules){
+                if(r==null||!r.target)continue;
+                if(r.trigger==NativeTrigger.EveryFrame || (r.trigger==NativeTrigger.FirstFrame && !updated) ||
+                    (r.trigger==NativeTrigger.KeyHeld && KeyActive(r.key,r.trigger)))Apply(r);
+            }
+            updated=true;
+        }
+        private string inputText;
+        private bool inputChecked;
+        private void ControlChanged(NativeInteractionUI ui,string id,string eventName,string text,bool isChecked)
+        {
+            if(!ui||ui.gameObject.scene!=gameObject.scene||rules==null)return;
+            inputText=text;inputChecked=isChecked;
+            float value;
+            if(!float.TryParse(text,System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.InvariantCulture,out value))value=String.IsNullOrEmpty(text)?0:float.NaN;
+            var trigger=eventName=="click"?NativeTrigger.ButtonClick:eventName=="change"?NativeTrigger.Change:NativeTrigger.Input;
+            foreach(var r in rules)if(r!=null && r.target && r.trigger==trigger && r.buttonId==id) Apply(r,value);
+        }
+        private static bool KeyActive(KeyCode code,NativeTrigger trigger)
+        {
+            if(code==KeyCode.None)return false;
+#if ENABLE_INPUT_SYSTEM && !ENABLE_LEGACY_INPUT_MANAGER
+            var keyboard=Keyboard.current;
+            if(keyboard==null)return false;
+            string name=code.ToString();
+            if(name.StartsWith("Alpha",StringComparison.Ordinal))name="Digit"+name.Substring(5);
+            if(name=="Return")name="Enter";
+            if(name=="LeftControl")name="LeftCtrl";
+            if(name=="RightControl")name="RightCtrl";
+            if(name=="KeypadEnter")name="NumpadEnter";
+            if(name.StartsWith("Keypad",StringComparison.Ordinal))name="Numpad"+name.Substring(6);
+            Key key;
+            if(!Enum.TryParse(name,true,out key) || key==Key.None)return false;
+            var control=keyboard[key];
+            return trigger==NativeTrigger.KeyHeld?control.isPressed:trigger==NativeTrigger.KeyDown?control.wasPressedThisFrame:control.wasReleasedThisFrame;
+#else
+            return trigger==NativeTrigger.KeyHeld?Input.GetKey(code):trigger==NativeTrigger.KeyDown?Input.GetKeyDown(code):Input.GetKeyUp(code);
+#endif
+        }
+        private static Quaternion Rotation(Vector3 radians,string order)
+        {
+            var x=Quaternion.AngleAxis(-radians.x*Mathf.Rad2Deg,Vector3.right);
+            var y=Quaternion.AngleAxis(-radians.y*Mathf.Rad2Deg,Vector3.up);
+            var z=Quaternion.AngleAxis(radians.z*Mathf.Rad2Deg,Vector3.forward);
+            switch(order){
+                case "YXZ":return y*x*z; case "ZXY":return z*x*y; case "ZYX":return z*y*x;
+                case "YZX":return y*z*x; case "XZY":return x*z*y; default:return x*y*z;
+            }
+        }
+        // Expressions are precompiled postfix instructions serialized in the scene.
+        // They only access inputs, timing and the source module's scalar registers.
+        private float Evaluate(NativeNumberToken[] code,float input,float fallback)
+        {
+            if(code==null || code.Length==0)return fallback;
+            if(stack.Length<code.Length)Array.Resize(ref stack,code.Length);
+            int used=0;
+            foreach(var t in code){
+                if(t==null)return float.NaN;
+                switch(t.op){
+                    case "constant":stack[used++]=t.value;continue;
+                    case "checked":stack[used++]=inputChecked?1f:0f;continue;
+                    case "matches":stack[used++]=inputText==t.key?1f:0f;continue;
+                    case "input":stack[used++]=input;continue;
+                    case "elapsed":stack[used++]=Time.unscaledTime-startTime;continue;
+                    case "milliseconds":stack[used++]=(Time.unscaledTime-startTime)*1000f;continue;
+                    case "delta":stack[used++]=Time.unscaledDeltaTime;continue;
+                    case "state":
+                        float state;
+                        stack[used++]=!string.IsNullOrEmpty(t.key)&&states.TryGetValue(t.key,out state)?state:t.value;
+                        continue;
+                }
+                if(t.op=="select"){
+                    if(used<3)return float.NaN;
+                    float alternative=stack[--used], consequent=stack[--used];
+                    stack[used-1]=stack[used-1]!=0?consequent:alternative;
+                    continue;
+                }
+                if(used==0)return float.NaN;
+                float b=stack[used-1];
+                switch(t.op){
+                    case "neg":stack[used-1]=-b;continue;
+                    case "not":stack[used-1]=b==0f?1f:0f;continue;
+                    case "sin":stack[used-1]=Mathf.Sin(b);continue;
+                    case "cos":stack[used-1]=Mathf.Cos(b);continue;
+                    case "tan":stack[used-1]=Mathf.Tan(b);continue;
+                    case "abs":stack[used-1]=Mathf.Abs(b);continue;
+                    case "sqrt":stack[used-1]=Mathf.Sqrt(b);continue;
+                    case "floor":stack[used-1]=Mathf.Floor(b);continue;
+                    case "ceil":stack[used-1]=Mathf.Ceil(b);continue;
+                }
+                if(--used==0)return float.NaN;
+                float a=stack[used-1];
+                switch(t.op){
+                    case "add":stack[used-1]=a+b;break;
+                    case "sub":stack[used-1]=a-b;break;
+                    case "mul":stack[used-1]=a*b;break;
+                    case "div":stack[used-1]=a/b;break;
+                    case "rem":stack[used-1]=a%b;break;
+                    case "max":stack[used-1]=Mathf.Max(a,b);break;
+                    case "min":stack[used-1]=Mathf.Min(a,b);break;
+                    case "pow":stack[used-1]=Mathf.Pow(a,b);break;
+                    case "gt":stack[used-1]=a>b?1:0;break;
+                    case "ge":stack[used-1]=a>=b?1:0;break;
+                    case "lt":stack[used-1]=a<b?1:0;break;
+                    case "le":stack[used-1]=a<=b?1:0;break;
+                    case "eq":stack[used-1]=a==b?1:0;break;
+                    case "ne":stack[used-1]=a!=b?1:0;break;
+                    case "and":stack[used-1]=a!=0?b:a;break;
+                    case "or":stack[used-1]=a!=0?a:b;break;
+                    default:return float.NaN;
+                }
+            }
+            return used==1?stack[0]:float.NaN;
+        }
+        private static float Combine(NativeOperation operation,float current,float value)
+        {
+            if(operation==NativeOperation.Add)return current+value;
+            if(operation==NativeOperation.Multiply)return current*value;
+            return value;
+        }
+        public void Apply(NativeObjectRule rule){ Apply(rule,0f); }
+        private void Apply(NativeObjectRule rule,float input)
+        {
+            var target=rule.target;
+            if(!target)return;
+            float condition=Evaluate(rule.condition,input,1f);
+            if(condition==0f||float.IsNaN(condition))return;
+            float number=Evaluate(rule.expression,input,rule.value);
+            if(float.IsNaN(number)||float.IsInfinity(number))return;
+            if(rule.property==NativeProperty.State){
+                float old;
+                if(string.IsNullOrEmpty(rule.stateKey))return;
+                if(!states.TryGetValue(rule.stateKey,out old))old=rule.stateInitial;
+                states[rule.stateKey]=Combine(rule.operation,old,number);
+                return;
+            }
+            if(rule.property==NativeProperty.Visible){
+                target.gameObject.SetActive(rule.operation==NativeOperation.Toggle?!target.gameObject.activeSelf:number!=0);
+                return;
+            }
+            int index=(int)rule.axis;
+            if(rule.property==NativeProperty.Translation){
+                Vector3 direction=index==0?Vector3.right:index==1?Vector3.up:Vector3.back;
+                target.localPosition+=target.localRotation*(direction*number);
+                return;
+            }
+            bool rotation=rule.property==NativeProperty.Rotation;
+            Vector3 v;
+            if(rotation){
+                if(!angles.TryGetValue(target,out v)){
+                    v=rule.initialRadians;
+                    offsets[target]=target.localRotation*Quaternion.Inverse(Rotation(v,rule.eulerOrder));
+                }
+            }else v=rule.property==NativeProperty.Position?target.localPosition:target.localScale;
+            float value=rule.property==NativeProperty.Position && index==2 && rule.operation!=NativeOperation.Multiply?-number:number;
+            if(rule.perSecond)value*=Time.deltaTime;
+            v[index]=Combine(rule.operation,v[index],value);
+            if(rotation){angles[target]=v;target.localRotation=offsets[target]*Rotation(v,rule.eulerOrder);}
+            else if(rule.property==NativeProperty.Position)target.localPosition=v;
+            else target.localScale=v;
+        }
+    }
+}

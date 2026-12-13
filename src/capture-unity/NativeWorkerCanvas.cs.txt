@@ -1,0 +1,201 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using UnityEngine;
+using UnityEngine.UIElements;
+
+namespace __NAMESPACE__
+{
+    [Serializable] public class NativePenSample {public float x,y,time,pressure;}
+    [Serializable] public class NativePenPath {public float widthValue,ratio;public string widthInput;public List<NativePenSample> samples=new List<NativePenSample>();}
+    [Serializable] public class NativePenValue {public string id;public float value;}
+    [Serializable] public class NativeWidthBinding {public string id;public float initial;}
+    [Serializable] public class NativeWorkerStep {public string id,input;public float initial,delta,min,max;}
+    [Serializable] public class NativeHistoryBinding {public string id,action;}
+    [Serializable] public class NativePenEdits {
+        public bool clearBase;
+        public string variant;
+        public List<NativePenPath> paths=new List<NativePenPath>();
+        public List<NativePenValue> values=new List<NativePenValue>();
+    }
+    public sealed class NativeWorkerCanvas : MonoBehaviour
+    {
+        public NativeInteractionUI sourceUI;
+        public string workerUrl,canvasElement;
+        public TextAsset program,inputAdapter;
+        public string[] numericInputs,variantInputs;
+        public Color inkColor=new Color(.14f,.18f,.15f,.9f);
+        public float widthRatio=.012f;
+        public NativePenEdits edits=new NativePenEdits();
+        public NativeHistoryBinding[] history;
+        public NativeWorkerStep[] steps;
+        public NativeWidthBinding[] widths;
+        string widthInput;float widthValue,penRatio;
+        public int initialCount;
+        public int[] variantCounts;
+        sealed class Frame {public string variant;public bool clearBase;public NativePenPath[] paths;}
+        readonly List<Frame> frames=new List<Frame>();
+        int cursor;
+        bool HasHistory {get{return history!=null&&history.Length>0;}}
+        public int StrokeCount {
+            get {int i=Array.IndexOf(variantInputs??Array.Empty<string>(),edits.variant);
+                int count=i>=0 && i<(variantCounts?.Length??0)?variantCounts[i]:initialCount;
+                return edits.paths.Count+(edits.clearBase?0:count);}
+        }
+        void Record(){
+            if(!HasHistory)return;
+            if(frames.Count>cursor+1)frames.RemoveRange(cursor+1,frames.Count-cursor-1);
+            frames.Add(new Frame{variant=edits.variant,clearBase=edits.clearBase,paths=edits.paths.ToArray()});
+            cursor=frames.Count-1;RefreshButtons();
+        }
+        void RefreshButtons(){
+            if(!HasHistory || !sourceUI || sourceUI.bindings==null)return;
+            foreach(var h in history){var b=Array.Find(sourceUI.bindings,v=>v.id==h.id);if(b==null)continue;
+                var el=sourceUI.Document.rootVisualElement?.Q<VisualElement>(b.elementName);
+                el?.SetEnabled(h.action=="undo"?cursor>0:h.action=="redo"?cursor+1<frames.Count:StrokeCount>0);}
+        }
+        void ApplyHistory(string action){
+            ResetDraft();
+            if(action=="clear"){
+                if(StrokeCount==0)return;
+                edits.clearBase=true;edits.paths.Clear();Record();
+            }else{
+                int next=cursor+(action=="undo"?-1:1);if(next<0||next>=frames.Count)return;
+                var frame=frames[next];cursor=next;edits.variant=frame.variant;edits.clearBase=frame.clearBase;
+                edits.paths=new List<NativePenPath>(frame.paths);RefreshButtons();
+            }
+            var sceneModels=sourceUI.GetComponent<NativeSceneVariants>();
+            if(sceneModels)sceneModels.RestoreSelection(StrokeCount>0?edits.variant:null);
+            revision++;if(StrokeCount==0)launched=revision;
+            canvas?.MarkDirtyRepaint();
+        }
+        VisualElement canvas;
+        NativePenPath drawing;
+        int pointer=-1,revision,launched;
+        Task<NativeWorkerResult> pending;
+        void OnEnable(){
+            NativeInteractionUI.ControlInvoked+=OnControl;
+            NativeInteractionUI.NumericInvoked+=OnValue;
+        }
+        void OnDisable(){
+            NativeInteractionUI.ControlInvoked-=OnControl;
+            NativeInteractionUI.NumericInvoked-=OnValue;
+            Unbind();
+            var abandoned=pending;pending=null;
+            if(abandoned!=null)abandoned.ContinueWith(t=>{if(t.Status==TaskStatus.RanToCompletion)t.Result.Dispose();else if(t.IsFaulted){var observed=t.Exception;}});
+        }
+        void Unbind(){
+            if(canvas==null)return;
+            canvas.UnregisterCallback<PointerDownEvent>(Down);canvas.UnregisterCallback<PointerMoveEvent>(Move);
+            canvas.UnregisterCallback<PointerUpEvent>(Up);canvas.UnregisterCallback<PointerCancelEvent>(Cancel);
+            canvas.UnregisterCallback<PointerCaptureOutEvent>(Lost);
+            canvas.generateVisualContent-=Draw;drawing=null;pointer=-1;canvas=null;
+        }
+        void Update(){
+#if UNITY_EDITOR_WIN || (!UNITY_EDITOR && UNITY_STANDALONE_WIN)
+            if(canvas==null||canvas.panel==null){
+                Unbind();
+                canvas=sourceUI?sourceUI.Document.rootVisualElement?.Q<VisualElement>(canvasElement):null;
+                if(canvas!=null){
+                    if(frames.Count==0)Record();else RefreshButtons();
+                    canvas.pickingMode=PickingMode.Position;
+                    canvas.RegisterCallback<PointerDownEvent>(Down);canvas.RegisterCallback<PointerMoveEvent>(Move);
+                    canvas.RegisterCallback<PointerUpEvent>(Up);canvas.RegisterCallback<PointerCancelEvent>(Cancel);
+                    canvas.RegisterCallback<PointerCaptureOutEvent>(Lost);
+                    canvas.generateVisualContent+=Draw;
+                }
+            }
+            if(pending!=null&&pending.IsCompleted){
+                var done=pending;pending=null;
+                try{using(var result=done.GetAwaiter().GetResult()){
+                    if(launched==revision){
+                        foreach(var mesh in FindObjectsOfType<NativeProceduralMesh>(true))if(mesh.gameObject.scene==gameObject.scene)mesh.Apply(result);
+                        if(sourceUI)sourceUI.NotifyWorkerResult(workerUrl);
+                    }
+                }}catch(Exception e){Debug.LogError("源程序计算失败："+e.GetBaseException().Message,this);}
+            }
+            if(pending==null&&launched!=revision&&program&&inputAdapter){
+                launched=revision;
+                var url=workerUrl;var js=program.text;var adapter=inputAdapter.text;var data=JsonUtility.ToJson(edits);
+                pending=Task.Run(()=>NativeWorkerResult.Compute(url,js,adapter,data));
+            }
+#endif
+        }
+        void OnControl(NativeInteractionUI ui,string id){
+            if(ui!=sourceUI)return;
+            var step=Array.Find(steps??Array.Empty<NativeWorkerStep>(),s=>s.id==id);
+            if(step!=null){
+                var b=Array.Find(ui.bindings,v=>v.id==step.input);
+                var field=b==null?null:ui.Document.rootVisualElement.Q<TextField>(b.elementName);
+                var previous=edits.values.Find(v=>v.id==step.input);float current=previous==null?step.initial:previous.value;
+                if(field!=null){float typed;if(float.TryParse(field.value,System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.InvariantCulture,out typed))current=typed;}
+                float next=Mathf.Clamp(current+step.delta,step.min,step.max);
+                if(field!=null)field.SetValueWithoutNotify(next.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                OnValue(ui,step.input,"change",next);return;
+            }
+            if(HasHistory){if(frames.Count==0)Record();var operation=Array.Find(history,h=>h.id==id);
+                if(operation!=null){ApplyHistory(operation.action);return;}}
+            if(Array.IndexOf(variantInputs??Array.Empty<string>(),id)<0)return;
+            edits.clearBase=false;
+            drawing=null;pointer=-1;edits.variant=id;edits.paths.Clear();edits.values.Clear();Record();
+            // The choice controller selects the original captured mesh immediately.
+            // Invalidate a late computation; a subsequent stroke uses this option's actual input.
+            revision++;if(pending==null)launched=revision;canvas?.MarkDirtyRepaint();
+        }
+        void OnValue(NativeInteractionUI ui,string id,string text,float number){
+            if(ui!=sourceUI)return;
+            var width=Array.Find(widths??Array.Empty<NativeWidthBinding>(),w=>w.id==id);
+            if(width!=null&&width.initial>0){widthInput=id;widthValue=number;penRatio=widthRatio*number/width.initial;}
+            if(Array.IndexOf(numericInputs??Array.Empty<string>(),id)<0)return;
+            var item=edits.values.Find(v=>v.id==id);
+            if(item==null){item=new NativePenValue{id=id};edits.values.Add(item);}
+            else if(item.value==number)return;
+            item.value=number;revision++;
+        }
+        void Add(Vector3 local,float pressure,long time){
+            Rect rect=canvas.contentRect;
+            if(rect.width<=0||rect.height<=0)return;
+            drawing.samples.Add(new NativePenSample{x=Mathf.Clamp01((local.x-rect.x)/rect.width),y=Mathf.Clamp01((local.y-rect.y)/rect.height),
+                time=time,pressure=Mathf.Clamp01(pressure)});
+            canvas.MarkDirtyRepaint();
+        }
+        void Down(PointerDownEvent e){
+            if(pointer!=-1||e.button!=0||!e.isPrimary)return;
+            sourceUI.NotifyCanvasStart(canvasElement);
+            pointer=e.pointerId;drawing=new NativePenPath{widthInput=widthInput,widthValue=widthValue,ratio=penRatio>0?penRatio:widthRatio};canvas.CapturePointer(pointer);
+            Add(e.localPosition,e.pressure,e.timestamp);e.StopPropagation();
+        }
+        void Move(PointerMoveEvent e){
+            if(e.pointerId!=pointer||drawing==null)return;
+            Add(e.localPosition,e.pressure,e.timestamp);e.StopPropagation();
+        }
+        void Up(PointerUpEvent e){
+            if(e.pointerId!=pointer||drawing==null)return;
+            Add(e.localPosition,e.pressure,e.timestamp);var completed=drawing;drawing=null;pointer=-1;
+            canvas.ReleasePointer(e.pointerId);e.StopPropagation();
+            if(completed.samples.Count>0){edits.paths.Add(completed);Record();revision++;canvas.MarkDirtyRepaint();}
+        }
+        void Lost(PointerCaptureOutEvent e){if(e.pointerId==pointer)ResetDraft();}
+        void Cancel(PointerCancelEvent e){if(e.pointerId==pointer)ResetDraft();}
+        void ResetDraft(){drawing=null;pointer=-1;canvas?.MarkDirtyRepaint();}
+        void Draw(MeshGenerationContext context){
+            Rect r=canvas.contentRect;if(r.width<=1||r.height<=1)return;
+            var pen=context.painter2D;pen.strokeColor=inkColor;pen.lineWidth=Mathf.Max(1,widthRatio*Mathf.Min(r.width,r.height));
+            pen.lineCap=LineCap.Round;pen.lineJoin=LineJoin.Round;
+            foreach(var path in edits.paths)DrawPath(pen,r,path);
+            if(drawing!=null)DrawPath(pen,r,drawing);
+        }
+        static void DrawPath(Painter2D pen,Rect r,NativePenPath path){
+            if(path.samples.Count==0)return;
+            if(path.ratio>0)pen.lineWidth=Mathf.Max(1,path.ratio*Mathf.Min(r.width,r.height));
+            pen.BeginPath();
+            for(int i=0;i<path.samples.Count;i++){
+                var s=path.samples[i];var point=new Vector2(r.x+s.x*r.width,r.y+s.y*r.height);
+                if(i==0){pen.MoveTo(point);if(path.samples.Count==1)pen.LineTo(point+new Vector2(.01f,0));}
+                else pen.LineTo(point);
+            }
+            pen.Stroke();
+        }
+    }
+}

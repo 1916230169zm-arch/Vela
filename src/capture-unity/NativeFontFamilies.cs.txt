@@ -1,0 +1,169 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.TextCore.LowLevel;
+using UnityEngine.TextCore.Text;
+using UnityEngine.UIElements;
+
+namespace __NAMESPACE__
+{
+    [RequireComponent(typeof(UIDocument))]
+    public class NativeFontFamilies : MonoBehaviour
+    {
+        [Serializable] public class Group {public string css;public int weight;public bool italic;public string[] elements;}
+        [Serializable] public class LocalFace {public string family,file;public int weight;public bool italic;public Font source;}
+        public LocalFace[] localFaces;
+        public Group[] groups;
+        public FontAsset fallback;
+        // Keep object identity without relying on the version-specific instance ID API.
+        readonly Dictionary<(string familyStyle,Font file,FontAsset tail),FontAsset> loaded=
+            new Dictionary<(string,Font,FontAsset),FontAsset>();
+
+        readonly HashSet<string> styles=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        readonly HashSet<string> families=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // Use TextCore's own catalogue. Windows may report the localized
+        // display name of a family through the legacy Font API instead.
+        static string Key(string text)
+        {
+            var b=new System.Text.StringBuilder();
+            foreach(char c in text??"")if(char.IsLetterOrDigit(c))b.Append(c);
+            return b.ToString();
+        }
+        static string Family(string name)
+        {
+            switch(name.ToLowerInvariant()){
+                case "serif": case "ui-serif":return "Times New Roman";
+                case "sans-serif":return "Arial";
+                case "-apple-system":case "blinkmacsystemfont":
+                case "system-ui":case "ui-sans-serif":return "Segoe UI";
+                case "monospace":case "ui-monospace":return "Consolas";
+                case "微软雅黑":return "Microsoft YaHei";
+                case "宋体":return "SimSun";
+                case "黑体":return "SimHei";
+                case "楷体":return "KaiTi";
+                default:return name;
+            }
+        }
+        static readonly string[] Regular={"Regular","Book","Normal","Medium"};
+        static readonly string[] Light={"Light","Regular","Book","Normal","Medium"};
+        static readonly string[] Medium={"Medium","Regular","Book","Normal"};
+        static readonly string[] Semibold={"Semibold","SemiBold","Semi Bold","Demi Bold","Bold","Medium","Regular","Book","Normal"};
+        static readonly string[] Bold={"Bold","Semibold","SemiBold","Semi Bold","Demi Bold","Black","Medium","Regular","Book","Normal"};
+        static readonly string[] Heavy={"ExtraBold","Extra Bold","Black","Heavy","Bold","Semibold","SemiBold","Regular","Book","Normal"};
+        static bool IsHeavy(string style){
+            var s=Key(style).ToLowerInvariant();
+            return s.Contains("bold")||s=="black"||s=="heavy";
+        }
+        // Key by suffix as well as face. A Latin primary can have different
+        // CJK fallbacks in two CSS stacks. Never mutate the bundled asset.
+        FontAsset Face(string family,string style,FontAsset next)
+        {
+            var id=((family+"|"+style).ToUpperInvariant(),(Font)null,next);
+            if(loaded.TryGetValue(id,out var f))return f;
+            if(FontEngine.LoadFontFace(family,style,48)==FontEngineError.Success){
+                var info=FontEngine.GetFaceInfo();
+                if(Key(info.styleName).Equals(Key(style),StringComparison.OrdinalIgnoreCase))
+                    f=FontAsset.CreateFontAsset(family,style,48);
+            }
+            loaded.Add(id,f);
+            if(f&&next){
+                if(f.fallbackFontAssetTable==null)f.fallbackFontAssetTable=new List<FontAsset>();
+                f.fallbackFontAssetTable.Add(next);
+            }
+            return f;
+        }
+        FontAsset SelectFace(string family,int weight,FontAsset next)
+        {
+            string key=Key(family);
+            var choices=weight>=800?Heavy:weight>=700?Bold:weight>=600?Semibold:
+                weight>=500?Medium:weight>0&&weight<=300?Light:Regular;
+            foreach(string style in choices){
+                // Some platforms list only family names. Regular is their
+                // default face, and the existing USS bold style remains usable.
+                if(!styles.Contains(key+Key(style))&&!(style=="Regular"&&(styles.Contains(key)||families.Contains(family))))continue;
+                var face=Face(family,style,next);
+                if(face)return face;
+            }
+            return null;
+        }
+
+        FontAsset Local(string family,Group group,FontAsset next){
+            int cost=int.MaxValue;
+            foreach(var f in localFaces??Array.Empty<LocalFace>()){
+                if(f==null||!f.source||!string.Equals(family,f.family,StringComparison.OrdinalIgnoreCase))continue;
+                int delta=Math.Abs(f.weight-group.weight)+(f.italic==group.italic?0:1000);
+                cost=Math.Min(cost,delta);
+            }
+            if(cost==int.MaxValue)return null;
+            FontAsset result=null;
+            // A CSS family can be split into several unicode ranges at one weight.
+            foreach(var f in localFaces){
+                if(f==null||!f.source||!string.Equals(family,f.family,StringComparison.OrdinalIgnoreCase)||
+                   cost!=Math.Abs(f.weight-group.weight)+(f.italic==group.italic?0:1000))continue;
+                var tail=result?result:next;
+                var id=(string.Empty,f.source,tail);
+                if(!loaded.TryGetValue(id,out var face)){
+                    face=FontAsset.CreateFontAsset(f.source,64,6,GlyphRenderMode.SDFAA,1024,1024,AtlasPopulationMode.Dynamic,true);
+                    loaded.Add(id,face);
+                    if(face&&tail){
+                        if(face.fallbackFontAssetTable==null)face.fallbackFontAssetTable=new List<FontAsset>();
+                        face.fallbackFontAssetTable.Add(tail);
+                    }
+                }
+                if(face)result=face;
+            }
+            return result;
+        }
+        void Start()
+        {
+#if UNITY_2022_2_OR_NEWER
+            var root=GetComponent<UIDocument>().rootVisualElement;
+            var ui=GetComponent<NativeInteractionUI>();
+            if(root==null)return;
+            foreach(var name in FontEngine.GetSystemFontNames()??Array.Empty<string>())styles.Add(Key(name));
+            foreach(var name in Font.GetOSInstalledFontNames()??Array.Empty<string>())families.Add(name);
+            var symbols=SelectFace("Segoe UI Symbol",400,fallback);
+            foreach(var group in groups??Array.Empty<Group>()){
+                if(group==null||group.elements==null||string.IsNullOrWhiteSpace(group.css))continue;
+                var stack=new List<string>();
+                var seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach(string part in group.css.Split(',')){
+                    string name=Family(part.Trim().Trim('\'', '"'));
+                    if(name.Length==0||!seen.Add(name))continue;
+                    if(fallback&&(name.Equals("Noto Sans SC",StringComparison.OrdinalIgnoreCase)||
+                       name.Equals(fallback.faceInfo.familyName,StringComparison.OrdinalIgnoreCase)))break;
+                    stack.Add(name);
+                }
+                FontAsset tail=symbols&&!seen.Contains("Segoe UI Symbol")?symbols:fallback,face=null;
+                for(int i=stack.Count-1;i>=0;i--){
+                    var current=Local(stack[i],group,tail);
+                    if(!current)current=SelectFace(stack[i],group.weight,tail);
+                    if(current)face=tail=current;
+                }
+                if(!face)face=fallback;
+                if(!face)continue;
+                bool weighted=group.weight>=600&&IsHeavy(face.faceInfo.styleName);
+                var definition=FontDefinition.FromSDFFont(face);
+                foreach(string id in group.elements){
+                    var el=ui?ui.FindControl(id):root.Q<VisualElement>(id);
+                    if(el==null)continue;
+                    el.style.unityFontDefinition=definition;
+                    // Avoid a second artificial emboldening of a true Bold face.
+                    // UI Toolkit's synthetic emboldening on a single-weight CJK
+                    // serif changes both the stem weight and the line breaks.
+                    bool cjkSerif=!weighted&&group.weight>=600&&
+                        (face.faceInfo.familyName=="SimSun"||face.faceInfo.familyName=="NSimSun"||face.faceInfo.familyName=="KaiTi");
+                    if(weighted||cjkSerif){
+                        var style=el.style.unityFontStyleAndWeight.value;
+                        el.style.unityFontStyleAndWeight=style==FontStyle.BoldAndItalic||style==FontStyle.Italic?FontStyle.Italic:FontStyle.Normal;
+                    }
+                }
+            }
+#endif
+        }
+        void OnDestroy(){
+            foreach(var face in loaded.Values)if(face)Destroy(face);
+            loaded.Clear();
+        }
+    }
+}

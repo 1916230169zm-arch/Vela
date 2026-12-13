@@ -1,0 +1,366 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.UIElements;
+
+namespace __NAMESPACE__ {
+    public sealed partial class NativeRestartCamera : MonoBehaviour {
+        [Serializable] public class Binding {
+            public string code,source;
+            public float right,forward,yaw,pitch;
+            public float[] heading;
+            [NonSerialized] public KeyCode key;
+        }
+        [Serializable] public class DragBinding { public int button; public float x,y; }
+        [Serializable] public class Clock {
+            public string node,property;
+            public float rate,initial;
+            public Renderer target;
+        }
+        [Serializable] public class Slot {
+            public string node,key,label;
+            public Transform target;
+            public string wait;
+            public string added,repeat,blocked;
+            public float addedTime,repeatTime,blockedTime;
+            public Gate gate;
+            [NonSerialized] public RenderTexture image;
+        }
+        [Serializable] public class Capture {
+            public string button,code,format,countKey,caption;
+            public int cost,gain,amount;
+            public float size;
+            public bool mouse;
+            public Slot[] slots;
+        }
+        [Serializable] public class Aim {
+            public string control,key,on,off,code,zoomIn,zoomOut;
+            public float x,y,w,h;
+            public float[] fovs;
+            public int tap;
+            public Capture capture;
+        }
+        [Serializable] public class Profile {
+            public string start,startLabel;
+            public string expand,expandKey,viewportKey,exitLabel,expandLabel;
+            public ExpandedControl[] fullControls;
+            public bool iconOnly;
+            public string[] reveal;
+            public float pitch,yaw;
+            public Binding[] keys;
+            public Clock[] clocks;
+            public DragBinding drag;
+            public Aim aim;
+            public Collection collection;
+            public Actor actor;
+            public GridModel grid;
+            public RuleController rules;
+        }
+        public Profile profile;
+        public NativeInteractionUI ui;
+        public Camera eye;
+        public bool running,aiming;
+        public int remaining,filled;
+        float yaw,pitch,originalFov;
+        int zoom;
+        bool dragging,moved;
+        Vector2 last;
+        Vector3 home;
+        VisualElement frame;
+        Label focal,caption;
+        NativeViewportController viewport;
+        MaterialPropertyBlock properties;
+        float elapsed;
+
+#if UNITY_EDITOR
+        public static void Install(string source,Dictionary<string,Transform> nodes,NativeInteractionUI ui,Camera cam){
+            string file=System.IO.Path.Combine(source,"native-restart.json");
+            if(!System.IO.File.Exists(file))return;
+            var p=JsonUtility.FromJson<Profile>(System.IO.File.ReadAllText(file));
+            if(!(p?.keys?.Length>0)&&!(p?.grid?.stages?.Length>0)&&!(p?.rules?.program?.nodes?.Length>0))return;
+            var c=cam.gameObject.AddComponent<NativeRestartCamera>();
+            c.profile=p;c.ui=ui;c.eye=cam;
+            c.BindActor(nodes);
+            c.BindGrid(nodes);
+            c.BindRules(nodes);
+            foreach(var clock in p.clocks??Array.Empty<Clock>())
+                if(nodes.TryGetValue(clock.node,out var tr))clock.target=tr.GetComponent<Renderer>();
+            if(p.aim?.capture?.slots!=null)
+                foreach(var slot in p.aim.capture.slots){
+                    nodes.TryGetValue(slot.node,out slot.target);
+                    if(!string.IsNullOrEmpty(slot.gate?.node))nodes.TryGetValue(slot.gate.node,out slot.gate.target);
+                }
+            if(p.collection?.stages?.Length>1){
+                foreach(var stage in p.collection.stages)
+                    if(!nodes.TryGetValue(stage.node,out stage.root))throw new InvalidOperationException("Missing stage "+stage.node);
+                foreach(var root in cam.gameObject.scene.GetRootGameObjects())
+                    if(root.TryGetComponent(out NativeObservedMotion motion)&&motion.startControl==p.start){c.motion=motion;break;}
+            }
+        }
+#endif
+        static KeyCode Parse(string name){
+            if(string.IsNullOrEmpty(name))return KeyCode.None;
+            if(name.Length==1&&name[0]>='0'&&name[0]<='9')return (KeyCode)((int)KeyCode.Alpha0+name[0]-'0');
+            if(string.Equals(name,"Shift",StringComparison.OrdinalIgnoreCase))return KeyCode.LeftShift;
+            if(string.Equals(name,"Enter",StringComparison.OrdinalIgnoreCase))return KeyCode.Return;
+            if(name.StartsWith("Arrow"))name=name.Substring(5)+"Arrow";
+            return Enum.TryParse<KeyCode>(name,true,out var code)?code:KeyCode.None;
+        }
+        void Awake(){
+            home=eye.transform.position;originalFov=eye.fieldOfView;
+            viewport=GetComponent<NativeViewportController>();
+            foreach(var k in profile.keys??Array.Empty<Binding>())k.key=Parse(k.code);
+        }
+        void OnEnable(){NativeInteractionUI.ControlInvoked+=Press;}
+        void Start(){UpdateExpandButton();if(HasRules)PrepareRulePanel();}
+        void OnDisable(){
+            NativeInteractionUI.ControlInvoked-=Press;
+            ClearPanelEvents();
+            // A scene can unload the UIDocument before this camera. Stop
+            // layout and input callbacks before unwinding the full viewport.
+            running=false;
+            if(expanded)ToggleViewport();
+            ReleaseActor();
+            ReleaseGrid();
+            ReleaseRules();
+            HideResult();
+            ClearShots();
+            if(frame!=null){frame.RemoveFromHierarchy();frame=null;}
+        }
+        void Press(NativeInteractionUI owner,string id){
+            if(owner!=ui)return;
+            if(Owns(id)){
+                var binding=Array.Find(ui.bindings,b=>b.id==id);
+                if(binding!=null)ui.FindControl(binding.elementName)?.Blur();
+            }
+            if(!string.IsNullOrEmpty(profile.expand)&&id==profile.expand){ToggleViewport();return;}
+            if(HandleRuleControl(id))return;
+            if(running&&profile?.rules?.ui?.folds?.Length>0)SyncRuleFolds();
+            if(id==profile.start||(ended&&(id==flow?.again||id==course?.again||id==inertia?.again||id==grid?.again||id==profile.rules?.again))){Restart();return;}
+            if(!running)return;
+            if(grid!=null){GridClick(id);return;}
+            var a=profile.aim;
+            if(waiting){if(id==a?.control)NextStage();return;}
+            if(id==a?.control)Toggle();
+            else if(id==a?.capture?.button)Shoot();
+        }
+        void SetButton(string id,string text){
+            if(string.IsNullOrEmpty(text))return;
+            var item=Array.Find(ui.bindings,b=>b.id==id);
+            if(item!=null&&ui.FindControl(item.elementName) is Button button)button.text=text;
+        }
+        public void Restart(){
+            elapsed=0;
+            HideResult();
+            running=true;dragging=false;
+            eye.transform.position=home;eye.fieldOfView=originalFov;
+            yaw=profile.yaw;pitch=profile.pitch;Orient();
+            if(profile.actor?.target)StartActor();
+            foreach(string key in profile.reveal??Array.Empty<string>()){
+                ui.SetSourceDisplay(key,false,false);
+                var v=ui.FindControl(key);if(v!=null)v.style.display=DisplayStyle.Flex;
+            }
+            SetButton(profile.start,profile.startLabel);
+            ClearShots();
+            if(profile.aim?.fovs?.Length>0){
+                aiming=false;zoom=0;SetButton(profile.aim.control,profile.aim.off);
+                if(frame!=null)frame.style.display=DisplayStyle.None;
+                remaining=profile.aim.capture?.amount??0;filled=0;Counter();
+            }
+            if(flow!=null)EnterStage(0);
+            if(grid!=null)StartGrid(0);
+            if(HasRules)StartRules();
+        }
+        void Orient(){eye.transform.rotation=Quaternion.Euler(-pitch*Mathf.Rad2Deg,-yaw*Mathf.Rad2Deg,0);}
+        void Move(Vector2 velocity,Vector2 rotate,float dt){
+            if(profile.actor?.target){MoveActor(velocity,dt);return;}
+            yaw+=rotate.x*dt;pitch=Mathf.Clamp(pitch+rotate.y*dt,-1.56f,1.56f);
+            Orient();
+            eye.transform.position+=Quaternion.Euler(0,-yaw*Mathf.Rad2Deg,0)*new Vector3(velocity.x,0,velocity.y)*dt;
+        }
+        public void Hold(string key,float dt){
+            if(HasRules){StepRules(dt,new[]{key},new[]{key});return;}
+            if(grid!=null){GridKey(Parse(key));GridStep(dt);return;}
+            if(inertia!=null){
+                var keys=new[]{key};
+                StepActor(dt,keys,keys);return;
+            }
+            var k=Array.Find(profile.keys,b=>b.code==key);
+            if(running&&k!=null)Move(new Vector2(k.right,k.forward),new Vector2(k.yaw,k.pitch),dt);
+        }
+        public void Drag(float dx,float dy){
+            if(HasRules&&running&&ruleMove!=null){RuleDrag(dx,dy);return;}
+            var d=profile.drag;
+            if(running&&d!=null)Move(Vector2.zero,new Vector2(dx*d.x,dy*d.y),1);
+        }
+
+        void ApplyClocks(){
+            foreach(var clock in profile.clocks??Array.Empty<Clock>()){
+                if(!clock.target)continue;
+                if(properties==null)properties=new MaterialPropertyBlock();
+                clock.target.GetPropertyBlock(properties);
+                properties.SetFloat(clock.property,clock.initial+clock.rate*elapsed);
+                clock.target.SetPropertyBlock(properties);
+            }
+        }
+        void Update(){
+            if(expanded&&NativeSceneInput.Down(KeyCode.Escape))ToggleViewport();
+            if(HasRules){
+                if(RulePanelInput())return;
+                if(!running){StepPreview(Time.deltaTime);return;}
+            }
+            if(!running)return;
+            if(HasRules){if(Time.deltaTime>0)StepRules(Time.deltaTime,null,null);return;}
+            if(grid!=null){if(Time.deltaTime>0)UpdateGrid(Time.deltaTime);return;}
+            if(profile.actor?.target){StepActor(Time.deltaTime,null,null);return;}
+            if(waiting&&(NativeSceneInput.Down(Parse(StageNow.key))||NativeSceneInput.Down(KeyCode.KeypadEnter))){
+                NextStage();return;
+            }
+            TickClock(Time.deltaTime);
+            if(flow!=null&&hintUntil>0&&elapsed>=hintUntil){
+                hintUntil=0;Hint(aiming?StageNow.aimHint:StageNow.hint);
+            }
+            ApplyClocks();
+            Vector2 v=Vector2.zero,r=Vector2.zero;
+            float cap=0;
+            foreach(var b in profile.keys)if(NativeSceneInput.Held(b.key)){
+                Vector2 input=new Vector2(b.right,b.forward);
+                v+=input;cap=Mathf.Max(input.magnitude,cap);
+                r+=new Vector2(b.yaw,b.pitch);
+            }
+            if(v!=Vector2.zero||r!=Vector2.zero)Move(Vector2.ClampMagnitude(v,cap),r,Time.deltaTime);
+            var pos=NativeSceneInput.Pointer();
+            bool inside=!ui.OverControl(pos)&&(!viewport||viewport.TryPointer(pos,out _));
+            var d=profile.drag;var a=profile.aim;
+            if(d!=null){
+                if(inside&&NativeOrbitControls.MouseDown(d.button)){dragging=true;moved=false;last=pos;}
+                if(dragging){
+                    var change=pos-last;last=pos;
+                    if(change.sqrMagnitude>=2){moved=true;Drag(change.x,-change.y);}
+                    if(!NativeOrbitControls.MouseHeld(d.button)){
+                        dragging=false;if(!moved&&inside&&a!=null&&a.tap==d.button)Toggle();
+                    }
+                }
+            }
+            if(a==null||a.fovs==null||a.fovs.Length==0)return;
+            if(NativeSceneInput.Down(Parse(a.code)))Toggle();
+            if(!aiming)return;
+            if(NativeSceneInput.Down(Parse(a.zoomIn)))Zoom(1);
+            if(NativeSceneInput.Down(Parse(a.zoomOut)))Zoom(-1);
+            var s=a.capture;
+            if(s?.slots==null)return;
+            if(NativeSceneInput.Down(Parse(s.code))||(inside&&s.mouse&&NativeSceneInput.Press()))Shoot();
+            var target=Subject(s);
+            if(caption!=null)caption.text=Describe(target);
+        }
+        static Label Tag(VisualElement parent){
+            var el=new Label{pickingMode=PickingMode.Ignore};
+            var s=el.style;
+            s.position=Position.Absolute;s.backgroundColor=new Color(.06f,.15f,.16f,.8f);s.color=Color.white;
+            s.unityTextAlign=TextAnchor.MiddleCenter;s.fontSize=12;s.paddingLeft=s.paddingRight=6;
+            s.height=24;parent.Add(el);return el;
+        }
+        void Frame(Aim a){
+            var canvas=ui.MainCanvas;
+            if(canvas==null)return;
+            frame=new VisualElement{name="native-viewfinder",pickingMode=PickingMode.Ignore};
+            var s=frame.style;s.position=Position.Absolute;
+            s.left=Length.Percent(a.x*100);s.top=Length.Percent(a.y*100);
+            s.width=Length.Percent(a.w*100);s.height=Length.Percent(a.h*100);
+            s.borderTopWidth=s.borderBottomWidth=s.borderLeftWidth=s.borderRightWidth=1;
+            s.borderLeftColor=s.borderRightColor=s.borderBottomColor=s.borderTopColor=new Color(1,1,1,.65f);
+            for(int i=0;i<4;i++){
+                var shade=new VisualElement{pickingMode=PickingMode.Ignore};
+                var mask=shade.style;
+                mask.backgroundColor=new Color(.06f,.08f,.09f,.25f);mask.position=Position.Absolute;
+                mask.left=mask.right=mask.top=mask.bottom=0;
+                if(i==0||i==1){
+                    mask.left=Length.Percent(-100);mask.right=Length.Percent(-100);
+                    if(i==0){mask.top=Length.Percent(-100);mask.bottom=Length.Percent(100);}
+                    else{mask.top=Length.Percent(100);mask.bottom=Length.Percent(-100);}
+                }else if(i==2){mask.left=Length.Percent(-100);mask.right=Length.Percent(100);}
+                else{mask.right=Length.Percent(-100);mask.left=Length.Percent(100);}
+                frame.Add(shade);
+            }
+            canvas.style.overflow=Overflow.Hidden;
+            var marker=new Label("○"){pickingMode=PickingMode.Ignore};
+            marker.style.position=Position.Absolute;marker.style.left=marker.style.right=marker.style.top=marker.style.bottom=0;
+            marker.style.fontSize=22;marker.style.color=Color.white;marker.style.unityTextAlign=TextAnchor.MiddleCenter;
+            frame.Add(marker);
+            caption=Tag(frame);caption.style.bottom=10;caption.style.left=Length.Percent(45);
+            focal=Tag(frame);focal.style.top=focal.style.right=10;
+            canvas.Add(frame);
+        }
+        public void Toggle(){
+            var a=profile.aim;
+            if(!running||waiting||!(a?.fovs?.Length>0))return;
+            aiming=!aiming;
+            if(frame==null)Frame(a);
+            if(frame!=null)frame.style.display=aiming?DisplayStyle.Flex:DisplayStyle.None;
+            SetButton(a.control,aiming?a.on:a.off);
+            Zoom(0);
+            if(flow!=null){hintUntil=0;Hint(aiming?StageNow.aimHint:StageNow.hint);}
+        }
+        public void Zoom(int step){
+            var levels=profile.aim.fovs;
+            zoom=Mathf.Clamp(zoom+step,0,levels.Length-1);
+            eye.fieldOfView=aiming?levels[zoom]:originalFov;
+            if(focal!=null)focal.text=(Mathf.Tan(originalFov*Mathf.Deg2Rad*.5f)/Mathf.Tan(eye.fieldOfView*Mathf.Deg2Rad*.5f)).ToString("0.0#")+"×";
+        }
+        void ClearShots(){
+            foreach(var slot in profile?.aim?.capture?.slots??Array.Empty<Slot>()){
+                if(slot.image){slot.image.Release();Destroy(slot.image);slot.image=null;}
+                if(ui)ui.FindControl(slot.key)?.Q<Image>("native-thumb")?.RemoveFromHierarchy();
+                if(ui)ui.FindControl(slot.key)?.Q<Label>("native-caption")?.RemoveFromHierarchy();
+            }
+        }
+        Slot Subject(Capture c){
+            Slot result=null;var a=profile.aim;
+            float best=float.MaxValue;
+            foreach(var slot in c.slots){
+                if(!slot.target||!slot.target.gameObject.activeInHierarchy)continue;
+                var p=eye.WorldToViewportPoint(slot.target.position);
+                if(p.z<=0||p.x<a.x||p.x>a.x+a.w||1-p.y<a.y||1-p.y>a.y+a.h)continue;
+                var score=Mathf.Pow((p.x-.5f)/a.w,2)+Mathf.Pow((p.y-.5f)/a.h,2);
+                if(score<best){result=slot;best=score;}
+            }
+            return result;
+        }
+        void Counter(){
+            var c=profile.aim?.capture;
+            if(string.IsNullOrEmpty(c?.format)||!(ui.FindControl(c.countKey) is TextElement label))return;
+            int n=-1;
+            label.text=System.Text.RegularExpressions.Regex.Replace(c.format,"[0-9]+",m=>{
+                ++n;return n==c.cost?remaining.ToString():n==c.gain?filled.ToString():m.Value;});
+        }
+        public void Shoot(){
+            var c=profile.aim?.capture;
+            if(!running||waiting||!aiming||remaining<=0||c?.slots==null||!eye.targetTexture)return;
+            remaining--;
+            var slot=Subject(c);
+            if(flow!=null)ShotNotice(slot);
+            if(slot!=null&&Ready(slot)&&!slot.image&&ui.FindControl(slot.key) is VisualElement host){
+                var p=eye.WorldToViewportPoint(slot.target.position);
+                var size=Mathf.Clamp(c.size,.02f,1);
+                var origin=new Vector2(Mathf.Clamp(p.x-size/2,0,1-size),Mathf.Clamp(p.y-size/2,0,1-size));
+                var tex=new RenderTexture(300,Mathf.Max(1,Mathf.RoundToInt(300/eye.aspect)),0,RenderTextureFormat.ARGB32){hideFlags=HideFlags.DontSave};
+                var old=RenderTexture.active;
+                try{Graphics.Blit(eye.targetTexture,tex,new Vector2(size,size),origin);}
+                finally{RenderTexture.active=old;}
+                slot.image=tex;
+                var image=new Image{name="native-thumb",pickingMode=PickingMode.Ignore,image=tex,scaleMode=ScaleMode.ScaleToFit};
+                image.style.position=Position.Absolute;
+                image.style.left=image.style.top=image.style.right=image.style.bottom=0;
+                host.Add(image);
+                if(flow!=null){
+                    var label=Tag(host);label.name="native-caption";label.text=slot.label;
+                    label.style.height=14;label.style.fontSize=10;label.style.bottom=label.style.left=label.style.right=0;
+                    label.style.paddingLeft=label.style.paddingRight=0;
+                }
+                filled++;
+            }
+            Counter();
+            if(flow!=null)CheckProgress();
+        }
+    }
+}

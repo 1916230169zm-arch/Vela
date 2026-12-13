@@ -1,0 +1,55 @@
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace __NAMESPACE__
+{
+    [RequireComponent(typeof(Camera)), DisallowMultipleComponent]
+    public sealed class NativeClipPlanes : MonoBehaviour
+    {
+        const int Limit=8;
+        [Tooltip("世界空间裁剪面，XYZ 是法向量，W 是常数。保留法向量一侧。")]
+        public Vector4[] planes;
+        // Use per-import uniforms so the same surface works for both
+        // MeshRenderers and batches submitted with DrawMeshInstanced.
+        static readonly int Count=Shader.PropertyToID("_ClipCount___IMPORT_ID__");
+        static readonly int Equations=Shader.PropertyToID("_ClipPlanes___IMPORT_ID__");
+        readonly Vector4[] values=new Vector4[Limit];
+        bool active;
+
+        public static void Apply(Camera view, Vector4[] next)
+        {
+            if(!view)return;
+            var clip=view.GetComponent<NativeClipPlanes>();
+            if(!clip && (next==null||next.Length==0))return;
+            if(!clip)clip=view.gameObject.AddComponent<NativeClipPlanes>();
+            clip.planes=next;
+        }
+
+        void OnPreCull()
+        {
+            int count=Mathf.Min(Limit,planes?.Length??0);
+            if(count==0)return;
+            System.Array.Copy(planes,values,count);
+            Shader.SetGlobalVectorArray(Equations,values);
+            Shader.SetGlobalFloat(Count,count);
+            active=true;
+        }
+        void OnPostRender()
+        {
+            if(!active)return;
+            Shader.SetGlobalFloat(Count,0);
+            active=false;
+        }
+        void OnEnable(){
+            RenderPipelineManager.beginCameraRendering+=Begin;
+            RenderPipelineManager.endCameraRendering+=End;
+        }
+        void Begin(ScriptableRenderContext context,Camera eye){if(eye.gameObject==gameObject)OnPreCull();}
+        void End(ScriptableRenderContext context,Camera eye){if(eye.gameObject==gameObject)OnPostRender();}
+        void OnDisable(){
+            RenderPipelineManager.beginCameraRendering-=Begin;
+            RenderPipelineManager.endCameraRendering-=End;
+            OnPostRender();
+        }
+    }
+}

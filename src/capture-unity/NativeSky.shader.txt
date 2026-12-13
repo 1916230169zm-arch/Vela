@@ -1,0 +1,41 @@
+Shader "Three to Unity/__IMPORT_ID__/Panoramic Sky" {
+Properties {_Panorama("Captured sky",2D)="white"{} [HideInInspector] _FarDepth("Panorama backdrop",Float)=0}
+SubShader { Tags {"Queue"="Background" "RenderType"="Background" "PreviewType"="Skybox"} Cull Off ZWrite Off
+ Pass {
+ CGPROGRAM
+ #pragma vertex vert
+ #pragma fragment frag
+ #include "UnityCG.cginc"
+ sampler2D _Panorama;
+ float _BackgroundDelta___IMPORT_ID__,_FarDepth;
+ sampler3D _NativeSrp___IMPORT_ID__Grade;
+ float4 _NativeSrp___IMPORT_ID__Domain;
+ struct v2f {float4 pos:SV_POSITION;float3 dir:TEXCOORD0;};
+ v2f vert(appdata_base v){
+   v2f o;o.pos=UnityObjectToClipPos(v.vertex);o.dir=v.vertex.xyz;
+   if(_FarDepth>.5){
+     #if defined(UNITY_REVERSED_Z)
+     o.pos.z=0;
+     #else
+     o.pos.z=o.pos.w;
+     #endif
+   }
+   return o;
+ }
+ float4 frag(v2f i):SV_Target{float3 d=normalize(i.dir);float2 uv=float2(atan2(-d.z,d.x)*.15915494+.5,asin(d.y)*.31830989+.5);
+ float3 c=tex2D(_Panorama,uv).rgb*(1+_BackgroundDelta___IMPORT_ID__);
+ float2 domain=_NativeSrp___IMPORT_ID__Domain.xy;
+ if(domain.y>1&&domain.x>0){
+   #if defined(UNITY_COLORSPACE_GAMMA)
+   c=GammaToLinearSpace(c);
+   #endif
+   float3 u=pow(saturate(c/domain.x),1./3.);
+   c=tex3D(_NativeSrp___IMPORT_ID__Grade,(u*(domain.y-1)+.5)/domain.y).rgb;
+   #if !defined(UNITY_COLORSPACE_GAMMA)
+   c=GammaToLinearSpace(c);
+   #endif
+ }
+ return float4(c,1);}
+ ENDCG
+ }}
+}

@@ -1,0 +1,6 @@
+using UnityEngine;
+namespace __NAMESPACE__ {
+    public sealed class NativeVertexClip : ScriptableObject {
+        [HideInInspector] public byte[] samples;
+    }
+}

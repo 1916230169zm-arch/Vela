@@ -1,0 +1,60 @@
+using System;
+using UnityEngine;
+using UnityEngine.UIElements;
+
+namespace __NAMESPACE__
+{
+    [DefaultExecutionOrder(650)]
+    public sealed class NativeProjectedLabels : MonoBehaviour
+    {
+        [Serializable] public sealed class LabelAnchor
+        {
+            public string element;
+            public Vector3 anchor;
+            public Vector2 pivot;
+            [NonSerialized] public VisualElement widget;
+        }
+        public NativeInteractionUI sourceUI;
+        public Camera view;
+        public LabelAnchor[] labels;
+        VisualElement canvas;
+
+        void LateUpdate()
+        {
+            if(!sourceUI||!view||labels==null)return;
+            if(canvas==null||canvas.panel==null)canvas=sourceUI.MainCanvas;
+            if(canvas==null||canvas.panel==null)return;
+            var bounds=canvas.worldBound;
+            if(!(bounds.width>0&&bounds.height>0))return;
+            foreach(var label in labels){
+                var widget=label.widget;
+                if(widget==null||widget.panel==null)
+                    widget=label.widget=sourceUI.Document.rootVisualElement?.Q<VisualElement>(label.element);
+                if(widget==null||widget.parent==null)continue;
+                var p=view.WorldToViewportPoint(label.anchor);
+                bool inside=p.z>=view.nearClipPlane&&p.z<=view.farClipPlane&&p.x>=0&&p.x<=1&&p.y>=0&&p.y<=1;
+                if(!(widget.layout.width>0&&widget.layout.height>0))continue;
+                // Leave display and visibility to the source's own UI rules.
+                // Parking out-of-frame labels off the panel also prevents picking.
+                var screen=inside?new Vector2(bounds.xMin+p.x*bounds.width,bounds.yMax-p.y*bounds.height):
+                    new Vector2(-widget.worldBound.width-1,-widget.worldBound.height-1);
+                var local=widget.parent.WorldToLocal(screen);
+                widget.style.left=local.x-label.pivot.x*widget.layout.width;
+                widget.style.top=local.y-label.pivot.y*widget.layout.height;
+            }
+        }
+
+#if UNITY_EDITOR
+        [Serializable] sealed class Manifest { public LabelAnchor[] labels=Array.Empty<LabelAnchor>(); }
+        public static void Install(string source,NativeInteractionUI ui,Camera camera)
+        {
+            string file=source+"/native-projected-labels.json";
+            if(!camera||!ui||!System.IO.File.Exists(file))return;
+            var data=JsonUtility.FromJson<Manifest>(System.IO.File.ReadAllText(file));
+            if(data?.labels==null||data.labels.Length==0)return;
+            var component=ui.gameObject.AddComponent<NativeProjectedLabels>();
+            component.sourceUI=ui;component.view=camera;component.labels=data.labels;
+        }
+#endif
+    }
+}

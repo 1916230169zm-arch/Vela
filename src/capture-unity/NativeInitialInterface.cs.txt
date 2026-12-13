@@ -1,0 +1,58 @@
+using System;
+using UnityEngine;
+using UnityEngine.UIElements;
+
+namespace __NAMESPACE__
+{
+    public sealed class NativeInitialInterface : MonoBehaviour
+    {
+        [Serializable] public class Change {
+            public string target,label,visibility,textValue,image;
+            public string[] flags;
+            public bool visible,hidden,cssHidden,disabled,@checked;
+            public float x,y,w,h,value,opacity;
+            public Color color,background;
+            public Texture2D texture;
+        }
+        [Serializable] public class State {public string control;public bool drawing;public Change[] items;}
+        public NativeInteractionUI sourceUI;
+        public State[] states;
+        bool leftInitial;
+
+        void OnEnable(){
+            NativeInteractionUI.ControlInvoked+=OnChoice;NativeInteractionUI.CanvasStarted+=OnStroke;
+        }
+        void OnDisable(){
+            NativeInteractionUI.ControlInvoked-=OnChoice;NativeInteractionUI.CanvasStarted-=OnStroke;
+        }
+        void OnChoice(NativeInteractionUI ui,string id){Select(ui,id,false);}
+        void OnStroke(NativeInteractionUI ui,string key){if(!leftInitial)Select(ui,key,true);}
+        void Select(NativeInteractionUI ui,string id,bool drawing){
+            if(ui!=sourceUI||states==null)return;
+            var state=Array.Find(states,s=>s.control==id&&s.drawing==drawing);if(state==null)return;
+            leftInitial=true;
+            foreach(var change in state.items){
+                var el=ui.Document.rootVisualElement.Q<VisualElement>(change.target);
+                if(el==null)continue;
+                foreach(var flag in change.flags){
+                    switch(flag){
+                        case "text":if(el is TextElement text)text.text=change.label??"";break;
+                        case "display":ui.SetSourceDisplay(change.target,change.hidden,change.cssHidden||!change.visible&&!change.hidden);break;
+                        case "enabled":el.SetEnabled(!change.disabled);break;
+                        case "color":el.style.color=change.color;break;
+                        case "background":el.style.backgroundColor=change.background;break;
+                        case "opacity":el.style.opacity=change.opacity;break;
+                        case "visibility":el.style.visibility=change.visibility=="hidden"||change.visibility=="collapse"?Visibility.Hidden:Visibility.Visible;break;
+                        case "image":el.style.backgroundImage=change.texture?new StyleBackground(change.texture):new StyleBackground(StyleKeyword.None);break;
+                        case "value":if(el is Slider slider)slider.SetValueWithoutNotify(change.value);break;
+                        case "checked":if(el is Toggle toggle)toggle.SetValueWithoutNotify(change.@checked);break;
+                        case "field":if(el is TextField field)field.SetValueWithoutNotify(change.textValue);break;
+                        case "rect":
+                            el.style.left=Length.Percent(100*change.x);el.style.top=Length.Percent(100*change.y);
+                            el.style.width=Length.Percent(100*change.w);el.style.height=Length.Percent(100*change.h);break;
+                    }
+                }
+            }
+        }
+    }
+}

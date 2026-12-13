@@ -1,0 +1,308 @@
+Shader "Three to Unity/__IMPORT_ID__/SRP Surface" {
+Properties {
+ _MainTex ("Albedo",2D)="white"{} _Tint("Linear tint",Vector)=(1,1,1,1)
+ _SourceView("Captured view detail",2D)="black"{}
+ [HideInInspector]_SourceViewX("Source projection X",Vector)=(0,0,0,0)
+ [HideInInspector]_SourceViewY("Source projection Y",Vector)=(0,0,0,0)
+ [HideInInspector]_SourceViewW("Source projection W",Vector)=(0,0,0,1)
+ [HideInInspector]_SourceEye("Source eye in mesh space",Vector)=(0,0,0,1)
+ _OpacityTex("Opacity (green)",2D)="white"{}
+ [HideInInspector]_OpacityU("Opacity U",Vector)=(1,0,0,0)
+ [HideInInspector]_OpacityV("Opacity V",Vector)=(0,1,0,0)
+ [HideInInspector]_OpacityOptions("Opacity sampling",Vector)=(1001,1001,0,0)
+ _NormalStrengthY("Normal strength Y",Float)=0
+ _NormalU("Normal texture U",Vector)=(1,0,0,0)
+ _NormalV("Normal texture V",Vector)=(0,1,0,0)
+ [Toggle]_FlatShading("Flat shading",Float)=0
+ [HideInInspector]_LinearData("Linear normal roughness metalness",Vector)=(0,0,0,0)
+ _NormalMap("Normal RGB",2D)="bump"{} _NormalStrength("Normal strength",Float)=0
+ _RoughMap("Roughness (green)",2D)="white"{} _Roughness("Roughness",Range(0,1))=.8
+ _MetalMap("Metalness (blue)",2D)="white"{} _Metallic("Metalness",Range(0,1))=0
+ _EmissionMap("Emission map",2D)="white"{} _Emission("Linear emission",Vector)=(0,0,0,1)
+ _Cutoff("Alpha cutoff",Range(0,1))=0 _UseColor("Use vertex colors",Float)=0
+ _Unlit("Unlit",Float)=0 _Flip("Flip V",Float)=0
+ _ShadowFraction("Direct light in sampled surface",Range(0,1))=0
+ [Toggle]_SunReceiver("Receive directional shadows",Float)=1
+ _CapturedSun("Captured direct radiance",Vector)=(0,0,0,0)
+ _EnvironmentSky("Environment upper radiance",Vector)=(0,0,0,0)
+ _EnvironmentGround("Environment lower radiance",Vector)=(0,0,0,0)
+ _EnvironmentEquator("Environment horizon radiance",Vector)=(0,0,0,0)
+ _HorizonX("Horizon X gradient",Vector)=(0,0,0,0)
+ _HorizonZ("Horizon Z gradient",Vector)=(0,0,0,0)
+ _HorizonAxes("Horizon axis contrast",Vector)=(0,0,0,0)
+ _GlossSky("Reflected upper radiance",Vector)=(0,0,0,0)
+ _GlossGround("Reflected lower radiance",Vector)=(0,0,0,0)
+ _GlossEquator("Reflected horizon radiance",Vector)=(0,0,0,0)
+ [Toggle]_UseFog("Scene fog",Float)=1
+ _Atmosphere("Source atmospheric scattering",3D)=""{}
+ [HideInInspector]_AtmosphereGrid("Atmosphere sample coordinates",Vector)=(0,0,0,0)
+ [Enum(Repeat,1000,Clamp,1001,Mirror,1002)]_WrapS("Albedo horizontal wrap",Float)=1000
+ [Enum(Repeat,1000,Clamp,1001,Mirror,1002)]_WrapT("Albedo vertical wrap",Float)=1000
+ _InstanceColor("Instance tint",Color)=(1,1,1,1)
+ [HideInInspector]_SpriteFrame("Pivot and roll",Vector)=(0,0,0,0)
+ [Toggle]_FixedSprite("Screen size",Float)=0
+ [Enum(UnityEngine.Rendering.CompareFunction)]_DepthMode("Depth test",Float)=4
+ [HideInInspector]_HasRoughMap("Has rough map",Float)=0 [HideInInspector]_HasMetalMap("Has metal map",Float)=0
+ [Enum(UnityEngine.Rendering.CullMode)]_Cull("Cull",Float)=2 [Toggle]_ZWrite("Depth write",Float)=1
+ [Enum(Off,0,RGBA,15)]_ColorMask("Color write",Float)=15
+ [Enum(UnityEngine.Rendering.BlendMode)]_SrcBlend("Source blend",Float)=1 [Enum(UnityEngine.Rendering.BlendMode)]_DstBlend("Dest blend",Float)=0
+ _TransmissionWeight("Transmission",Range(0,1))=0
+ _Ior("Index of refraction",Float)=1.5
+}
+SubShader {
+ Tags {"RenderType"="Opaque"}
+ Cull [_Cull] ZWrite [_ZWrite] ZTest [_DepthMode]
+ CGINCLUDE
+ #include "UnityCG.cginc"
+ sampler2D _MainTex,_OpacityTex,_NormalMap,_EmissionMap,_MetalMap,_RoughMap,_SourceView;
+ float4 _MainTex_ST,_MainTex_TexelSize,_Tint,_Emission,_OpacityU,_OpacityV,_OpacityOptions,_OpacityTex_TexelSize;
+ float4 _SourceViewX,_SourceViewY,_SourceViewW,_SourceEye,_SpriteFrame;
+ float4 _NormalU,_NormalV,_LinearData,_CapturedSun,_EnvironmentSky,_EnvironmentGround,_EnvironmentEquator;
+ float4 _HorizonX,_HorizonZ,_HorizonAxes;
+ float4 _GlossSky,_GlossGround,_GlossEquator,_AtmosphereGrid;
+ sampler3D _Atmosphere;
+ float _FixedSprite,_Flip,_WrapS,_WrapT,_UseFog,_Cutoff,_UseColor,_Unlit,_FlatShading,_Cull;
+ float _Roughness,_Metallic,_NormalStrength,_NormalStrengthY,_HasMetalMap,_HasRoughMap;
+ float _TransmissionWeight,_Ior,_SunReceiver,_ShadowFraction,_EnvironmentDelta___IMPORT_ID__;
+ float _ClipCount___IMPORT_ID__;
+ float4 _ClipPlanes___IMPORT_ID__[8];
+ int _NativeSrp___IMPORT_ID__Count;
+ float4 _NativeSrp___IMPORT_ID__Positions[32],_NativeSrp___IMPORT_ID__Directions[32];
+ float4 _NativeSrp___IMPORT_ID__Colors[32],_NativeSrp___IMPORT_ID__Params[32];
+ float4 _NativeSrp___IMPORT_ID__Sky,_NativeSrp___IMPORT_ID__Ground,_NativeSrp___IMPORT_ID__Middle;
+ float4 _NativeSrp___IMPORT_ID__Fog,_NativeSrp___IMPORT_ID__FogColor,_NativeSrp___IMPORT_ID__Domain;
+ sampler3D _NativeSrp___IMPORT_ID__Grade;
+ float4x4 _NativeSrp___IMPORT_ID__VP;
+ float4 _NativeSrp___IMPORT_ID__Filter;
+ sampler2D _NativeSrp___IMPORT_ID__Shadow;
+ UNITY_INSTANCING_BUFFER_START(Props)
+   UNITY_DEFINE_INSTANCED_PROP(float4,_InstanceColor)
+ UNITY_INSTANCING_BUFFER_END(Props)
+ struct Vertex {
+    float4 pos:POSITION; float3 normal:NORMAL; float2 uv:TEXCOORD0; float4 tint:COLOR;
+    UNITY_VERTEX_INPUT_INSTANCE_ID
+ };
+ struct Vary {
+    float4 pos:SV_POSITION;float2 uv:TEXCOORD0;float4 tint:TEXCOORD1;
+    float3 world:TEXCOORD2;float3 normal:TEXCOORD3;
+    #ifdef THREE_SOURCE_VIEW
+    float3 projected:TEXCOORD4;float3 sourceEye:TEXCOORD5;
+    #endif
+ };
+ Vary vert(Vertex v){
+    UNITY_SETUP_INSTANCE_ID(v);
+    Vary o;
+    o.world=mul(unity_ObjectToWorld,v.pos).xyz;
+    if(_SpriteFrame.w>.5){
+       float2 size=float2(length(unity_ObjectToWorld._m00_m10_m20),length(unity_ObjectToWorld._m01_m11_m21));
+       float3 origin=unity_ObjectToWorld._m03_m13_m23;
+       if(_FixedSprite>.5&&unity_OrthoParams.w==0)size*=-mul(UNITY_MATRIX_V,float4(origin,1)).z;
+       float2 d=(v.pos.xy+.5-_SpriteFrame.xy)*size;
+       float s,c;sincos(_SpriteFrame.z,s,c);
+       o.world=origin+UNITY_MATRIX_V._m00_m01_m02*(c*d.x-s*d.y)+UNITY_MATRIX_V._m10_m11_m12*(s*d.x+c*d.y);
+    }
+    o.pos=UnityWorldToClipPos(o.world);
+    o.normal=UnityObjectToWorldNormal(v.normal);
+    o.tint=_Tint*lerp(1,v.tint,_UseColor)*UNITY_ACCESS_INSTANCED_PROP(Props,_InstanceColor);
+    o.uv=v.uv;
+    #ifdef THREE_SOURCE_VIEW
+    o.projected=float3(dot(_SourceViewX,v.pos),dot(_SourceViewY,v.pos),dot(_SourceViewW,v.pos));
+    o.sourceEye=mul(unity_ObjectToWorld,_SourceEye).xyz;
+    #endif
+    return o;
+ }
+ float3 radiance(float3 c){
+    #ifdef UNITY_COLORSPACE_GAMMA
+    return GammaToLinearSpace(c);
+    #else
+    return c;
+    #endif
+ }
+ float3 channels(float3 c,float isLinear){
+    #ifndef UNITY_COLORSPACE_GAMMA
+    if(isLinear<.5)return LinearToGammaSpace(c);
+    #endif
+    return c;
+ }
+ float wrapCoord(float u,float mode,float h){
+    if(mode==1002)u=1-abs(frac(u*.5)*2-1);
+    return mode==1001||mode==1002?clamp(u,h,1-h):u;
+ }
+ float4 sampleBase(Vary i,out float2 uv){
+    [unroll]for(int j=0;j<8;j++)if(j<_ClipCount___IMPORT_ID__)clip(dot(_ClipPlanes___IMPORT_ID__[j],float4(i.world,1)));
+    uv=TRANSFORM_TEX(i.uv,_MainTex);
+    if(_Flip>.5)uv.y=1-uv.y;
+    float2 tc=float2(wrapCoord(uv.x,_WrapS,.5*_MainTex_TexelSize.x),wrapCoord(uv.y,_WrapT,.5*_MainTex_TexelSize.y));
+    float4 tex=tex2D(_MainTex,tc);
+    if(_OpacityOptions.w>.5){
+       float3 baseUV=float3(i.uv,1);
+       float2 a=float2(dot(_OpacityU.xyz,baseUV),dot(_OpacityV.xyz,baseUV));
+       if(_OpacityOptions.z>.5)a.y=1-a.y;
+       a=float2(wrapCoord(a.x,_OpacityOptions.x,.5*_OpacityTex_TexelSize.x),wrapCoord(a.y,_OpacityOptions.y,.5*_OpacityTex_TexelSize.y));
+       tex.a*=channels(tex2D(_OpacityTex,a).rgb,0).g;
+    }
+    tex.a*=i.tint.a;
+    clip(tex.a-max(.00001,_Cutoff));
+    #ifdef THREE_SOURCE_VIEW
+    float2 q=i.projected.xy/max(.0001,i.projected.z)*.5+.5;
+    float2 edge=min(q,1-q);
+    float align=dot(normalize(i.sourceEye-i.world),normalize(_WorldSpaceCameraPos-i.world));
+    float4 detail=tex2D(_SourceView,saturate(q));
+    tex.rgb=lerp(tex.rgb,detail.rgb,step(.0001,i.projected.z)*saturate(min(edge.x,edge.y)*160)*smoothstep(.9,.995,align)*detail.a);
+    #endif
+    tex.rgb=radiance(tex.rgb)*i.tint.rgb;
+    return tex;
+ }
+ float4 depthPixel(Vary i):SV_Target{float2 uv;sampleBase(i,uv);return 0;}
+ float visibility(float3 world,float3 n,float softness){
+    float4 f=_NativeSrp___IMPORT_ID__Filter;
+    float4 p=mul(_NativeSrp___IMPORT_ID__VP,float4((world+n*f.w)*float3(1,1,-1),1));
+    float3 uv=p.xyz/max(.000001,p.w);
+    if(any(uv<0)||any(uv>1))return 1;
+    float sum=0;
+    [unroll]for(int j=0;j<4;j++){
+       float2 offset=float2(j%2-.5,j/2-.5)*f.xy*softness;
+       sum+=step(uv.z+f.z,tex2Dlod(_NativeSrp___IMPORT_ID__Shadow,float4(uv.xy+offset,0,0)).r);
+    }
+    return sum*.25;
+ }
+ float3 bands(float y,float3 upper,float3 middle,float3 lower){
+    return lerp(middle,y<0?lower:upper,saturate(abs(y)));
+ }
+ float3 lightSurface(Vary i,float3 baseColor,float2 uv,float3 eye,float3 normal){
+    float3 n=normal;
+    if(_FlatShading>.5){
+       float3 face=cross(ddy(i.world),ddx(i.world));
+       if(dot(face,face)>1e-20)n=normalize(face)*(dot(face,normal)<0?-1:1);
+    }
+    if(_Cull==0&&dot(n,eye)<0)n=-n;
+    if(_NormalStrength!=0||_NormalStrengthY!=0){
+       float2 st=_NormalU.w>.5?float2(dot(_NormalU.xyz,float3(i.uv,1)),dot(_NormalV.xyz,float3(i.uv,1))):uv;
+       float2 tc=st;if(_NormalV.w>.5)tc.y=1-tc.y;
+       float3 map=channels(tex2D(_NormalMap,tc).rgb,_LinearData.x)*2-1;
+       float3 tx=cross(ddy(i.world),n),ty=cross(n,ddx(i.world));
+       float2 u=ddx(st),v=ddy(st);
+       float3 t=tx*u.x+ty*v.x,b=tx*u.y+ty*v.y;
+       float scale=rsqrt(max(1e-20,max(dot(t,t),dot(b,b))));
+       scale*=dot(cross(ddx(i.world),ddy(i.world)),n)<0?-1:1;
+       n=normalize(n*map.z+(t*map.x*_NormalStrength+b*map.y*_NormalStrengthY)*scale);
+    }
+    float rough=_Roughness,metal=_Metallic;
+    if(_HasMetalMap>.5)metal*=channels(tex2D(_MetalMap,uv).rgb,_LinearData.z).b;
+    if(_HasRoughMap>.5)rough*=channels(tex2D(_RoughMap,uv).rgb,_LinearData.y).g;
+    float3 ambient=bands(n.y,_NativeSrp___IMPORT_ID__Sky.rgb,_NativeSrp___IMPORT_ID__Middle.rgb,_NativeSrp___IMPORT_ID__Ground.rgb);
+    float3 diffuse=baseColor*(1-metal);
+    float3 sum=diffuse*ambient;
+    if(_EnvironmentSky.w>.5){
+       float2 h=n.xz*rsqrt(max(1e-10,dot(n.xz,n.xz)));
+       float3 horizon=_EnvironmentEquator.rgb+h.x*_HorizonX.rgb+h.y*_HorizonZ.rgb+(h.x*h.x-h.y*h.y)*_HorizonAxes.rgb;
+       float3 env=bands(n.y,_EnvironmentSky.rgb,max(0,horizon),_EnvironmentGround.rgb);
+       float y=lerp(n.y,reflect(-eye,n).y,1-rough);
+       float3 gloss=bands(y,_GlossSky.rgb,_GlossEquator.rgb,_GlossGround.rgb);
+       sum+=(env*diffuse+lerp(gloss,min(25*gloss,env+gloss)*baseColor,metal))*(1+_EnvironmentDelta___IMPORT_ID__);
+    }
+    float3 f0=lerp(.04,baseColor,metal);
+    float nv=saturate(dot(n,eye));
+    float a=max(.0525,rough);float a2=a*a*a*a;
+    [loop]for(int k=0;k<min(32,_NativeSrp___IMPORT_ID__Count);k++){
+       float4 p=_NativeSrp___IMPORT_ID__Positions[k],dir=_NativeSrp___IMPORT_ID__Directions[k];
+       float4 color=_NativeSrp___IMPORT_ID__Colors[k],q=_NativeSrp___IMPORT_ID__Params[k];
+       float3 ray=-dir.xyz;float amount=1;
+       if(q.y<.5){
+          ray=p.xyz-i.world;
+          float r=max(.0001,length(ray));ray/=r;
+          float x=r*p.w;if(x>=1)continue;
+          float radial=1-x*x*x*x;
+          amount=radial*radial/max(.01,pow(r,q.x));
+          if(dir.w>=0)amount*=smoothstep(dir.w,max(dir.w+.0001,color.w),dot(-ray,dir.xyz));
+       }
+       float nl=saturate(dot(n,ray));if(nl<=0||amount<=0)continue;
+       if(q.z>0&&_SunReceiver>.5)amount*=lerp(1,visibility(i.world,normal,q.w),q.z);
+       float3 h=normalize(ray+eye);
+       float nh=saturate(dot(n,h)),vh=saturate(dot(eye,h));
+       float d=1+(a2-1)*nh*nh;
+       float D=a2/max(1e-12,d*d);
+       float V=.5/max(1e-6,nl*sqrt(a2+(1-a2)*nv*nv)+nv*sqrt(a2+(1-a2)*nl*nl));
+       float3 F=f0+(1-f0)*pow(1-vh,5);
+       sum+=color.rgb*amount*nl*(diffuse+F*(D*V));
+    }
+    return sum;
+ }
+ float4 frag(Vary i):SV_Target{
+    float2 uv;
+    float4 tex=sampleBase(i,uv);
+    float3 normal=normalize(i.normal),eye=normalize(_WorldSpaceCameraPos-i.world);
+    float3 c=tex.rgb;
+    if(_Unlit<.5)c=lightSurface(i,c,uv,eye,normal);
+    else if(_ShadowFraction>0&&_NativeSrp___IMPORT_ID__Count>0&&_NativeSrp___IMPORT_ID__Params[0].y>.5){
+       float4 q=_NativeSrp___IMPORT_ID__Params[0];
+       float3 ratio=_CapturedSun.w>.5?lerp(1,min(8,_NativeSrp___IMPORT_ID__Colors[0].rgb/max(.0001,_CapturedSun.rgb)),step(.0001,_CapturedSun.rgb)):1;
+       if(q.z>0&&_SunReceiver>.5)ratio*=lerp(1,visibility(i.world,normal,q.w),q.z);
+       c*=lerp(1,ratio,_ShadowFraction);
+    }
+    c+=_Emission.rgb*radiance(tex2D(_EmissionMap,uv).rgb);
+    if(_TransmissionWeight>0){
+       float f=(_Ior-1)/(_Ior+1);
+       float reflection=lerp(f*f,1,pow(1-saturate(abs(dot(normal,eye))),5));
+       tex.a*=1-_TransmissionWeight*(1-_Metallic)*(1-reflection);
+    }
+    if(_AtmosphereGrid.w>.5){
+       float3 ray=-eye;
+       float lat=asin(clamp(ray.y,-1,1))*.6366197724;
+       if(_AtmosphereGrid.w>1.5)lat=sign(lat)*sqrt(abs(lat));
+       float3 tc=float3(atan2(-ray.z,ray.x)*.1591549431,.5+.5*lat*(1-_AtmosphereGrid.x),
+          saturate(log(1+length(i.world-_WorldSpaceCameraPos))*_AtmosphereGrid.z)*(1-_AtmosphereGrid.y)+.5*_AtmosphereGrid.y);
+       float4 air=tex3D(_Atmosphere,tc);
+       c=c*air.a+air.rgb;
+    }
+    float4 fog=_NativeSrp___IMPORT_ID__Fog;
+    if(_UseFog>.5&&fog.x>.5){
+       float d=max(0,-mul(UNITY_MATRIX_V,float4(i.world,1)).z);
+       float k=fog.x<1.5?smoothstep(fog.z,max(fog.w,fog.z+.00001),d):1-exp(-d*fog.y*(fog.x>2.5?d*fog.y:1));
+       c=lerp(c,_NativeSrp___IMPORT_ID__FogColor.rgb,k);
+    }
+    float2 domain=_NativeSrp___IMPORT_ID__Domain.xy;
+    if(domain.y>1&&domain.x>0){
+       float3 u=pow(saturate(c/domain.x),1./3.);
+       c=GammaToLinearSpace(tex3D(_NativeSrp___IMPORT_ID__Grade,(u*(domain.y-1)+.5)/domain.y).rgb);
+    }
+    #ifdef UNITY_COLORSPACE_GAMMA
+    c=LinearToGammaSpace(max(0,c));
+    #endif
+    return float4(c,tex.a);
+ }
+ ENDCG
+ Pass {
+    Tags {"LightMode"="SRPDefaultUnlit"}
+    ColorMask [_ColorMask]
+    Blend [_SrcBlend] [_DstBlend], One [_DstBlend]
+    CGPROGRAM
+    #pragma target 3.5
+    #pragma vertex vert
+    #pragma fragment frag
+    #pragma multi_compile_instancing
+    #pragma shader_feature_local __ THREE_SOURCE_VIEW
+    ENDCG
+ }
+ Pass {
+    Tags {"LightMode"="DepthForwardOnly"}
+    ColorMask 0
+    CGPROGRAM
+    #pragma target 3.5
+    #pragma vertex vert
+    #pragma fragment depthPixel
+    #pragma multi_compile_instancing
+    ENDCG
+ }
+ Pass {
+    Tags {"LightMode"="DepthOnly"}
+    ColorMask 0
+    CGPROGRAM
+    #pragma target 3.5
+    #pragma vertex vert
+    #pragma fragment depthPixel
+    #pragma multi_compile_instancing
+    ENDCG
+ }
+}
+}

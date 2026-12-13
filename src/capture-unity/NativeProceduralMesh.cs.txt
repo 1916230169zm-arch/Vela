@@ -1,0 +1,116 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace __NAMESPACE__
+{
+    [Serializable] public class NativeWorkerChannel
+    {
+        public string geometry,workerUrl,attribute;
+        public string[] path;
+        public int axis=-1,components,vertexCount;
+        public float threshold;
+        public bool reverse;
+    }
+
+    [RequireComponent(typeof(MeshFilter))]
+    public class NativeProceduralMesh : MonoBehaviour
+    {
+        public NativeWorkerChannel[] channels;
+        public NativeSceneVariants presentation;
+        public int Revision {get;private set;}
+        MeshFilter filter;
+        Mesh authored,instance;
+        MaterialPropertyBlock settings;
+
+        public void Apply(NativeWorkerResult result)
+        {
+            if(!enabled || channels==null || result==null || (!gameObject.activeInHierarchy && !presentation))return;
+            if(!filter)filter=GetComponent<MeshFilter>();
+            var original=filter.sharedMesh;if(!original)return;
+            int count=original.vertexCount;
+            var updates=new List<KeyValuePair<NativeWorkerChannel,float[]>>();
+            foreach(var binding in channels){
+                if(binding.workerUrl!=result.workerUrl)continue;
+                float[] values;
+                int stride=binding.axis<0?binding.components:1;
+                if(binding.vertexCount!=count || stride<1 || stride>4 ||
+                    !result.TryGetArray(binding.path,out values) || values==null || values.Length!=count*stride)return;
+                for(int j=0;j<values.Length;j++)if(float.IsNaN(values[j])||float.IsInfinity(values[j]))return;
+                updates.Add(new KeyValuePair<NativeWorkerChannel,float[]>(binding,values));
+            }
+            if(updates.Count==0)return;
+            if(!gameObject.activeInHierarchy && !presentation.RevealWorker(gameObject))return;
+            if(!instance){
+                authored=original;instance=Instantiate(original);instance.name=authored.name+" (runtime)";
+                instance.MarkDynamic();filter.sharedMesh=instance;
+            }
+            Vector3[] positions=null,normals=null;Vector2[] uv=null;Color[] colors=null;
+            bool opacity=false,color=false;
+            foreach(var update in updates){
+                var channel=update.Key;var values=update.Value;
+                if(channel.attribute=="position" || channel.attribute=="normal"){
+                    var dest=channel.attribute=="position"?(positions=positions??instance.vertices):(normals=normals??instance.normals);
+                    if(dest.Length!=count)continue;
+                    for(int i=0;i<count;i++){
+                        if(channel.axis<0)dest[i]=new Vector3(values[i*channel.components],values[i*channel.components+1],-values[i*channel.components+2]);
+                        else if(channel.axis<3)dest[i][channel.axis]=channel.axis==2?-values[i]:values[i];
+                    }
+                }else if(channel.attribute=="uv"){
+                    uv=uv??instance.uv;if(uv.Length!=count)uv=new Vector2[count];
+                    for(int i=0;i<count;i++){
+                        if(channel.axis<0)uv[i]=new Vector2(values[i*channel.components],values[i*channel.components+1]);
+                        else if(channel.axis<2)uv[i][channel.axis]=values[i];
+                    }
+                }else if(channel.attribute=="color" || channel.attribute=="opacity"){
+                    if(colors==null){
+                        colors=instance.colors;
+                        if(colors.Length!=count){colors=new Color[count];for(int i=0;i<count;i++)colors[i]=Color.white;}
+                    }
+                    if(channel.attribute=="opacity"){
+                        for(int i=0;i<count;i++)colors[i].a=((values[i]>channel.threshold)!=channel.reverse)?1:0;
+                        opacity=true;
+                    }else{
+                        color=true;
+                        for(int i=0;i<count;i++){
+                            if(channel.axis<0){
+                                int k=i*channel.components;
+                                colors[i]=new Color(values[k],values[k+1],values[k+2],channel.components==4?values[k+3]:colors[i].a);
+                            }else colors[i][channel.axis]=values[i];
+                        }
+                    }
+                }
+            }
+            if(positions!=null)instance.vertices=positions;
+            if(normals!=null && normals.Length==count)instance.normals=normals;
+            else if(positions!=null && instance.subMeshCount>0 && instance.GetTopology(0)==MeshTopology.Triangles)instance.RecalculateNormals();
+            if(uv!=null)instance.uv=uv;
+            if(colors!=null)instance.colors=colors;
+            if(positions!=null)instance.RecalculateBounds();
+            if(Revision==0 && (color || opacity))BindLiveColor(color,opacity);
+            Revision++;
+        }
+
+        void BindLiveColor(bool color,bool opacity)
+        {
+            var renderer=GetComponent<Renderer>();if(!renderer)return;
+            var materials=renderer.sharedMaterials;
+            for(int i=0;i<materials.Length;i++){
+                var m=materials[i];
+                if(!m || m.GetTag("ThreeBakedSurface",false)!="true" || !m.HasProperty("_UseColor"))continue;
+                // The fallback changes only after authored worker output is available.
+                // Preserve alpha-tested static detail unless a worker opacity field was observed.
+                if(!opacity && m.renderQueue>=(int)UnityEngine.Rendering.RenderQueue.Transparent)continue;
+                settings=settings??new MaterialPropertyBlock();renderer.GetPropertyBlock(settings,i);
+                if(color || opacity)settings.SetFloat("_UseColor",1);
+                settings.SetTexture("_MainTex",Texture2D.whiteTexture);
+                renderer.SetPropertyBlock(settings,i);
+            }
+        }
+
+        void OnDestroy()
+        {
+            if(instance){if(filter && filter.sharedMesh==instance)filter.sharedMesh=authored;Destroy(instance);}
+        }
+    }
+}

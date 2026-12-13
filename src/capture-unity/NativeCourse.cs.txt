@@ -1,0 +1,273 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.UIElements;
+
+namespace __NAMESPACE__ {
+    // Time selects the visible cell pattern, never a recorded player outcome.
+    // The player can take a new path, use another key or move the targets.
+    public sealed partial class NativeRestartCamera {
+        [Serializable] public class Course {
+            public int stream,initialLife,lifeIndex,rate,restore;
+            public float danger,protection,cooldownHint,radius,unlock,duration;
+            public float[] cells,clockTimes;
+            public bool[] blink,burstBlink;
+            public string titleKey,hintKey,code,again,againKey,panel,overlay;
+            public CourseStage[] stages;
+            public Goal[] goals;
+            public LightTransition[] lights;
+            public TimeBar progress;
+            public Outcome fail,timeout,win;
+        }
+        [Serializable] public class CourseStage {
+            public float time,noticeUntil;
+            public string title,standard,active,notice,near,cooldown;
+        }
+        [Serializable] public class TimeBar {
+            public string parent;
+            public float x,y,w,h;
+            public float[] bg,color,times,values;
+        }
+        [Serializable] public class SourceLight {
+            public float[] color;
+            public float intensity,decay,range;
+        }
+        [Serializable] public class LightTransition {
+            public string node;
+            public Light target;
+            public SourceLight start,end;
+        }
+        [Serializable] public class Goal {
+            public string rootNode,surfaceNode;
+            public Transform root;
+            public Renderer surface;
+            public Light glow;
+            public SourceLight light;
+            public float[] initialEmission,activeEmission,offset,height;
+            public float yaw,speed;
+            public bool active;
+        }
+        public int life,collected,dodged;
+        Course course=>profile?.actor?.course?.stages?.Length>0?profile.actor.course:null;
+        double actorTime;
+        float burstStart,hitTime;
+        bool unlocked,inWindow,hit;
+        int stage,progressIndex,clockIndex,prevLife,prevClock,prevCount;
+        string prevHint;
+        TextElement courseTitle,message,countdown;
+        VisualElement timeFill;
+        KeyCode goalKey,burstKey;
+
+        static void SetSourceLight(Light l,SourceLight state){
+            if(!l||state==null)return;
+            if(state.range>0)l.range=state.range;
+            l.color=ColorOf(state.color,Color.white).gamma;
+            l.intensity=NativeControlEffects.LightIntensity(l,state.intensity,state.decay);
+        }
+#if UNITY_EDITOR
+        void BindCourse(Dictionary<string,Transform> map){
+            var c=course;
+            if(c==null)return;
+            foreach(var t in c.lights??Array.Empty<LightTransition>())
+                if(map.TryGetValue(t.node,out var tr))t.target=tr.GetComponent<Light>();
+            foreach(var g in c.goals??Array.Empty<Goal>()){
+                if(!map.TryGetValue(g.rootNode,out g.root)||!map.TryGetValue(g.surfaceNode,out var surface)
+                    ||!surface.TryGetComponent(out g.surface))throw new InvalidOperationException("Missing goal "+g.rootNode);
+                if(g.light?.color?.Length>=3){
+                    var lamp=new GameObject("Activation Light");
+                    lamp.transform.SetParent(g.root,false);
+                    if(g.offset?.Length==3)lamp.transform.localPosition=V3(g.offset);
+                    g.glow=lamp.AddComponent<Light>();g.glow.type=LightType.Point;
+                    SetSourceLight(g.glow,g.light);NativePipeline.SetupLight(g.glow);g.glow.enabled=false;
+                }
+            }
+        }
+#endif
+        void SetGoal(Goal g,bool on){
+            g.active=on;
+            if(g.glow)g.glow.enabled=on;
+            var color=on?g.activeEmission:g.initialEmission;
+            if(!g.surface||color?.Length!=3)return;
+            if(properties==null)properties=new MaterialPropertyBlock();
+            g.surface.GetPropertyBlock(properties);
+            properties.SetVector("_Emission",new Vector4(color[0],color[1],color[2],1));
+            g.surface.SetPropertyBlock(properties);
+        }
+        void StartCourse(){
+            var c=course;
+            burstStart=hitTime=-1000;
+            burstKey=Parse(profile.actor.burst?.code);
+            if(c==null)return;
+            ended=won=unlocked=inWindow=hit=false;
+            life=c.initialLife;collected=dodged=clockIndex=0;
+            progressIndex=stage=prevLife=prevClock=prevCount=-1;prevHint=null;
+            goalKey=Parse(c.code);
+            profile.actor.target.gameObject.SetActive(true);
+            foreach(var g in c.goals??Array.Empty<Goal>()){
+                SetGoal(g,false);
+                if(g.root)g.root.gameObject.SetActive(false);
+            }
+            foreach(var l in c.lights??Array.Empty<LightTransition>())SetSourceLight(l.target,l.start);
+            var timer=profile.actor.timers[0];
+            courseTitle=ui.FindControl(c.titleKey) as TextElement;
+            message=ui.FindControl(c.hintKey) as TextElement;
+            countdown=ui.FindControl(timer.key) as TextElement;
+            CreateProgress(c.progress);
+        }
+        void CreateProgress(TimeBar p){
+            timeFill=null;
+            if(!string.IsNullOrEmpty(p?.parent)&&ui.FindControl(p.parent) is VisualElement parent){
+                parent.Q("native-time-progress")?.RemoveFromHierarchy();
+                var bar=new VisualElement{name="native-time-progress",pickingMode=PickingMode.Ignore};
+                Place(bar,new Box{x=p.x,y=p.y,w=p.w,h=p.h,bg=p.bg});
+                timeFill=new VisualElement{name="native-time-fill",pickingMode=PickingMode.Ignore};
+                timeFill.style.backgroundColor=ColorOf(p.color,Color.white);
+                timeFill.style.height=Length.Percent(100);
+                bar.Add(timeFill);parent.Add(bar);
+            }
+        }
+        Goal Nearby(Course c){
+            if(!unlocked)return null;
+            var actor=profile.actor.target;
+            foreach(var g in c.goals??Array.Empty<Goal>()){
+                if(g.active||!g.root||!g.root.gameObject.activeInHierarchy)continue;
+                var delta=(actor.parent?actor.parent.InverseTransformPoint(g.root.position):g.root.position)-actor.localPosition;
+                delta.y=0;
+                if(delta.sqrMagnitude<c.radius*c.radius)return g;
+            }
+            return null;
+        }
+        static bool Pressed(string[] keys,string name,KeyCode code){
+            return code!=KeyCode.None&&(keys==null?NativeSceneInput.Down(code):Array.IndexOf(keys,name)>=0);
+        }
+        // This entry is shared by Update, scripted controls and deterministic tests.
+        public void StepActor(float dt,string[] held,string[] pressed){
+            if(!running||!profile.actor?.target||!(dt>0))return;
+            var c=course;
+            if(Pressed(pressed,profile.actor.burst?.code,burstKey))BurstMove();
+            if(c!=null&&Pressed(pressed,c.code,goalKey)&&Nearby(c) is Goal target){
+                SetGoal(target,true);collected++;
+            }
+            var velocity=Vector2.zero;
+            float cap=0;
+            for(int i=0;i<profile.keys.Length;i++){
+                var b=profile.keys[i];
+                if(!(held==null?NativeSceneInput.Held(b.key):Array.IndexOf(held,b.code)>=0))continue;
+                bool duplicate=false;
+                for(int j=0;j<i;j++){
+                    var k=profile.keys[j];
+                    if(k.right==b.right&&k.forward==b.forward&&(held==null?NativeSceneInput.Held(k.key):Array.IndexOf(held,k.code)>=0)){duplicate=true;break;}
+                }
+                if(duplicate)continue;
+                var v=new Vector2(b.right,b.forward);
+                velocity+=v;cap=Mathf.Max(cap,v.magnitude);
+            }
+            // Some controls are independent axes (including diagonals).
+            if(inertia!=null){
+                if(Pressed(pressed,inertia.reset,resetKey))OpenSurface(stageIndex);
+                bool brake=brakeKey!=KeyCode.None&&(held==null?NativeSceneInput.Held(brakeKey):Array.IndexOf(held,inertia.brake)>=0);
+                StepInertia(dt,velocity,brake);
+                return;
+            }
+            velocity=Vector2.ClampMagnitude(velocity,cap);
+            int slices=Mathf.Clamp(Mathf.CeilToInt(dt/.034f),1,64);
+            for(int i=0;i<slices&&running;i++){
+                DriveActor(velocity,dt/slices);
+                TickClock(dt/slices);
+            }
+            ApplyClocks();
+        }
+        int windowFrame=-1;
+        bool firing;
+        bool Danger(Course c,ScalarTrack t){
+            if(t.frame<0||c.cells?.Length!=2*t.count)return false;
+            int offset=t.frame*t.count;
+            if(windowFrame!=t.frame){
+                windowFrame=t.frame;firing=false;
+                for(int j=0;j<t.count;j++)if(t.values[offset+j]==c.danger){firing=true;break;}
+            }
+            if(!firing)return false;
+            var p=profile.actor.target.localPosition;
+            int closest=0;float best=float.MaxValue;
+            for(int j=0;j<t.count;j++){
+                float x=c.cells[j*2]-p.x,z=c.cells[j*2+1]-p.z,d=x*x+z*z;
+                if(d>best)continue;
+                if(d==best&&(c.cells[2*j]<c.cells[2*closest]||c.cells[2*j+1]>c.cells[2*closest+1]))continue;
+                closest=j;best=d;
+            }
+            return t.values[offset+closest]==c.danger;
+        }
+        bool Flash(bool[] pattern,float delta,int hz){
+            int i=Mathf.RoundToInt(delta*hz);
+            return pattern==null||i<0||i>=pattern.Length||pattern[i];
+        }
+        void UpdateCourse(){
+            var c=course;
+            if(stage<0){windowFrame=-1;firing=false;}
+            while(stage+1<c.stages.Length&&elapsed+.0001f>=c.stages[stage+1].time){
+                stage++;
+                if(courseTitle!=null)courseTitle.text=c.stages[stage].title;
+            }
+            if(!unlocked&&c.goals?.Length>0&&elapsed+.0001f>=c.unlock){
+                unlocked=true;
+                life=Mathf.Min(c.initialLife,life+c.restore);
+                foreach(var g in c.goals)if(g.root)g.root.gameObject.SetActive(true);
+                foreach(var l in c.lights??Array.Empty<LightTransition>())SetSourceLight(l.target,l.end);
+            }
+            if(unlocked)foreach(var g in c.goals){
+                if(!g.surface)continue;
+                var tr=g.surface.transform;
+                float time=elapsed-c.unlock;
+                if(g.speed!=0)tr.localRotation=Quaternion.AngleAxis((g.yaw+time*g.speed)*Mathf.Rad2Deg,Vector3.up);
+                if(g.height?.Length>1){
+                    var p=tr.localPosition;
+                    float f=Mathf.Repeat(time*c.rate,g.height.Length);
+                    int j=(int)f;
+                    p.y=Mathf.Lerp(g.height[j%g.height.Length],g.height[(j+1)%g.height.Length],f-j);
+                    tr.localPosition=p;
+                }
+            }
+            bool danger=Danger(c,profile.actor.streams[c.stream]);
+            if(inWindow&&!firing){if(!hit)dodged++;hit=false;}
+            inWindow=firing;
+            if(danger&&!hit&&elapsed-burstStart>c.protection+.0001f){
+                life=Mathf.Max(0,life-1);hit=true;hitTime=elapsed;
+            }
+            var hero=profile.actor.target.gameObject;
+            bool on=Flash(c.blink,elapsed-hitTime,c.rate)&&Flash(c.burstBlink,elapsed-burstStart-1f/c.rate,c.rate);
+            if(hero.activeSelf!=on)hero.SetActive(on);
+            RefreshHud(c);
+            if(life<=0||elapsed+.0001f>=c.duration){
+                ended=true;running=false;won=life>0&&collected==(c.goals?.Length??0);
+                var model=life<=0?c.fail:won?c.win:c.timeout;
+                RenderPanel(model,c.overlay,c.panel,c.againKey);
+                if(results!=null)foreach(var b in model.labels??Array.Empty<Box>())
+                    TextBox(b,b.text?.Replace("{collected}",collected.ToString()).Replace("{life}",life.ToString()).Replace("{dodged}",dodged.ToString()));
+            }
+        }
+        void RefreshHud(Course c){
+            var p=c.progress;
+            if(timeFill!=null&&p?.times!=null){
+                int old=progressIndex;
+                while(progressIndex+1<p.times.Length&&p.times[progressIndex+1]<=elapsed+.0001f)progressIndex++;
+                if(progressIndex>=0&&old!=progressIndex)timeFill.style.width=Length.Percent(100*p.values[progressIndex]);
+            }
+            while(clockIndex<c.clockTimes.Length&&elapsed+.0001f>=c.clockTimes[clockIndex])clockIndex++;
+            if(countdown!=null&&(prevLife!=life||prevClock!=clockIndex)){
+                prevLife=life;prevClock=clockIndex;
+                var t=profile.actor.timers[0];
+                int index=-1;
+                countdown.text=System.Text.RegularExpressions.Regex.Replace(t.format,"[0-9]+",m=>
+                    ++index==t.index?(t.amount-clockIndex).ToString():index==c.lifeIndex?life.ToString():m.Value);
+            }
+            if(stage<0||message==null)return;
+            var s=c.stages[stage];
+            string next=collected==0&&elapsed+.0001f<s.noticeUntil?s.notice:
+                !string.IsNullOrEmpty(s.near)&&Nearby(c)!=null?s.near:firing?s.active:
+                !string.IsNullOrEmpty(s.cooldown)&&elapsed-burstStart<=c.cooldownHint+.0001f?s.cooldown:s.standard;
+            if(prevHint!=next||prevCount!=collected){
+                message.text=next?.Replace("{collected}",collected.ToString());prevHint=next;prevCount=collected;
+            }
+        }
+    }
+}
