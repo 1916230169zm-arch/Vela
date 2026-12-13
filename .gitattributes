@@ -1,0 +1,8 @@
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.ttf binary
+*.ps1 text eol=crlf
+/licenses/** -text
+/src/native-worker/LICENSE.txt -text
+/src/capture-unity/UI/NativeInterfaceSans-LICENSE.txt.txt -text
