@@ -1,0 +1,287 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Xml.Linq;
+using UnityEditor;
+using UnityEngine;
+using UnityEngine.UIElements;
+
+namespace __NAMESPACE__
+{
+#pragma warning disable 0649
+    [Serializable] internal class NativeWebChoice { public string label,value; }
+    [Serializable] internal class NativeWebBorder { public float size;public Color color; }
+    [Serializable] internal class NativeWebControl
+    {
+        public string id,key,parent,kind,label,page,target,align,visibility,textValue,image,audioKey,disclosureParent,accessible,fit,fontFamily;
+        public bool visible,flow,bold,hiddenAttr,cssHidden,disabled,@checked,disclosure,closed,overlay,@fixed,scrollY,scrollX,clip;
+        public bool rich,italic,wrap,run,nativeRange,sideways,modal,positioned;
+        public Color scrim;
+        public float x,y,w,h,fontSize,min,max,value,step,borderWidth,radius,opacity,spacing;
+        public float clientW,clientH,scrollW,scrollH,offsetX,offsetY;
+        public int zIndex,limit,fontWeight;
+        public float padLeft,padRight;
+        public string radioGroup,labelFor,placeholder;
+        public bool multiline;
+        public Color color,background,border,accent;
+        public NativeWebBorder[] borders;
+        public NativeWebChoice[] choices;
+        public NativeDomRule[] rules;
+        public int selected;
+    }
+    [Serializable] internal class NativeWebManifest
+    {
+        public string title,initialPage,mainCanvasKey;
+        public int viewportWidth,viewportHeight;
+        public NativeWebControl[] elements;public string[] pages;
+        public NativeAudioInfo[] audio;
+        public NativeFontFamilies.LocalFace[] faces;
+        public NativeAnchorBinding[] anchors;
+        public NativeScrollBinding[] pageLayouts;
+        public NativeInitialInterface.State[] initialStates;
+    }
+    [Serializable] internal class NativePanelTrees { public NativeWebControl[] elements; }
+    [Serializable] internal class NativeAudioInfo {
+        public string key,name,page,path,sha256;
+        public bool autoplay,loop,muted,controls;
+        public float volume,rate;
+    }
+#pragma warning restore 0649
+    internal static class NativeInteractionBuilder
+    {
+        static readonly XNamespace U="UnityEngine.UIElements";
+        static XElement Tag(string kind,string id,string css)
+        {
+            return new XElement(U+kind,new XAttribute("name",id),new XAttribute("class",css));
+        }
+        static string Num(float v){return v.ToString("0.###",CultureInfo.InvariantCulture);}
+        static string Rgba(Color c){return "rgba("+Mathf.RoundToInt(255*c.r)+","+Mathf.RoundToInt(255*c.g)+","+Mathf.RoundToInt(255*c.b)+","+Num(c.a)+")";}
+        public static bool Install(string source,string output,Camera camera,Dictionary<string,Transform> nodes)
+        {
+            var input=source+"/native-interactions.json";if(!File.Exists(input))return false;
+            var manifest=JsonUtility.FromJson<NativeWebManifest>(File.ReadAllText(input));
+            if(manifest==null||((manifest.elements==null||manifest.elements.Length==0)&&(manifest.audio==null||manifest.audio.Length==0)))return false;
+            var controlsFile=source+"/native-control-effects.json";
+            if(File.Exists(controlsFile)){
+                var trees=JsonUtility.FromJson<NativePanelTrees>(File.ReadAllText(controlsFile));
+                if(trees?.elements?.Length>0)manifest.elements=(manifest.elements??Array.Empty<NativeWebControl>()).Concat(trees.elements).ToArray();
+            }
+            var textures=(manifest.elements??new NativeWebControl[0]).Select(e=>e.image);
+            var changes=(manifest.initialStates??new NativeInitialInterface.State[0]).SelectMany(s=>s.items);
+            PrepareImages(source,textures.Concat(changes.Select(c=>c.image)));
+            const string package="Assets/ThreeImports/__IMPORT_ID__";
+            string dir=AssetDatabase.GUIDToAssetPath(AssetDatabase.CreateFolder(output,"Interface"));
+            var stage=Tag("VisualElement","native-stage","native-stage");stage.SetAttributeValue("picking-mode","Ignore");
+            var xml=new XElement(U+"UXML",new XAttribute(XNamespace.Xmlns+"ui",U.NamespaceName),
+                new XElement("Style",new XAttribute("src",new Uri(Path.GetFullPath(dir+"/Interface.uxml")).MakeRelativeUri(new Uri(Path.GetFullPath(package+"/UI/NativeInteraction.uss"))).ToString())),stage);
+            var bindings=new List<NativeControlBinding>();var pages=new List<NativePageBinding>();
+            var slots=new List<NativeScrollBinding>();var fixedRoots=new Dictionary<string,XElement>();var pageElements=new Dictionary<string,XElement>();
+            var controls=new Dictionary<string,XElement>();var zIndices=new Dictionary<XElement,int>();
+            var positionedAtZero=new HashSet<XElement>();
+            foreach(string id in manifest.pages??new string[0]){
+                var name="page-"+pages.Count;var box=Tag("VisualElement",name,"native-page");
+                box.SetAttributeValue("picking-mode","Ignore");stage.Add(box);
+                var config=Array.Find(manifest.pageLayouts??new NativeScrollBinding[0],s=>s.id==id);
+                if(config!=null&&config.background.a>0)box.SetAttributeValue("style","background-color: "+Rgba(config.background)+";");
+                var content=config!=null&&(config.scrollX||config.scrollY)?MakeScroll(box,name,config,slots):box;
+                pageElements[id]=content;
+                var overlay=Tag("VisualElement",name+"-fixed","native-fixed");overlay.SetAttributeValue("picking-mode","Ignore");
+                box.Add(overlay);fixedRoots[id]=overlay;zIndices[overlay]=int.MaxValue;
+                pages.Add(new NativePageBinding{id=id,elementName=name});
+            }
+            foreach(var e in manifest.elements??new NativeWebControl[0]){
+                XElement box;
+                if(e.page==null||!pageElements.TryGetValue(e.page,out box))continue;
+                if(!string.IsNullOrEmpty(e.parent)&&controls.ContainsKey(e.parent))box=controls[e.parent];
+                if(e.@fixed)box=fixedRoots[e.page];
+                string kind=e.kind=="button"||e.kind=="imageButton"?"Button":e.kind=="select"?"DropdownField":e.kind=="slider"?"Slider":
+                    e.kind=="toggle"?"Toggle":e.kind=="field"?"TextField":e.kind=="label"?"Label":"VisualElement";
+                var name=string.IsNullOrEmpty(e.key)?"ui-"+controls.Count:e.key;
+                if(e.modal){
+                    var shade=Tag("VisualElement",name+"-scrim","native-scrim");
+                    shade.SetAttributeValue("style","position:absolute;left:0;right:0;top:0;bottom:0;display:none;background-color:"+Rgba(e.scrim)+";");
+                    box.Add(shade);zIndices[shade]=e.zIndex-1;
+                }
+                var el=Tag(kind,name,"native-control");box.Add(el);zIndices[el]=e.zIndex;
+                if(e.positioned&&e.zIndex==0)positionedAtZero.Add(el);
+                if(!string.IsNullOrEmpty(e.accessible))el.SetAttributeValue("tooltip",e.accessible);
+                if(e.scrollY||e.scrollX){
+                    var config=new NativeScrollBinding{scrollY=e.scrollY,scrollX=e.scrollX,clientW=e.clientW,clientH=e.clientH,
+                        scrollW=e.scrollW,scrollH=e.scrollH,offsetX=e.offsetX,offsetY=e.offsetY};
+                    controls[name]=MakeScroll(el,name,config,slots);
+                }else controls[name]=el;
+                if(kind=="Button"||kind=="Label")el.SetAttributeValue("text",e.label??"");
+                else if(kind!="VisualElement"&&!string.IsNullOrEmpty(e.label))el.SetAttributeValue("label",e.label);
+                if(kind=="Slider"){
+                    if(e.nativeRange)el.SetAttributeValue("class","native-control native-range");
+                    el.SetAttributeValue("low-value",Num(e.min));el.SetAttributeValue("high-value",Num(e.max));el.SetAttributeValue("value",Num(e.value));
+                }
+                if(kind=="DropdownField")el.SetAttributeValue("class","native-control native-select");
+                if(kind=="TextField"){
+                    el.SetAttributeValue("class","native-control native-field");
+                    el.SetAttributeValue("value",e.textValue??"");
+                    if(e.multiline)el.SetAttributeValue("multiline","true");
+                    if(e.limit>0)el.SetAttributeValue("max-length",e.limit);
+                }
+                if(!string.IsNullOrEmpty(e.radioGroup))el.SetAttributeValue("class","native-control native-radio");
+                if(kind=="Toggle")el.SetAttributeValue("value",e.@checked?"true":"false");
+                if(kind=="Label"||kind=="VisualElement")el.SetAttributeValue("picking-mode",string.IsNullOrEmpty(e.labelFor)?"Ignore":"Position");
+                if(e.kind=="audio"&&!string.IsNullOrEmpty(e.audioKey)){
+                    el.SetAttributeValue("class","native-control native-audio");
+                    var play=Tag("Button",name+"-play","audio-play");play.SetAttributeValue("text","▶");play.SetAttributeValue("tooltip","__VELA_Play__");
+                    var seek=Tag("Slider",name+"-seek","audio-seek");seek.SetAttributeValue("low-value","0");seek.SetAttributeValue("high-value","1");seek.SetAttributeValue("tooltip","__VELA_Seek__");
+                    var mute=Tag("Button",name+"-mute","audio-mute");mute.SetAttributeValue("text","♪");mute.SetAttributeValue("tooltip","__VELA_Mute__");
+                    el.Add(play,seek,mute);
+                }
+                string layout=e.flow?"position: relative; min-height: 22px; max-width: 100%;":
+                    "position: absolute; left: "+Num(e.x*100)+"%; top: "+Num(e.y*100)+"%; width: "+Num(e.w*100)+"%; height: "+Num(e.h*100)+"%;";
+                string style=layout+"font-size: "+Num(Mathf.Max(1,e.fontSize))+"px; color: "+Rgba(e.color)+"; white-space: "+(e.wrap?"normal":"nowrap")+";";
+                if(kind=="DropdownField"||kind=="TextField")style+="padding-left: "+Num(e.padLeft)+"px; padding-right: "+Num(e.padRight)+"px;";
+                if(e.spacing!=0)style+="letter-spacing: "+Num(e.spacing)+"px;";
+                if(e.sideways)style+="rotate: 90deg;";
+                style+="background-color: "+Rgba(e.nativeRange?Color.clear:e.background)+"; opacity: "+Num(e.opacity)+";";
+                if(e.visibility=="hidden"||e.visibility=="collapse")style+="visibility: hidden;";
+                if(e.clip)style+="overflow: hidden;";
+                if(!e.flow){
+                    if(e.borders!=null&&e.borders.Length==4){
+                        string[] sides={"top","right","bottom","left"};
+                        for(int i=0;i<4;i++)style+="border-"+sides[i]+"-width: "+Num(e.borders[i].size)+"px; border-"+sides[i]+"-color: "+Rgba(e.borders[i].color)+";";
+                    }else style+="border-width: "+Num(e.borderWidth)+"px; border-color: "+Rgba(e.border)+";";
+                    style+="border-radius: "+Num(e.radius)+"px;";
+                    string alignment=e.align=="right"||e.align=="end"?"right":e.align=="center"?"center":"left";
+                    style+="-unity-text-align: middle-"+alignment+";";
+                    if(e.bold||e.italic)style+="-unity-font-style: "+(e.bold?(e.italic?"bold-and-italic":"bold"):"italic")+";";
+                }
+                if(!e.visible||(e.disclosureParent!=null&&Array.Exists(manifest.elements,m=>m.key==e.disclosureParent&&m.closed)))style+="display: none;";
+                if(IsUiImage(e.image)){
+                    var scale=e.fit=="contain"||e.fit=="scale-down"?"scale-to-fit":e.fit=="cover"?"scale-and-crop":"stretch-to-fill";
+                    style+="background-image: url('../../Capture/"+e.image+"'); -unity-background-scale-mode: "+scale+";";
+                }
+                el.SetAttributeValue("style",style);
+                var choices=e.choices??new NativeWebChoice[0];
+                bindings.Add(new NativeControlBinding{id=e.id,elementName=name,page=e.page,targetPage=e.target,hidden=e.hiddenAttr,audioKey=e.audioKey,modal=e.modal,
+                    cssHidden=e.cssHidden,disabled=e.disabled,disclosure=e.disclosure,overlay=e.overlay,closed=e.closed,disclosureParent=e.disclosureParent,
+                    labelFor=e.labelFor,radioGroup=e.radioGroup,controlValue=e.textValue,placeholder=e.placeholder,
+                    step=e.step,min=e.min,nativeRange=e.nativeRange,accent=e.accent,
+                    hasInitialSliderValue=e.kind=="slider",initialSliderValue=e.value,labels=choices.Select(c=>c.label).ToArray(),
+                    values=choices.Select(c=>c.value).ToArray(),initialSelection=e.selected,rules=e.rules??new NativeDomRule[0]});
+            }
+            // CSS paints positioned siblings at auto/zero above in-flow content.
+            // Stable sorting preserves DOM order inside each paint group.
+            foreach(var container in zIndices.Keys.Select(e=>e.Parent).Where(e=>e!=null).Distinct().ToArray()){
+                var children=container.Elements().ToArray();
+                if(children.Length>1)container.ReplaceNodes(children.OrderBy(c=>zIndices.ContainsKey(c)?zIndices[c]:0)
+                    .ThenBy(c=>positionedAtZero.Contains(c)).ToArray());
+            }
+            string layoutFile=dir+"/Interface.uxml";
+            File.WriteAllText(layoutFile,new XDocument(xml).ToString(),new UTF8Encoding(false));
+            AssetDatabase.ImportAsset(layoutFile,ImportAssetOptions.ForceSynchronousImport);
+            var tree=AssetDatabase.LoadAssetAtPath<VisualTreeAsset>(layoutFile);
+            if(!tree)throw new InvalidDataException("__VELA_LayoutError__ "+layoutFile);
+            var theme=NativePanelFonts.Install(package,dir,xml);
+            if(!theme)throw new FileNotFoundException("__VELA_ThemeError__");
+            var panel=ScriptableObject.CreateInstance<PanelSettings>();panel.name="__VELA_Panel__";panel.themeStyleSheet=theme;panel.sortingOrder=100;
+            panel.scaleMode=PanelScaleMode.ScaleWithScreenSize;
+            panel.referenceResolution=manifest.viewportWidth>0&&manifest.viewportHeight>0
+                ?new Vector2Int(manifest.viewportWidth,manifest.viewportHeight):new Vector2Int(1920,1080);
+            panel.screenMatchMode=PanelScreenMatchMode.MatchWidthOrHeight;panel.match=.5f;
+            AssetDatabase.CreateAsset(panel,dir+"/Panel.asset");
+            var go=new GameObject("__VELA_NativeUI__ · "+manifest.title);
+            var document=go.AddComponent<UIDocument>();document.panelSettings=panel;document.visualTreeAsset=tree;
+            var ui=go.AddComponent<NativeInteractionUI>();ui.pages=pages.ToArray();ui.bindings=bindings.ToArray();ui.initialPage=manifest.initialPage;
+            ui.anchors=manifest.anchors;ui.scrollAreas=slots.ToArray();ui.mainCanvasElementName=manifest.mainCanvasKey;
+            ui.audioBindings=InstallAudio(source,package,manifest.audio,go.transform);
+            NativePresentationStates.Install(source,ui);
+            var families=manifest.elements.Where(e=>!String.IsNullOrEmpty(e.fontFamily))
+                .GroupBy(e=>new{family=e.fontFamily,weight=e.fontWeight>0?e.fontWeight:e.bold?700:400,e.italic})
+                .Select(g=>new NativeFontFamilies.Group {css=g.Key.family,weight=g.Key.weight,italic=g.Key.italic,elements=g.Select(e=>e.key).ToArray()}).ToArray();
+            if(families.Length>0){
+                var fonts=go.AddComponent<NativeFontFamilies>();fonts.groups=families;
+                fonts.fallback=AssetDatabase.LoadAssetAtPath<UnityEngine.TextCore.Text.FontAsset>(dir+"/InterfaceFont.asset");
+                fonts.localFaces=manifest.faces??Array.Empty<NativeFontFamilies.LocalFace>();
+                foreach(var face in fonts.localFaces){
+                    if(face==null||!System.Text.RegularExpressions.Regex.IsMatch(face.file??"",@"\AFontAssets/face-[a-f0-9]{64}\.(?:ttf|otf)\z"))continue;
+                    var path=source+"/"+face.file;
+                    var importer=AssetImporter.GetAtPath(path) as TrueTypeFontImporter;
+                    if(importer!=null&&!importer.includeFontData){importer.includeFontData=true;importer.SaveAndReimport();}
+                    face.source=AssetDatabase.LoadAssetAtPath<Font>(path);
+                    if(!face.source)Debug.LogWarning("__VELA_NoFont__ "+face.family);
+                }
+            }
+            if(manifest.initialStates!=null&&manifest.initialStates.Length>0){
+                foreach(var c in changes)if(IsUiImage(c.image))
+                    c.texture=AssetDatabase.LoadAssetAtPath<Texture2D>(source+"/"+c.image);
+                var initial=ui.gameObject.AddComponent<NativeInitialInterface>();initial.sourceUI=ui;initial.states=manifest.initialStates;
+            }
+            return true;
+        }
+        static bool IsUiImage(string path){
+            return !string.IsNullOrEmpty(path)&&path.StartsWith("textures/ui-",StringComparison.Ordinal)&&path.EndsWith(".png",StringComparison.Ordinal)&&!path.Contains("..");
+        }
+        static void PrepareImages(string source,IEnumerable<string> files){
+            foreach(var file in files.Where(IsUiImage).Distinct()){
+                var importer=AssetImporter.GetAtPath(source+"/"+file) as TextureImporter;
+                if(importer==null||importer.npotScale==TextureImporterNPOTScale.None&&!importer.mipmapEnabled&&
+                    importer.textureCompression==TextureImporterCompression.Uncompressed&&importer.wrapMode==TextureWrapMode.Clamp)continue;
+                importer.npotScale=TextureImporterNPOTScale.None;importer.mipmapEnabled=false;
+                importer.textureCompression=TextureImporterCompression.Uncompressed;importer.wrapMode=TextureWrapMode.Clamp;
+                importer.SaveAndReimport();
+            }
+        }
+        static XElement MakeScroll(XElement parent,string name,NativeScrollBinding config,List<NativeScrollBinding> all)
+        {
+            config.scrollName=name+"-scroll";config.contentName=name+"-content";
+            var scroll=Tag("ScrollView",config.scrollName,"native-scroll");
+            scroll.SetAttributeValue("mode",config.scrollX?(config.scrollY?"VerticalAndHorizontal":"Horizontal"):"Vertical");
+            scroll.SetAttributeValue("horizontal-scroller-visibility",config.scrollX?"Auto":"Hidden");
+            scroll.SetAttributeValue("vertical-scroller-visibility",config.scrollY?"Auto":"Hidden");
+            var content=Tag("VisualElement",config.contentName,"native-scroll-content");content.SetAttributeValue("picking-mode","Ignore");
+            content.SetAttributeValue("style","height: "+Num(config.scrollH)+"px; width: "+Num(config.scrollW)+"px;");
+            scroll.Add(content);parent.Add(scroll);all.Add(config);return content;
+        }
+        static NativeAudioBinding[] InstallAudio(string capture,string package,NativeAudioInfo[] clips,Transform parent)
+        {
+            if(clips==null||clips.Length==0)return new NativeAudioBinding[0];
+            var bindings=new List<NativeAudioBinding>();
+            string root=package+"/Capture/AudioAssets";
+            // Files supplied by the archive are shared. Buffers rendered from
+            // Web Audio belong to the capture folder of their individual scene.
+            string[] folders=new[]{root,capture+"/AudioAssets"}.Distinct().Where(AssetDatabase.IsValidFolder).ToArray();
+            string[] assets=folders.Length>0?AssetDatabase.FindAssets("t:AudioClip",folders)
+                .Select(AssetDatabase.GUIDToAssetPath).OrderBy(p=>p,StringComparer.Ordinal).ToArray():new string[0];
+            var hashes=new Dictionary<string,string>();
+            foreach(var item in clips){
+                if(string.IsNullOrEmpty(item.path)||string.IsNullOrEmpty(item.sha256))continue;
+                // The optional public/ prefix mirrors Vite's HTTP mount. Verify the
+                // actual HTTP bytes for both matches and alternative host prefixes.
+                var choices=assets.OrderBy(p=>p==root+"/"+item.path?0:p==root+"/public/"+item.path?1:2);
+                string match=null;
+                foreach(string asset in choices){
+                    string hash;
+                    if(!hashes.TryGetValue(asset,out hash)){
+                        using(var stream=File.OpenRead(asset))using(var sha=System.Security.Cryptography.SHA256.Create())
+                            hash=BitConverter.ToString(sha.ComputeHash(stream)).Replace("-","");
+                        hashes.Add(asset,hash);
+                    }
+                    if(string.Equals(hash,item.sha256,StringComparison.OrdinalIgnoreCase)){match=asset;break;}
+                }
+                var clip=match==null?null:AssetDatabase.LoadAssetAtPath<AudioClip>(match);
+                if(!clip){
+                    string warning="__VELA_NoAudio__ "+item.path;
+                    Debug.LogWarning(warning);
+                    string report=package+"/__VELA_ReportFile__";if(File.Exists(report))File.AppendAllText(report,"\n• "+warning+"\n",new UTF8Encoding(false));
+                    continue;
+                }
+                var channel=new GameObject(string.IsNullOrWhiteSpace(item.name)?clip.name:item.name);
+                channel.transform.SetParent(parent,false);
+                var audio=channel.AddComponent<AudioSource>();audio.clip=clip;audio.loop=item.loop;audio.playOnAwake=false;
+                audio.mute=item.muted;audio.volume=Mathf.Clamp01(item.volume);audio.pitch=Mathf.Clamp(item.rate,.01f,3f);audio.spatialBlend=0;
+                bindings.Add(new NativeAudioBinding{key=item.key,page=item.page,autoplay=item.autoplay,source=audio});
+            }
+            return bindings.ToArray();
+        }
+    }
+}

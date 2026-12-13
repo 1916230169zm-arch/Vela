@@ -1,0 +1,132 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Collections.Generic;
+using UnityEditor;
+using UnityEngine;
+
+namespace __NAMESPACE__
+{
+    internal static class NativeMotionBuilder
+    {
+#pragma warning disable 0649
+        [Serializable] sealed class Viewport { public int viewportWidth,viewportHeight; }
+        [Serializable] sealed class Manifest { public int version; public float step,duration; public string wrap,startControl; public bool reverseWrap,lockPointerOnStart; public string[] initialToggles; public Track[] tracks; public Control[] controls; public ContactTrack[] contactTracks; }
+        [Serializable] sealed class ContactTrack {public string surface,node,property;public float[] samples;}
+        [Serializable] sealed class Track { public string node; public float[] p,q; public bool direct,mergeAliases,normalizeSpeed; }
+        [Serializable] sealed class Control { public string input,mode,modifier,gate,toggleKey; public bool toggleOn; public int button; public float pathRate,response,min,max,sampleStep; public Effect[] tracks; }
+        [Serializable] sealed class Effect { public string node,headingNode; public float[] p,r,pivot,pSamples,absoluteP,absoluteQ; }
+#pragma warning restore 0649
+        static Vector3 Position(float[] v,int i){return new Vector3(v[i],v[i+1],-v[i+2]);}
+        static Vector3 Axis(float[] v){return new Vector3(-v[0],-v[1],v[2]);}
+        static bool Finite(float value){return !float.IsNaN(value)&&!float.IsInfinity(value);}
+        static void Validate(float[] data,int stride){
+            if(data!=null && (data.Length%stride!=0 || data.Any(v=>!Finite(v))))throw new InvalidDataException("移动轨道包含无效的位姿数据。");
+        }
+        static bool HasVector(float[] v){return v!=null && v.Length==3;}
+        static void SetLegacyMouseAxes(NativeMotionPlayback player){
+            var settings=AssetDatabase.LoadAllAssetsAtPath("ProjectSettings/InputManager.asset").FirstOrDefault();
+            if(!settings)return;
+            var axes=new SerializedObject(settings).FindProperty("m_Axes");
+            for(int i=0;axes!=null && i<axes.arraySize;i++){
+                var entry=axes.GetArrayElementAtIndex(i);
+                if(entry.FindPropertyRelative("type").intValue!=1)continue;
+                int axis=entry.FindPropertyRelative("axis").intValue;
+                string name=entry.FindPropertyRelative("m_Name").stringValue;
+                float scale=entry.FindPropertyRelative("sensitivity").floatValue;
+                if(string.IsNullOrEmpty(name) || Mathf.Abs(scale)<1e-6f)continue;
+                float units=(entry.FindPropertyRelative("invert").boolValue?-1f:1f)/scale;
+                if(axis==0 && string.IsNullOrEmpty(player.legacyMouseX)){player.legacyMouseX=name;player.legacyMouseUnits.x=units;}
+                if(axis==1 && string.IsNullOrEmpty(player.legacyMouseY)){player.legacyMouseY=name;player.legacyMouseUnits.y=units;}
+            }
+        }
+        public static void Install(string source,Dictionary<string,Transform> nodes,Camera mainCamera)
+        {
+            string path=Path.Combine(source,"native-motion.json");
+            if(!File.Exists(path))return;
+            var input=JsonUtility.FromJson<Manifest>(File.ReadAllText(path));
+            if(input==null || input.version!=1 || !Finite(input.step) || input.step<=0 || !Finite(input.duration) || input.duration<0)
+                throw new InvalidDataException("移动轨道的采样时间无效。");
+            var tracks=new List<MotionTrack>();
+            var indices=new Dictionary<string,int>();
+            Func<string,int> index=node=>{
+                Transform target;int i;
+                if(node==null || !nodes.TryGetValue(node,out target))return -1;
+                if(indices.TryGetValue(node,out i))return i;
+                i=tracks.Count;indices.Add(node,i);tracks.Add(new MotionTrack{target=target});return i;
+            };
+            foreach(var t in input.tracks??new Track[0]){
+                int i=index(t.node);if(i<0)continue;
+                tracks[i].direct=t.direct;tracks[i].mergeAliases=t.mergeAliases;tracks[i].normalizeSpeed=t.normalizeSpeed;
+                Validate(t.p,3);Validate(t.q,4);
+                if(t.p!=null)tracks[i].positions=Enumerable.Range(0,t.p.Length/3).Select(k=>Position(t.p,k*3)).ToArray();
+                if(t.q!=null)tracks[i].rotations=Enumerable.Range(0,t.q.Length/4).Select(k=>{
+                    int n=k*4;return new Quaternion(-t.q[n],-t.q[n+1],t.q[n+2],t.q[n+3]).normalized;
+                }).ToArray();
+            }
+            var bindings=new List<MotionBinding>();
+            foreach(var control in input.controls??new Control[0]){
+                var binding=new MotionBinding{label=control.input,mouseButton=control.button,responseTime=Mathf.Max(0,control.response),pathRate=control.pathRate,
+                    modifier=NativeObjectActionBuilder.Key(control.modifier),gate=control.gate,sampleStep=control.sampleStep,
+                    toggleKey=NativeObjectActionBuilder.Key(control.toggleKey),toggleOn=control.toggleOn};
+                binding.limitInput=control.max>control.min;binding.inputRange=new Vector2(control.min,control.max);
+                if(!Enum.TryParse(control.input,false,out binding.input)){
+                    binding.input=MotionInput.Key;binding.key=NativeObjectActionBuilder.Key(control.input);
+                    if(binding.key==KeyCode.None){Debug.LogWarning("无法绑定运动输入 "+control.input);continue;}
+                }
+                if(!Enum.TryParse(control.mode,true,out binding.mode))throw new InvalidDataException("未知的移动输入模式："+control.mode);
+                var effects=new List<MotionEffect>();
+                foreach(var effect in control.tracks??new Effect[0]){
+                    int i=index(effect.node);if(i<0)continue;
+                    Validate(effect.p,3);Validate(effect.r,3);Validate(effect.pSamples,3);Validate(effect.absoluteP,3);Validate(effect.absoluteQ,4);
+                    var translation=HasVector(effect.p)?Position(effect.p,0):Vector3.zero;
+                    var rotation=HasVector(effect.r)?Axis(effect.r):Vector3.zero;
+                    bool setP=HasVector(effect.absoluteP),setQ=effect.absoluteQ!=null && effect.absoluteQ.Length==4;
+                    if(translation.sqrMagnitude<=0 && rotation.sqrMagnitude<=0 && (effect.pSamples==null || effect.pSamples.Length<6) && !setP && !setQ)continue;
+                    var result=new MotionEffect{track=i,translation=translation,rotation=rotation};
+                    result.setPosition=setP;result.setRotation=setQ;
+                    if(setP)result.destination=Position(effect.absoluteP,0);
+                    if(setQ){var q=effect.absoluteQ;result.destinationRotation=new Quaternion(-q[0],-q[1],q[2],q[3]).normalized;}
+                    if(!string.IsNullOrEmpty(effect.headingNode))nodes.TryGetValue(effect.headingNode,out result.heading);
+                    if(effect.pSamples!=null && effect.pSamples.Length>0){
+                        if(!(control.sampleStep>0))throw new InvalidDataException("按键运动曲线缺少采样间隔。");
+                        result.pulsePositions=Enumerable.Range(0,effect.pSamples.Length/3).Select(k=>Position(effect.pSamples,k*3)).ToArray();
+                    }
+                    if(HasVector(effect.pivot) && rotation.sqrMagnitude>0){
+                        var t=tracks[i];
+                        var start=t.positions!=null && t.positions.Length>0?t.positions[0]:t.target.localPosition;
+                        var q=t.rotations!=null && t.rotations.Length>0?t.rotations[0]:t.target.localRotation;
+                        result.orbitAroundPivot=true;
+                        result.pivotOffset=Quaternion.Inverse(q)*(Position(effect.pivot,0)-start);
+                    }
+                    effects.Add(result);
+                }
+                binding.effects=effects.ToArray();
+                if(binding.pathRate!=0 || effects.Count>0)bindings.Add(binding);
+            }
+            if(tracks.Count==0)return;
+            var go=new GameObject("原生移动与视角");
+            var player=go.AddComponent<NativeMotionPlayback>();
+            string stats=Path.Combine(source,"stats.json");
+            if(File.Exists(stats)){
+                var size=JsonUtility.FromJson<Viewport>(File.ReadAllText(stats));
+                if(size!=null && size.viewportWidth>0 && size.viewportHeight>0)
+                    player.sourceViewport=new Vector2(size.viewportWidth,size.viewportHeight);
+            }
+            player.tracks=tracks.ToArray();player.bindings=bindings.ToArray();
+            player.sampleInterval=input.step;player.duration=input.duration;player.sourceCamera=mainCamera;
+            player.reverseWrap=input.reverseWrap;player.lockPointerOnStart=input.lockPointerOnStart;player.startControl=input.startControl;
+            player.initialToggles=(input.initialToggles??new string[0]).Select(NativeObjectActionBuilder.Key).Where(k=>k!=KeyCode.None).ToArray();
+            if(input.lockPointerOnStart)SetLegacyMouseAxes(player);
+            if(!Enum.TryParse(input.wrap,true,out player.ending))player.ending=MotionEnd.Hold;
+            foreach(var entry in input.contactTracks??Array.Empty<ContactTrack>()){
+                if(entry.samples==null||entry.samples.Length<2||
+                   !nodes.TryGetValue(entry.surface,out var mesh)||!nodes.TryGetValue(entry.node,out var target)||
+                   !mesh.TryGetComponent(out NativePlanarReflection mirror))continue;
+                foreach(var hit in mirror.contacts)if(hit.target==target&&hit.property==entry.property){
+                    hit.motion=player;hit.samples=entry.samples;
+                }
+            }
+        }
+    }
+}

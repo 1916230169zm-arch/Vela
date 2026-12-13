@@ -1,0 +1,53 @@
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Xml.Linq;
+using UnityEditor;
+using UnityEngine;
+using UnityEngine.TextCore.LowLevel;
+using UnityEngine.TextCore.Text;
+using UnityEngine.UIElements;
+
+namespace __NAMESPACE__
+{
+    internal static class NativePanelFonts
+    {
+        public static ThemeStyleSheet Install(string package, string directory, XElement layout)
+        {
+            string fontPath = package + "/UI/NativeInterfaceSans-Regular.ttf";
+            var importer = AssetImporter.GetAtPath(fontPath) as TrueTypeFontImporter;
+            if (importer == null) throw new FileNotFoundException("缺少原生界面字体", fontPath);
+            if (!importer.includeFontData) { importer.includeFontData = true; importer.SaveAndReimport(); }
+            string path = directory + "/InterfaceFont.asset";
+            var font = AssetDatabase.LoadAssetAtPath<FontAsset>(path);
+            if (!font)
+            {
+                var source = AssetDatabase.LoadAssetAtPath<Font>(fontPath);
+                font = FontAsset.CreateFontAsset(source, 48, 5, GlyphRenderMode.SDFAA, 2048, 2048, AtlasPopulationMode.Dynamic, true);
+                if (!font) throw new InvalidDataException("无法生成原生界面字体图集");
+                font.name = "InterfaceFont";
+                var characters = new HashSet<char>(Enumerable.Range(32, 95).Select(i => (char)i));
+                foreach (var attr in layout.DescendantsAndSelf().Attributes().Where(a => a.Name.LocalName == "text" || a.Name.LocalName == "label" || a.Name.LocalName == "tooltip"))
+                    characters.UnionWith(attr.Value);
+                font.TryAddCharacters(new string(characters.OrderBy(c => c).ToArray()));
+                AssetDatabase.CreateAsset(font, path);
+                font.material.name = "Interface Font Material";
+                AssetDatabase.AddObjectToAsset(font.material, font);
+                foreach (var atlas in font.atlasTextures)
+                {
+                    if (!atlas) continue;
+                    atlas.name = "Interface Font Atlas";
+                    AssetDatabase.AddObjectToAsset(atlas, font);
+                }
+                EditorUtility.SetDirty(font);
+                AssetDatabase.SaveAssetIfDirty(font);
+            }
+            // The editor also paints UIDocuments in Edit mode and during Play transitions.
+            string theme = directory + "/InterfaceTheme.tss";
+            File.WriteAllText(theme, "@import url(\"unity-theme://default\");\n:root { -unity-font-definition: url(\"InterfaceFont.asset\"); }\n", new UTF8Encoding(false));
+            AssetDatabase.ImportAsset(theme, ImportAssetOptions.ForceSynchronousImport);
+            return AssetDatabase.LoadAssetAtPath<ThemeStyleSheet>(theme);
+        }
+    }
+}

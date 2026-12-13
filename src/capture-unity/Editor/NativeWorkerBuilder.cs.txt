@@ -1,0 +1,42 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Text;
+using UnityEditor;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+
+namespace __NAMESPACE__
+{
+    internal static class NativeWorkerBuilder
+    {
+        [Serializable] class Manifest{public int version;public Program[] programs;}
+        [Serializable] class Program{public string workerUrl,canvasId,source,adapter;public string[] numericIds,variantIds;public NativeHistoryBinding[] history;public NativeWorkerStep[] steps;public NativeWidthBinding[] widths;public int initialCount;public int[] variantCounts;public float lineWidth;public Color inkColor;}
+        public static void Install(string source,string output)
+        {
+            var path=Path.Combine(source,"native-workers.json");if(!File.Exists(path))return;
+            var manifest=JsonUtility.FromJson<Manifest>(File.ReadAllText(path));
+            if(manifest==null||manifest.version!=1||manifest.programs==null)throw new InvalidDataException("Worker 数据格式错误");
+            var ui=SceneManager.GetActiveScene().GetRootGameObjects().SelectMany(r=>r.GetComponentsInChildren<NativeInteractionUI>(true)).FirstOrDefault();
+            if(!ui)throw new InvalidDataException("Worker 缺少原生交互界面");
+            var dir=output+"/Workers";
+            if(!AssetDatabase.IsValidFolder(dir))AssetDatabase.CreateFolder(output,"Workers");
+            for(int i=0;i<manifest.programs.Length;i++){
+                var program=manifest.programs[i];
+                var binding=ui.bindings.FirstOrDefault(b=>b.id==program.canvasId);
+                if(binding==null)throw new InvalidDataException("Worker 画布节点缺失："+program.canvasId);
+                var driver=ui.gameObject.AddComponent<NativeWorkerCanvas>();
+                driver.sourceUI=ui;driver.workerUrl=program.workerUrl;driver.canvasElement=binding.elementName;
+                driver.history=program.history;driver.steps=program.steps;driver.widths=program.widths;driver.initialCount=program.initialCount;driver.variantCounts=program.variantCounts;
+                driver.numericInputs=program.numericIds;driver.variantInputs=program.variantIds;
+                if(program.lineWidth>0){driver.widthRatio=program.lineWidth;driver.inkColor=program.inkColor;}
+                driver.program=Text(dir+"/Worker-"+(i+1)+".txt",program.source);
+                driver.inputAdapter=Text(dir+"/Input-"+(i+1)+".txt",program.adapter);
+            }
+        }
+        static TextAsset Text(string path,string contents){
+            File.WriteAllText(path,contents,new UTF8Encoding(false));AssetDatabase.ImportAsset(path,ImportAssetOptions.ForceSynchronousImport);
+            var text=AssetDatabase.LoadAssetAtPath<TextAsset>(path);if(!text)throw new InvalidDataException(path);return text;
+        }
+    }
+}

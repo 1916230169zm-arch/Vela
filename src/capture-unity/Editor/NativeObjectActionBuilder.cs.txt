@@ -1,0 +1,74 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using UnityEngine;
+
+namespace __NAMESPACE__
+{
+    internal static class NativeObjectActionBuilder
+    {
+#pragma warning disable 0649
+        [Serializable] private sealed class ActionFile { public ActionEntry[] actions; }
+        [Serializable] private sealed class ActionEntry {
+            public string node,symbol,trigger,input,property,axis,operation,source,order;
+            public float value,stateInitial; public float[] rotation; public bool perSecond;
+            public string stateKey; public int sequence;
+            public NativeNumberToken[] expression,condition;
+        }
+#pragma warning restore 0649
+        internal static KeyCode Key(string input)
+        {
+            if(string.IsNullOrEmpty(input))return KeyCode.None;
+            if(input.StartsWith("Key",StringComparison.Ordinal) && input.Length==4)input=input.Substring(3);
+            if(input.StartsWith("Digit",StringComparison.Ordinal) && input.Length==6)input=input.Substring(5);
+            if(input.Length==1 && char.IsDigit(input[0]))input="Alpha"+input;
+            switch(input){
+                case " ":case "Spacebar":return KeyCode.Space;
+                case "ArrowLeft":return KeyCode.LeftArrow;case "ArrowRight":return KeyCode.RightArrow;
+                case "ArrowUp":return KeyCode.UpArrow;case "ArrowDown":return KeyCode.DownArrow;
+                case "Enter":return KeyCode.Return;case "ShiftLeft":return KeyCode.LeftShift;case "ShiftRight":return KeyCode.RightShift;
+                case "ControlLeft":return KeyCode.LeftControl;case "ControlRight":return KeyCode.RightControl;
+                case "AltLeft":return KeyCode.LeftAlt;case "AltRight":return KeyCode.RightAlt;
+            }
+            KeyCode key;
+            return Enum.TryParse(input,true,out key)?key:KeyCode.None;
+        }
+        public static void Install(string source,string output,Dictionary<string,Transform> nodes)
+        {
+            string file=Path.Combine(source,"object-actions.json");
+            if(!File.Exists(file))return;
+            var data=JsonUtility.FromJson<ActionFile>(File.ReadAllText(file));
+            var list=new List<NativeObjectRule>();
+            var registers=new HashSet<string>();
+            if(data==null || data.actions==null)return;
+            foreach(var a in data.actions.OrderBy(action=>action.sequence)){
+                Transform target;NativeProperty property;NativeAxis axis;
+                if(a.node==null || !nodes.TryGetValue(a.node,out target) || !Enum.TryParse(a.property,true,out property))continue;
+                Enum.TryParse(a.axis,true,out axis);
+                NativeTrigger trigger;
+                switch(a.trigger){
+                    case "frame":trigger=NativeTrigger.EveryFrame;break;
+                    case "firstFrame":trigger=NativeTrigger.FirstFrame;break;
+                    case "held":trigger=NativeTrigger.KeyHeld;break;
+                    case "click":trigger=NativeTrigger.ButtonClick;break;
+                    case "input":trigger=NativeTrigger.Input;break;
+                    case "change":trigger=NativeTrigger.Change;break;
+                    case "keydown":trigger=NativeTrigger.KeyDown;break;
+                    case "keyup":trigger=NativeTrigger.KeyUp;break;
+                    default:continue;
+                }
+                if(property==NativeProperty.State && !registers.Add(a.stateKey+"|"+a.sequence))continue;
+                var key=Key(a.input);
+                if((trigger==NativeTrigger.KeyDown || trigger==NativeTrigger.KeyUp || trigger==NativeTrigger.KeyHeld) && key==KeyCode.None)
+                    Debug.LogWarning("[Three to Unity] 请在原生对象动作中设置按键 "+a.input+"（"+a.source+"）。");
+                list.Add(new NativeObjectRule{label=a.symbol+" · "+(a.input==""?a.trigger:a.input)+" · "+a.property, target=target,
+                    trigger=trigger,key=key,buttonId=a.input,property=property,axis=axis,value=a.value,perSecond=a.perSecond,source=a.source,eulerOrder=a.order,
+                    initialRadians=a.rotation!=null && a.rotation.Length==3?new Vector3(a.rotation[0],a.rotation[1],a.rotation[2]):Vector3.zero,
+                    stateKey=a.stateKey,stateInitial=a.stateInitial,expression=a.expression,condition=a.condition,
+                    operation=a.operation=="add"?NativeOperation.Add:a.operation=="multiply"?NativeOperation.Multiply:a.operation=="toggle"?NativeOperation.Toggle:NativeOperation.Set});
+            }
+            if(list.Count>0)new GameObject("原生对象动作").AddComponent<NativeObjectActions>().rules=list.ToArray();
+        }
+    }
+}

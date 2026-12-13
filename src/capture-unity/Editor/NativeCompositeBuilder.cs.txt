@@ -1,0 +1,145 @@
+using System;
+using UnityEngine;
+using UnityEditor;
+using System.IO;
+using System.Collections.Generic;
+
+namespace __NAMESPACE__
+{
+#pragma warning disable 0649
+    [Serializable] internal sealed class CBloom
+    {
+        public float[] curve,weights,response;
+        public float[] kernel;
+        public float scaleX,scaleY,sampleStep;
+        public float range,intensity;
+    }
+    [Serializable] internal sealed class CVolume
+    {
+        public string shader;
+        public float gain,scale;
+        public Param[] uniforms;
+        [Serializable] internal sealed class Param
+        {
+            public string property,label,shadowLight;
+            public int size,shadowSlot;
+            public float[] value;
+        }
+    }
+#pragma warning restore 0649
+    internal static class NativeCompositeBuilder
+    {
+        public static void Display(Camera camera,NativeInstanceProgram pass,string source,string directory,Func<CSpan,float[]> read)
+        {
+            if(string.IsNullOrEmpty(pass?.shader)||pass.uniforms==null||!camera.orthographic||
+                !System.Text.RegularExpressions.Regex.IsMatch(pass.shader,@"\APrograms/n[0-9]{1,10}\.shader\z"))return;
+            var sh=AssetDatabase.LoadAssetAtPath<Shader>(source+"/"+pass.shader);
+            if(!sh||ShaderUtil.ShaderHasError(sh)){Debug.LogWarning("合成程序编译失败，使用调色曲线。");return;}
+            var component=camera.GetComponent<NativeComposite>();
+            var m=new Material(sh){name="Source display pass"};
+            foreach(var u in pass.uniforms){
+                if(!m.HasProperty(u.property))continue;
+                if(u.buffer=="color")component.colorSampler=u.property;
+                else if(u.buffer=="halo")component.haloSampler=u.property;
+                else if(!string.IsNullOrEmpty(u.texture)||u.pixels?.count>0){
+                    Texture2D texture;
+                    try{texture=NativeInstanceProgramBuilder.ReadTexture(u,source,read);}
+                    catch(Exception e) when(e is IOException||e is InvalidDataException||e is UnauthorizedAccessException){
+                        UnityEngine.Object.DestroyImmediate(m);
+                        Debug.LogWarning("合成程序贴图无法读取，使用调色曲线。"+e.Message);
+                        return;
+                    }
+                    AssetDatabase.CreateAsset(texture,directory+"/Display"+u.property+".asset");
+                    m.SetTexture(u.property,texture);
+                }else if(u.size==1&&u.value?.Length==1)m.SetFloat(u.property,u.value[0]);
+                else if(u.size>1&&u.size<=4&&u.value?.Length==u.size){
+                    var v=Vector4.zero;
+                    for(int i=0;i<u.size;i++)v[i]=u.value[i];
+                    m.SetVector(u.property,v);
+                }
+            }
+            if(string.IsNullOrEmpty(component.colorSampler)){UnityEngine.Object.DestroyImmediate(m);return;}
+            AssetDatabase.CreateAsset(m,directory+"/Display.mat");component.display=m;
+            camera.depthTextureMode|=DepthTextureMode.Depth;
+        }
+        static void Volume(Camera camera,NativeComposite component,CVolume effect,string source,Dictionary<string,Transform> nodes)
+        {
+            if(effect==null||string.IsNullOrEmpty(effect.shader)||!(effect.gain>0)||effect.uniforms==null)return;
+            if(!System.Text.RegularExpressions.Regex.IsMatch(effect.shader,@"\APrograms/n[0-9]{1,10}\.shader\z"))return;
+            var sh=AssetDatabase.LoadAssetAtPath<Shader>(source+"/"+effect.shader);
+            if(!sh||ShaderUtil.ShaderHasError(sh)){
+                Debug.LogWarning("体积光程序编译失败，跳过该通道。");return;
+            }
+            var light=Array.Find(effect.uniforms,u=>!string.IsNullOrEmpty(u.shadowLight));
+            if(light==null||!nodes.TryGetValue(light.shadowLight,out var target)||!target.TryGetComponent(out Light sun))return;
+            var m=new Material(sh){name="Source scattering"};
+            foreach(var u in effect.uniforms){
+                if(!m.HasProperty(u.property)||u.value==null)continue;
+                if(u.size==1&&u.value.Length==1)m.SetFloat(u.property,u.value[0]);
+                if(u.size>1&&u.size<=4&&u.value.Length==u.size){
+                    var v=Vector4.zero;
+                    for(int i=0;i<u.size;i++)v[i]=u.value[i];
+                    m.SetVector(u.property,v);
+                    if(u.size==3&&Mathf.Abs(v.magnitude-1)<.01f&&
+                       Vector3.Dot(new Vector3(v.x,v.y,-v.z),-sun.transform.forward)>.995f)
+                        component.sunDirection=u.property;
+                }
+            }
+            var path=AssetDatabase.GetAssetPath(component.grade);
+            AssetDatabase.CreateAsset(m,path.Substring(0,path.LastIndexOf('/')+1)+"Volume.mat");
+            component.volume=m;
+            component.volumeGain=effect.gain;
+            component.volumeScale=Mathf.Clamp(effect.scale,.125f,1);
+            component.volumeLight=sun;
+            component.shadowSampler=light.property;
+            component.shadowProjection="_LightVP"+light.shadowSlot;
+            camera.depthTextureMode|=DepthTextureMode.Depth;
+            camera.allowHDR=true;
+        }
+        public static void Install(Camera camera,Material grade,CBloom bloom,CVolume volume,string source,Dictionary<string,Transform> nodes)
+        {
+            var component=camera.gameObject.AddComponent<NativeComposite>();
+            component.grade=grade;
+            Volume(camera,component,volume,source,nodes);
+            // JsonUtility may deserialize an omitted nested object as an empty value.
+            if(bloom==null||(bloom.intensity==0&&(bloom.curve==null||bloom.curve.Length==0)&&
+               (bloom.weights==null||bloom.weights.Length==0)))return;
+            if(bloom.curve==null||bloom.curve.Length<2||bloom.curve.Length>4096||
+               bloom.weights==null||bloom.weights.Length<1||bloom.weights.Length>8||
+               !(bloom.range>0)||!(bloom.intensity>0)||
+               Array.Exists(bloom.weights,x=>!(x>=0&&x<=1.001f))||
+               Array.Exists(bloom.curve,x=>!(x>=0&&x<65504)))
+                throw new InvalidDataException("原版泛光采样数据无效。");
+            var lut=new Texture2D(bloom.curve.Length,1,TextureFormat.RFloat,false,true){
+                name="Measured highlight response",filterMode=FilterMode.Bilinear,wrapMode=TextureWrapMode.Clamp
+            };
+            lut.SetPixelData(bloom.curve,0);lut.Apply(false);
+            var path=AssetDatabase.GetAssetPath(grade);
+            AssetDatabase.CreateAsset(lut,path.Substring(0,path.LastIndexOf('/')+1)+"BloomResponse.asset");
+            if(bloom.response?.Length>0){
+                int side=Mathf.RoundToInt(grade.GetVector("_Domain").y);
+                if(bloom.response.Length!=3*side*17)throw new InvalidDataException("泛光合成曲线维数无效。");
+                var blend=new Texture2D(side,17,TextureFormat.RGBA32,false,true){
+                    name="Measured display bloom",filterMode=FilterMode.Bilinear,wrapMode=TextureWrapMode.Clamp
+                };
+                var pixels=new Color[side*17];
+                for(int j=0;j<pixels.Length;j++)
+                    pixels[j]=new Color(bloom.response[3*j],bloom.response[3*j+1],bloom.response[3*j+2],1);
+                blend.SetPixels(pixels);blend.Apply(false);
+                AssetDatabase.CreateAsset(blend,path.Substring(0,path.LastIndexOf('/')+1)+"BloomBlend.asset");
+                component.highlightBlend=blend;
+            }
+            component.highlightCurve=lut;
+            component.range=bloom.range;
+            component.intensity=bloom.intensity;
+            component.weights=bloom.weights;
+            if(bloom.kernel?.Length==5&&bloom.scaleX>0&&bloom.scaleX<=1&&bloom.scaleY>0&&bloom.scaleY<=1&&
+               bloom.sampleStep>0&&bloom.sampleStep<=4&&!Array.Exists(bloom.kernel,x=>!(x>=0&&x<=1))){
+                component.kernel=bloom.kernel;
+                component.highlightScale=new Vector2(bloom.scaleX,bloom.scaleY);
+                component.sampleStep=bloom.sampleStep;
+            }
+            camera.allowHDR=true;
+        }
+    }
+}

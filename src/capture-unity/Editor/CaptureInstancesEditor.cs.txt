@@ -1,0 +1,32 @@
+using System.Collections.Generic;
+using UnityEditor;
+using UnityEngine;
+namespace __NAMESPACE__
+{
+    [CustomEditor(typeof(CaptureInstances))]
+    public class CaptureInstancesEditor : UnityEditor.Editor
+    {
+        int selected;
+        public override void OnInspectorGUI()
+        {
+            DrawDefaultInspector();var group=(CaptureInstances)target;int count=group.InstanceCount;if(count==0)return;
+            EditorGUILayout.Space();EditorGUILayout.LabelField("实例变换",EditorStyles.boldLabel);
+            selected=Mathf.Clamp(EditorGUILayout.IntField("实例编号 (0 – "+(count-1)+")",selected),0,count-1);
+            if(group.instanceEdits==null)group.instanceEdits=new List<CaptureInstances.InstanceEdit>();
+            var stored=group.instanceEdits.Find(e=>e.index==selected);var m=stored!=null?stored.Matrix():group.SourceMatrix(selected);
+            Vector3 pos=stored!=null?stored.position:(Vector3)m.GetColumn(3),rot=stored!=null?stored.angles:m.rotation.eulerAngles;
+            Vector3 scale=stored!=null?stored.scale:m.lossyScale;
+            EditorGUI.BeginChangeCheck();
+            pos=EditorGUILayout.Vector3Field("位置",pos);rot=EditorGUILayout.Vector3Field("旋转",rot);scale=EditorGUILayout.Vector3Field("缩放",scale);
+            if(EditorGUI.EndChangeCheck()){
+                Undo.RecordObject(group,"修改实例变换");
+                if(stored==null){stored=new CaptureInstances.InstanceEdit{index=selected};group.instanceEdits.Add(stored);}
+                stored.position=pos;stored.angles=rot;stored.scale=scale;Save(group);
+            }
+            if(stored!=null&&GUILayout.Button("还原当前实例")){Undo.RecordObject(group,"还原实例变换");group.instanceEdits.Remove(stored);Save(group);}
+            if(GUILayout.Button("在场景中定位实例")&&SceneView.lastActiveSceneView)
+                SceneView.lastActiveSceneView.Frame(new Bounds(group.transform.TransformPoint(pos),Vector3.one*Mathf.Max(2,Vector3.Scale(group.mesh.bounds.size,scale).magnitude)),false);
+        }
+        static void Save(CaptureInstances g){g.RefreshInstances();EditorUtility.SetDirty(g);PrefabUtility.RecordPrefabInstancePropertyModifications(g);SceneView.RepaintAll();}
+    }
+}

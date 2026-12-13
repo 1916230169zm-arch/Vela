@@ -1,0 +1,64 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEditor;
+
+namespace __NAMESPACE__
+{
+    internal static class NativeShadowBuilder
+    {
+        public static void Install(string package,CNode[] rows,Dictionary<string,Transform> nodes,NativeComposite composite=null)
+        {
+            var groups=new Dictionary<string,List<NativeShadowMap.Binding>>();
+            var casters=new List<Renderer>();
+            var instances=new List<CaptureInstances>();
+            string srpSun=null;
+            foreach(var n in rows){
+                if(!nodes.TryGetValue(n.id,out var root))continue;
+                if(srpSun==null&&n.castShadow&&n.light?.type=="DirectionalLight"&&
+                    n.light.shadow?.enabled==true&&n.light.shadow.projection?.Length==16&&NativePipeline.Supported){
+                    srpSun=n.id;
+                    if(!groups.ContainsKey(n.id))groups.Add(n.id,new List<NativeShadowMap.Binding>());
+                }
+                if(composite&&composite.volumeLight&&composite.volumeLight.transform==root&&!groups.ContainsKey(n.id))
+                    groups[n.id]=new List<NativeShadowMap.Binding>();
+                if(n.castShadow){
+                    if(root.TryGetComponent(out Renderer caster))casters.Add(caster);
+                    if(root.TryGetComponent(out CaptureInstances batch))instances.Add(batch);
+                }
+                if(n.program?.uniforms==null||!root.TryGetComponent(out MeshRenderer receiver))continue;
+                foreach(var u in n.program.uniforms){
+                    if(String.IsNullOrEmpty(u.shadowLight)||!receiver.sharedMaterial||!receiver.sharedMaterial.HasProperty(u.property))continue;
+                    if(!groups.TryGetValue(u.shadowLight,out var group))groups.Add(u.shadowLight,group=new List<NativeShadowMap.Binding>());
+                    group.Add(new NativeShadowMap.Binding{surface=receiver,sampler=u.property,projection="_LightVP"+u.shadowSlot});
+                }
+            }
+            if(groups.Count==0)return;
+            var shader=AssetDatabase.LoadAssetAtPath<Shader>(package+"/NativeShadow.shader");
+            if(!shader||ShaderUtil.ShaderHasError(shader))throw new InvalidOperationException("实时阴影着色器无法编译。");
+            foreach(var row in rows){
+                if(!groups.TryGetValue(row.id,out var links))continue;
+                var sh=row.light?.shadow;
+                if(sh?.projection?.Length!=16||!nodes.TryGetValue(row.id,out var light))continue;
+                var component=light.gameObject.AddComponent<NativeShadowMap>();
+                component.depthShader=shader;
+                component.source=light.GetComponent<Light>();
+                if(row.id==srpSun){
+                    component.forLocalLight=true;
+                    component.cacheDirectional=true;
+                    if(sh.manualUpdates)component.updateInterval=Mathf.Max(0,sh.updateInterval);
+                }
+                if(composite&&component.source==composite.volumeLight){
+                    component.forComposite=true;
+                    composite.volumeShadows=component;
+                }
+                component.width=Mathf.Clamp(sh.width,32,4096);
+                component.height=Mathf.Clamp(sh.height,32,4096);
+                for(int j=0;j<16;j++)component.projection[j]=sh.projection[j];
+                component.casters=casters.ToArray();
+                component.instances=instances.ToArray();
+                component.receivers=links.ToArray();
+            }
+        }
+    }
+}

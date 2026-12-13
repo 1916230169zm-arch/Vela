@@ -1,0 +1,57 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using UnityEngine;
+using UnityEditor;
+
+namespace __NAMESPACE__
+{
+    internal static class NativeSkinBuilder
+    {
+        [Serializable] private sealed class RigSet { public int version; public Skin[] skins; }
+        [Serializable] internal sealed class Skin { public string node; public string[] bones; public int count,binds,indices,weights; }
+        public static void Install(string source,Dictionary<string,Transform> nodes)
+        {
+            string json=Path.Combine(source,"native-skins.json");
+            if(!File.Exists(json))return;
+            var rigs=JsonUtility.FromJson<RigSet>(File.ReadAllText(json));
+            if(rigs==null || rigs.version!=1 || rigs.skins==null)throw new InvalidDataException("蒙皮数据格式无效。");
+            var binary=File.ReadAllBytes(Path.Combine(source,"native-skins.bytes"));
+            foreach(var skin in rigs.skins)InstallSkin(skin,nodes,binary);
+        }
+        private static void Check(byte[] data,int offset,long count)
+        {
+            if(offset<0||count<0||(long)offset+count>data.LongLength)throw new InvalidDataException("动画二进制数据超出文件范围。");
+        }
+        internal static void InstallSkin(Skin s,Dictionary<string,Transform> nodes,byte[] bytes)
+        {
+            var t=nodes[s.node];var filter=t.GetComponent<MeshFilter>();var former=t.GetComponent<MeshRenderer>();
+            if(!filter||!former||!filter.sharedMesh||filter.sharedMesh.vertexCount!=s.count)throw new InvalidDataException("蒙皮网格与原始骨架不一致。");
+            var mesh=filter.sharedMesh;
+            Check(bytes,s.indices,(long)s.count*8);Check(bytes,s.weights,(long)s.count*16);
+            Check(bytes,s.binds,(long)s.bones.Length*64);
+            var bones=new Transform[s.bones.Length];var poses=new Matrix4x4[bones.Length];
+            var matrixValues=new float[bones.Length*16];
+            Buffer.BlockCopy(bytes,s.binds,matrixValues,0,matrixValues.Length*4);
+            for(int i=0;i<bones.Length;i++)
+            {
+                bones[i]=nodes[s.bones[i]];
+                poses[i]=CaptureInstances.ConvertMatrix(matrixValues,i*16);
+            }
+            var indices=new ushort[s.count*4];var weights=new float[s.count*4];var bw=new BoneWeight[s.count];
+            Buffer.BlockCopy(bytes,s.indices,indices,0,indices.Length*2);Buffer.BlockCopy(bytes,s.weights,weights,0,weights.Length*4);
+            for(int i=0,k=0;i<bw.Length;i++,k+=4)
+                bw[i]=new BoneWeight{boneIndex0=indices[k],boneIndex1=indices[k+1],boneIndex2=indices[k+2],boneIndex3=indices[k+3],
+                    weight0=weights[k],weight1=weights[k+1],weight2=weights[k+2],weight3=weights[k+3]};
+            mesh.bindposes=poses;mesh.boneWeights=bw;
+            EditorUtility.SetDirty(mesh);
+            var materials=former.sharedMaterials;var cast=former.shadowCastingMode;bool receive=former.receiveShadows;
+            UnityEngine.Object.DestroyImmediate(former);UnityEngine.Object.DestroyImmediate(filter);
+            var skinned=t.gameObject.AddComponent<SkinnedMeshRenderer>();
+            skinned.sharedMesh=mesh;skinned.bones=bones;skinned.rootBone=t;skinned.sharedMaterials=materials;
+            skinned.shadowCastingMode=cast;skinned.receiveShadows=receive;skinned.quality=SkinQuality.Bone4;
+            var bounds=mesh.bounds;bounds.Expand(2.5f);skinned.localBounds=bounds;
+            skinned.updateWhenOffscreen=true;
+        }
+    }
+}

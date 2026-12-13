@@ -1,0 +1,342 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using UnityEditor;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace __NAMESPACE__
+{
+#pragma warning disable 0649
+    [Serializable] internal sealed class NativeInstanceProgram
+    {
+        public string shader;
+        public CSpan originalUV,originalColor;
+        public NativePlanarData planar;
+        public int count,cornerChannel;
+        public NativeProgramStream[] streams;
+        public NativeProgramUniform[] uniforms;
+        public bool animated,needsDepth,pointQuads,backdrop,removeBakedUV,removeBakedColor;
+    }
+    [Serializable] internal sealed class NativeProgramStream
+    {
+        public int channel,itemSize,meshPerAttribute;
+        public CSpan values;
+    }
+    [Serializable] internal sealed class NativeProgramUniform
+    {
+        public string property,texture,shadowLight,buffer,format;
+        public NativeDepthProjector projector;
+        public int shadowSlot;
+        public int width,height,wrapS,wrapT,size,minFilter,anisotropy;
+        public CSpan pixels;
+        public float[] value;
+        public bool linear,nearest,mipmaps;
+    }
+    [Serializable] internal sealed class NativeDepthProjector
+    {
+        public string root,target;
+        public int layers;
+        public float[] view,projection;
+    }
+#pragma warning restore 0649
+
+    internal static class NativeInstanceProgramBuilder
+    {
+        // The set rendering into a custom depth attachment is determined by
+        // the original draw root and camera layers, not by castShadow flags.
+        internal static void InstallDepthTargets(string package,CScene scene,Dictionary<string,Transform> nodes,Camera eye)
+        {
+            var targets=new Dictionary<string,List<NativeShadowMap.Binding>>();
+            var specs=new Dictionary<string,NativeDepthProjector>();
+            foreach(var row in scene.nodes){
+                if(row.program?.uniforms==null||!nodes[row.id].TryGetComponent(out MeshRenderer r)||!r.sharedMaterial)continue;
+                foreach(var u in row.program.uniforms){
+                    var p=u.projector;
+                    if(string.IsNullOrEmpty(p?.target)||p.view?.Length!=16||p.projection?.Length!=16||
+                       string.IsNullOrEmpty(p.root)||!nodes.ContainsKey(p.root)||!r.sharedMaterial.HasProperty(u.property))continue;
+                    var original=r.sharedMaterial.GetTexture(u.property);
+                    if(!original)continue;
+                    if(!targets.TryGetValue(p.target,out var list)){
+                        targets[p.target]=list=new List<NativeShadowMap.Binding>();
+                        specs[p.target]=p;
+                    }
+                    list.Add(new NativeShadowMap.Binding{surface=r,sampler=u.property,original=original});
+                }
+            }
+            if(targets.Count==0)return;
+            var shader=AssetDatabase.LoadAssetAtPath<Shader>(package+"/NativeShadow.shader");
+            if(!shader||ShaderUtil.ShaderHasError(shader)){Debug.LogWarning("保留原始离屏深度图，更新着色器不可用。");return;}
+            var writes=new HashSet<string>();
+            foreach(var material in scene.materials??Array.Empty<CMaterial>())if(material.depthWrite)writes.Add(material.id);
+            foreach(var pair in targets){
+                var p=specs[pair.Key];var root=nodes[p.root];
+                var casters=new List<Renderer>();var batches=new List<CaptureInstances>();
+                foreach(var row in scene.nodes){
+                    var node=nodes[row.id];
+                    if(string.IsNullOrEmpty(row.geometry)||!node.IsChildOf(root)||(row.layers&p.layers)==0||
+                       row.materials==null||!Array.Exists(row.materials,writes.Contains))continue;
+                    if(node.TryGetComponent(out Renderer r))casters.Add(r);
+                    if(node.TryGetComponent(out CaptureInstances batch))batches.Add(batch);
+                }
+                if(casters.Count+batches.Count==0)continue;
+                var map=eye.gameObject.AddComponent<NativeShadowMap>();
+                map.depthShader=shader;
+                map.projectedDepth=true;
+                map.casters=casters.ToArray();map.instances=batches.ToArray();
+                map.receivers=pair.Value.ToArray();
+                var mirrors=new HashSet<NativePlanarReflection>();
+                foreach(var receiver in map.receivers){
+                    if(receiver.surface.TryGetComponent(out NativePlanarReflection mirror))
+                        mirrors.Add(mirror.sharedWith?mirror.sharedWith:mirror);
+                }
+                map.linkedMirrors=new List<NativePlanarReflection>(mirrors).ToArray();
+                var reference=pair.Value[0].original;
+                map.width=reference.width;map.height=reference.height;
+                for(int j=0;j<16;j++){map.projection[j]=p.projection[j];map.projectedView[j]=p.view[j];}
+            }
+        }
+
+        internal static bool TryBuild(CNode node,string source,string output,Func<CSpan,float[]> read,
+            System.Collections.Generic.Dictionary<string,Texture2D> textures,Mesh basis,out Mesh expanded,out Material material)
+        {
+            expanded=null;
+            material=null;
+            var program=node.program;
+            if(program==null || string.IsNullOrEmpty(program.shader))return false;
+            // A translated GrabPass or mirror samples the Built-in renderer's
+            // framebuffer. Keep the imported surface and its texture in SRP.
+            if(NativePipeline.Asset&&(program.planar?.plane?.Length==4||
+                Array.Exists(program.uniforms??Array.Empty<NativeProgramUniform>(),u=>u?.buffer=="reflection"||u?.buffer=="scene"))){
+                Debug.LogWarning(node.name+" 的实时平面反射或屏幕折射依赖内置渲染管线，已保留导入表面材质。");
+                return false;
+            }
+            var shader=AssetDatabase.LoadAssetAtPath<Shader>(PathInSource(source,program.shader));
+            if(!shader || ShaderUtil.ShaderHasError(shader))
+            {
+                Debug.LogWarning(node.name+" 的实例着色器无法编译，已保留基础网格。"+program.shader);
+                return false;
+            }
+            if(program.count<=0 || basis.vertexCount<=0 || basis.subMeshCount!=1)
+            {
+                Debug.LogWarning(node.name+" 的实例数量或子网格数量无效，已保留基础网格。");
+                return false;
+            }
+            if(program.pointQuads && (basis.GetTopology(0)!=MeshTopology.Points ||
+                program.cornerChannel<1 || program.cornerChannel>7))
+            {
+                Debug.LogWarning(node.name+" 的点精灵拓扑或角坐标通道无效，已保留基础网格。");
+                return false;
+            }
+            int channels=program.pointQuads?1<<program.cornerChannel:0;
+            foreach(var stream in program.streams??Array.Empty<NativeProgramStream>())
+            {
+                if(stream==null || stream.channel<1 || stream.channel>7 || (channels & (1<<stream.channel))!=0)
+                {
+                    Debug.LogWarning(node.name+" 的实例属性通道无效或重复，已保留基础网格。");
+                    return false;
+                }
+                channels|=1<<stream.channel;
+            }
+            long vertexStride=48L+16L*((program.streams?.Length??0)+(program.pointQuads?1:0));
+            long instanceSize=vertexStride*basis.vertexCount*(program.pointQuads?4:1)
+                +4L*basis.GetIndexCount(0)*(program.pointQuads?6:1);
+            if(instanceSize>256L*1024*1024/program.count)
+            {
+                Debug.LogWarning(node.name+" 的实例网格展开后超过 256 MiB，已保留基础网格。");
+                return false;
+            }
+            var meshName=node.id+" instances";
+            expanded=Expand(program,read,basis);
+            expanded.name=meshName;
+            material=new Material(shader){name=node.name+" instances"};
+            if(program.backdrop){
+                material.renderQueue=(int)RenderQueue.Background;
+                expanded.bounds=new Bounds(Vector3.zero,Vector3.one*1000000);
+            }
+            if(program.planar?.plane?.Length==4 && material.HasProperty("_PlanarPlane")){
+                var p=program.planar.plane;
+                material.SetVector("_PlanarPlane",new Vector4(p[0],p[1],p[2],p[3]));
+                material.SetFloat("_PlanarScale",Mathf.Clamp(program.planar.scale,.1f,1));
+            }
+            int textureIndex=0;
+            foreach(var parameter in program.uniforms??Array.Empty<NativeProgramUniform>())
+            {
+                if(!material.HasProperty(parameter.property))continue;
+                if(!string.IsNullOrEmpty(parameter.texture) || parameter.pixels?.count>0)
+                {
+                    Texture2D texture;
+                    string sourceId=parameter.pixels?.count>0
+                        ?string.Join("/", "pixels",parameter.pixels.offset,parameter.pixels.count,parameter.format,parameter.width,parameter.height)
+                        :"image/"+parameter.texture;
+                    var key=string.Join("|",sourceId,parameter.nearest,parameter.linear,parameter.wrapS,parameter.wrapT,
+                        parameter.minFilter,parameter.mipmaps,parameter.anisotropy);
+                    if(textures.TryGetValue(key,out texture)){
+                        material.SetTexture(parameter.property,texture);
+                        continue;
+                    }
+                    try { texture=ReadTexture(parameter,source,read); }
+                    catch(Exception e) when(e is IOException || e is InvalidDataException || e is UnauthorizedAccessException)
+                    {
+                        Debug.LogWarning(node.name+" 的实例贴图 "+parameter.property+" 无法读取，使用着色器默认值。"+e.Message);
+                        continue;
+                    }
+                    // Assign a persistent ID before CreateAsset serializes the material.
+                    AssetDatabase.CreateAsset(texture,output+"/Materials/"+meshName+" "+textureIndex+".asset");
+                    textures[key]=texture;
+                    textureIndex++;
+                    material.SetTexture(parameter.property,texture);
+                }
+                else if(parameter.value!=null && parameter.value.Length==1)
+                    material.SetFloat(parameter.property,parameter.value[0]);
+                else if(parameter.value!=null && parameter.value.Length>=2 && parameter.value.Length<=4)
+                {
+                    var vector=Vector4.zero;
+                    for(int i=0;i<parameter.value.Length;i++)vector[i]=parameter.value[i];
+                    material.SetVector(parameter.property,vector);
+                }
+            }
+            AssetDatabase.CreateAsset(expanded,output+"/Meshes/"+meshName+".asset");
+            AssetDatabase.CreateAsset(material,output+"/Materials/"+meshName+".mat");
+            return true;
+        }
+
+        static string PathInSource(string source,string relative)
+        {
+            if(relative.Contains("..") || relative.Contains(":") || relative.StartsWith("/") || relative.Contains("\\"))
+                throw new InvalidDataException("无效的实例资源路径。");
+            return source+"/"+relative;
+        }
+
+        static TextureWrapMode Wrap(int mode)
+        {
+            if(mode==1000)return TextureWrapMode.Repeat;
+            if(mode==1002)return TextureWrapMode.Mirror;
+            return TextureWrapMode.Clamp;
+        }
+
+        internal static Texture2D ReadTexture(NativeProgramUniform uniform,string source,Func<CSpan,float[]> read)
+        {
+            Texture2D texture;
+            bool mips=uniform.minFilter==0?!(uniform.pixels?.count>0)&&!uniform.nearest:
+                uniform.mipmaps&&uniform.minFilter!=1003&&uniform.minFilter!=1006;
+            if(uniform.pixels?.count>0)
+            {
+                var format=uniform.format=="rgba8"?TextureFormat.RGBA32:
+                    uniform.format=="rgba16f"?TextureFormat.RGBAHalf:TextureFormat.RGBAFloat;
+                int words=format==TextureFormat.RGBA32?1:format==TextureFormat.RGBAHalf?2:4;
+                if(uniform.width<=0 || uniform.height<=0 || uniform.width>16384 || uniform.height>16384 ||
+                    (long)uniform.width*uniform.height*words!=uniform.pixels.count)
+                    throw new InvalidDataException("着色器数据贴图尺寸无效。");
+                // Read and SetPixelData copy 32-bit words verbatim. No
+                // floating-point arithmetic is performed on packed pixels.
+                var data=read(uniform.pixels);
+                texture=new Texture2D(uniform.width,uniform.height,format,mips,format!=TextureFormat.RGBA32||uniform.linear);
+                texture.SetPixelData(data,0);
+                texture.Apply(mips);
+            }
+            else
+            {
+                // Keep data texture sampling independent of other materials sharing the PNG.
+                var png=File.ReadAllBytes(PathInSource(source,uniform.texture));
+                texture=new Texture2D(2,2,TextureFormat.RGBA32,mips,uniform.linear);
+                if(!texture.LoadImage(png))
+                {
+                    UnityEngine.Object.DestroyImmediate(texture);
+                    throw new InvalidDataException("实例材质的贴图无法读取。");
+                }
+            }
+            texture.name=uniform.property;
+            texture.filterMode=mips&&(uniform.minFilter==1005||uniform.minFilter==1008)?FilterMode.Trilinear:
+                uniform.nearest?FilterMode.Point:FilterMode.Bilinear;
+            texture.anisoLevel=Mathf.Clamp(uniform.anisotropy,1,16);
+            texture.wrapModeU=Wrap(uniform.wrapS);
+            texture.wrapModeV=Wrap(uniform.wrapT);
+            return texture;
+        }
+
+        static T[] Repeat<T>(T[] basis,int count,int copies)
+        {
+            int stride=checked(basis.Length*copies);
+            var data=new T[checked(stride*count)];
+            if(copies==1)Array.Copy(basis,data,stride);
+            else for(int i=0;i<stride;i++)data[i]=basis[i/copies];
+            for(int i=1;i<count;i++)Array.Copy(data,0,data,i*stride,stride);
+            return data;
+        }
+
+        static Mesh Expand(NativeInstanceProgram program,Func<CSpan,float[]> read,Mesh basis)
+        {
+            int count=program.count,vertices=basis.vertexCount;
+            var streams=program.streams??Array.Empty<NativeProgramStream>();
+            int copies=program.pointQuads?4:1;
+            int vertexCount=checked(vertices*count*copies);
+            var indices=basis.GetIndices(0);
+            foreach(int index in indices)
+                if(index<0 || index>=vertices)throw new InvalidDataException("实例网格索引越界。");
+            var mesh=new Mesh {indexFormat=vertexCount>65535?IndexFormat.UInt32:IndexFormat.UInt16};
+            mesh.vertices=Repeat(basis.vertices,count,copies);
+            if(basis.HasVertexAttribute(VertexAttribute.Normal))mesh.normals=Repeat(basis.normals,count,copies);
+            if(program.originalUV?.count==2*vertices){
+                var raw=read(program.originalUV);var uv=new Vector2[vertices];
+                for(int i=0;i<vertices;i++)uv[i]=new Vector2(raw[2*i],raw[2*i+1]);
+                mesh.uv=Repeat(uv,count,copies);
+            }else if(!program.removeBakedUV&&basis.HasVertexAttribute(VertexAttribute.TexCoord0))
+                mesh.uv=Repeat(basis.uv,count,copies);
+            if(program.originalColor?.count==3*vertices||program.originalColor?.count==4*vertices){
+                var raw=read(program.originalColor);var colors=new Color[vertices];
+                int size=raw.Length/vertices;
+                for(int i=0,j=0;i<vertices;i++,j+=size)colors[i]=new Color(raw[j],raw[j+1],raw[j+2],size==4?raw[j+3]:1);
+                mesh.colors=Repeat(colors,count,copies);
+            }else if(!program.removeBakedColor&&basis.HasVertexAttribute(VertexAttribute.Color))
+                mesh.colors=Repeat(basis.colors,count,copies);
+            foreach(var stream in streams)
+            {
+                if(stream.itemSize<1 || stream.itemSize>4 || stream.meshPerAttribute<0)
+                    throw new InvalidDataException("自定义实例属性的分量数或重复次数无效。");
+                int repeat=stream.meshPerAttribute;
+                int needed=repeat==0?vertices:1+(count-1)/repeat;
+                if(stream.values==null || stream.values.count<(long)needed*stream.itemSize)
+                    throw new InvalidDataException("实例属性缓冲区数据不足。");
+                var values=read(stream.values);
+                var channel=new Vector4[vertexCount];
+                // Attribute indices, including gl_VertexID, address the original point.
+                for(int i=0;i<vertexCount;i+=copies)
+                {
+                    int original=i/copies;
+                    int item=repeat==0?original%vertices:original/vertices/repeat;
+                    for(int axis=0;axis<stream.itemSize;axis++)channel[i][axis]=values[item*stream.itemSize+axis];
+                    for(int k=1;k<copies;k++)channel[i+k]=channel[i];
+                }
+                mesh.SetUVs(stream.channel,channel);
+            }
+            if(program.pointQuads)
+            {
+                var corners=new[]{new Vector4(-1,-1,0,0),new Vector4(1,-1,0,0),
+                    new Vector4(1,1,0,0),new Vector4(-1,1,0,0)};
+                var cornerValues=new Vector4[vertexCount];
+                for(int i=0;i<vertexCount;i++)cornerValues[i]=corners[i%4];
+                mesh.SetUVs(program.cornerChannel,cornerValues);
+            }
+            // Keep the source draw range and repeated indices even for sparse point clouds.
+            var expandedIndices=new int[checked(indices.Length*count*(program.pointQuads?6:1))];
+            int next=0;
+            for(int i=0;i<count;i++)
+                foreach(int index in indices)
+                {
+                    int first=checked((index+i*vertices)*copies);
+                    expandedIndices[next++]=first;
+                    if(!program.pointQuads)continue;
+                    expandedIndices[next++]=first+1;
+                    expandedIndices[next++]=first+2;
+                    expandedIndices[next++]=first;
+                    expandedIndices[next++]=first+2;
+                    expandedIndices[next++]=first+3;
+                }
+            mesh.SetIndices(expandedIndices,program.pointQuads?MeshTopology.Triangles:basis.GetTopology(0),0,false);
+            // The GPU may place vertices anywhere in view, well outside the base geometry.
+            mesh.bounds=new Bounds(Vector3.zero,Vector3.one*2000000f);
+            return mesh;
+        }
+    }
+}

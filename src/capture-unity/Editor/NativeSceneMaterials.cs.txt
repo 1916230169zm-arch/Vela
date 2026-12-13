@@ -1,0 +1,320 @@
+using System;
+using UnityEditor;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace __NAMESPACE__
+{
+    [Serializable] internal class NativeInstanceStream { public string name; public int itemSize,meshPerAttribute; public CSpan values; }
+    [Serializable] internal class NativeSky { public string map; }
+    [Serializable] internal class NativeAtmosphere { public int az,el,depth; public float logFar; public bool horizonWeighted; public CSpan samples; }
+    [Serializable] internal class NativeViewDetail { public string map,baseMap,optics,scatter,transmission,refractOffset; public float[] localToClip,eye; }
+    [Serializable] internal class NativePlanarData { public string baseMap,optics,scatter,transmission,refractOffset,anchor,root,sharedTarget; public bool rawProjection,flipVertical,localProjection; public float[] plane,eye,fresnel; public float scale; public NativeContactData[] contacts; }
+    [Serializable] internal class NativeContactData { public string node,property;public int axis;public float strength,w; }
+    [Serializable] internal class NativeCutoutSampling { public string path; public int min,mag,anisotropy; public bool mips,dataMap; }
+    [Serializable] internal class NativeSurface
+    {
+        public string role,normal,albedo,roughMap,metalMap,glowMap;
+        public NativeViewDetail viewDetail;
+        public NativePlanarData planar;
+        public NativeCutoutSampling cutoutSampling;
+        public NativeCutoutSampling[] sampling;
+        public bool skipFog,binaryCutout,faceChart,overlay,fixedSize;
+        public bool applyAtmosphere;
+        public float[] normalScale,alphaMatrix,normalMatrix;
+        public bool normalFlip;
+        public int[] alphaWrap;
+        public string alphaMap;
+        public bool alphaFlip,flatShading;
+        public float metalness,roughness;
+    }
+    internal static class NativeSceneMaterials
+    {
+        internal static void PrepareSampling(string source,CMaterial[] rows)
+        {
+            var settings=new System.Collections.Generic.Dictionary<string,NativeCutoutSampling>();
+            var colors=new System.Collections.Generic.HashSet<string>();
+            foreach(var row in rows??Array.Empty<CMaterial>()){
+                var surface=row.nativeSurface;
+                // The writer deduplicates by source image. Existing color,
+                // emissive and mask uses of the same image take precedence.
+                colors.Add(row.map);
+                if(surface!=null){
+                    colors.Add(surface.albedo);colors.Add(surface.glowMap);colors.Add(surface.alphaMap);
+                }
+                if(row.bakedSurface||surface==null||surface.faceChart||surface.sampling==null)continue;
+                foreach(var sample in surface.sampling){
+                    var path=sample?.path;
+                    if(string.IsNullOrEmpty(path)||!path.StartsWith("textures/",StringComparison.Ordinal)||
+                        path.Contains("..")||path.Contains(":")||path.Contains("\\"))continue;
+                    if(!sample.dataMap)colors.Add(path);
+                    if(settings.TryGetValue(path,out var old)){
+                        // A texture can be shared by several materials. Unity
+                        // has one importer per asset, so retain the finer level.
+                        if(old.anisotropy>sample.anisotropy||old.mips&&!sample.mips)continue;
+                    }
+                    settings[path]=sample;
+                }
+            }
+            foreach(var item in settings){
+                var imp=AssetImporter.GetAtPath(source+"/"+item.Key) as TextureImporter;
+                if(!imp)continue;
+                var s=item.Value;
+                bool mips=s.mips&&s.min!=1003&&s.min!=1006;
+                var filter=mips&&(s.min==1005||s.min==1008)?FilterMode.Trilinear:
+                    s.mag==1003&&(s.min==1003||s.min==1004)?FilterMode.Point:FilterMode.Bilinear;
+                int aniso=Mathf.Clamp(s.anisotropy,1,16);
+                // Filter normal/metal/roughness channels as linear data,
+                // including mip generation, before sampling the shader.
+                bool srgb=!s.dataMap||colors.Contains(item.Key);
+                if(imp.mipmapEnabled==mips&&imp.filterMode==filter&&imp.anisoLevel==aniso&&imp.sRGBTexture==srgb)continue;
+                imp.sRGBTexture=srgb;
+                imp.mipmapEnabled=mips;imp.filterMode=filter;imp.anisoLevel=aniso;
+                imp.SaveAndReimport();
+            }
+        }
+        internal static Texture3D Atmosphere(NativeAtmosphere a,float[] values,string output)
+        {
+            if(a.az<2 || a.el<2 || a.depth<2 || a.logFar<=0 || values==null ||
+               (long)a.az*a.el*a.depth*4!=values.Length)throw new System.IO.InvalidDataException("空气散射采样数据无效。");
+            var tex=new Texture3D(a.az,a.el,a.depth,TextureFormat.RGBAHalf,false){
+                name="Atmospheric scattering",filterMode=FilterMode.Bilinear,
+                wrapModeU=TextureWrapMode.Repeat,wrapModeV=TextureWrapMode.Clamp,wrapModeW=TextureWrapMode.Clamp
+            };
+            var colors=new Color[values.Length/4];
+            for(int i=0,k=0;i<colors.Length;i++,k+=4)colors[i]=new Color(values[k],values[k+1],values[k+2],values[k+3]);
+            tex.SetPixels(colors);tex.Apply(false);
+            AssetDatabase.CreateAsset(tex,output+"/Atmosphere.asset");
+            return tex;
+        }
+        static Texture2D Texture(Material m,string key,string source,string path)
+        {
+            if(!m.HasProperty(key)||string.IsNullOrEmpty(path)||path.Contains("..")||path.Contains(":")||path.StartsWith("/"))return null;
+            var texture=AssetDatabase.LoadAssetAtPath<Texture2D>(source+"/"+path);
+            if(texture)m.SetTexture(key,texture);
+            return texture;
+        }
+        static void Float(Material m,string key,float v){if(m.HasProperty(key))m.SetFloat(key,v);}
+        static float LinearData(string source,string path){
+            if(string.IsNullOrEmpty(path)||path.Contains("..")||path.Contains(":")||!path.StartsWith("textures/",StringComparison.Ordinal))return 0;
+            var imp=AssetImporter.GetAtPath(source+"/"+path) as TextureImporter;
+            return imp&&!imp.sRGBTexture?1:0;
+        }
+        static void ImportOptics(Texture2D tex)
+        {
+            if(!tex)return;
+            var importer=AssetImporter.GetAtPath(AssetDatabase.GetAssetPath(tex)) as TextureImporter;
+            if(importer && (importer.sRGBTexture || importer.textureCompression!=TextureImporterCompression.Uncompressed)){
+                importer.sRGBTexture=false;importer.textureCompression=TextureImporterCompression.Uncompressed;
+                importer.SaveAndReimport();
+            }
+        }
+        static Color Linear(float[] rgb,Color fallback)
+        {return rgb!=null && rgb.Length>=3 ? new Color(rgb[0],rgb[1],rgb[2]) : fallback;}
+        internal static Material Sky(string package,string source,NativeSky sky)
+        {
+            var sh=AssetDatabase.LoadAssetAtPath<Shader>(package+"/NativeSky.shader");
+            if(!sh || string.IsNullOrEmpty(sky.map))return null;
+            var m=new Material(sh){name="Captured Sky"};
+            var skyPath=source+"/"+sky.map;
+            var importer=AssetImporter.GetAtPath(skyPath) as TextureImporter;
+            if(importer){
+                int width,height;importer.GetSourceTextureWidthAndHeight(out width,out height);
+                int size=Mathf.Clamp(Mathf.NextPowerOfTwo(Mathf.Max(width,height)),32,8192);
+                if(importer.maxTextureSize<size || importer.wrapModeU!=TextureWrapMode.Repeat || importer.wrapModeV!=TextureWrapMode.Clamp){
+                    importer.maxTextureSize=Mathf.Max(importer.maxTextureSize,size);
+                    importer.wrapModeU=TextureWrapMode.Repeat;importer.wrapModeV=TextureWrapMode.Clamp;
+                    importer.SaveAndReimport();
+                }
+            }
+            Texture(m,"_Panorama",source,sky.map);
+            return m;
+        }
+        internal static Material Create(string package,string source,CMaterial m,bool denseBatch=false,bool instanced=false)
+        {
+            var p=m.nativeSurface??new NativeSurface{role="pbr",roughness=.8f};
+            bool srp=NativePipeline.Asset!=null;
+            Shader shader;
+            if(NativePipeline.Supported){
+                shader=AssetDatabase.LoadAssetAtPath<Shader>(package+"/NativeSrpSurface.shader");
+                if(!shader||ShaderUtil.ShaderHasError(shader))
+                    throw new InvalidOperationException("SRP 原生材质着色器缺失或编译失败，请检查 NativeSrpSurface.shader。");
+            }else shader=srp?NativePipeline.Asset.defaultShader:AssetDatabase.LoadAssetAtPath<Shader>(package+"/NativeSurface.shader");
+            // Prelit repeated geometry needs neither Standard BRDF nor a pass
+            // per point light. Preserve alpha testing and live shadow depth.
+            if(!srp && denseBatch && !m.noColorWrite && m.bakedSurface && p.role=="unlit" && p.applyAtmosphere &&
+               !m.transparent && m.depthWrite && m.opacity>=1 && p.viewDetail?.localToClip?.Length!=16 && p.planar?.plane?.Length!=4 &&
+               string.IsNullOrEmpty(p.alphaMap) && string.IsNullOrEmpty(p.glowMap) && m.wrapS!=1002 && m.wrapT!=1002){
+                var batchShader=AssetDatabase.LoadAssetAtPath<Shader>(package+"/NativeBakedBatch.shader");
+                if(batchShader&&!ShaderUtil.ShaderHasError(batchShader))shader=batchShader;
+            }
+            bool liveSceneColor=!srp && p.planar!=null && !string.IsNullOrEmpty(p.planar.transmission);
+            if(liveSceneColor)shader=AssetDatabase.LoadAssetAtPath<Shader>(package+"/NativeRefractiveSurface.shader");
+            if(!shader)throw new InvalidOperationException("未找到适用于当前渲染管线的原生材质。");
+            var mat=new Material(shader){name=string.IsNullOrEmpty(m.name)?m.id??"Default":m.name,enableInstancing=true};
+            mat.SetOverrideTag("ThreeRole",p.role);
+            var view=p.viewDetail;
+            if(view!=null && view.localToClip!=null && view.localToClip.Length==16 && view.eye!=null && view.eye.Length==3
+                && Texture(mat,"_SourceView",source,view.map)){
+                var v=view.localToClip;
+                // Unity geometry reflects Three's local Z. Store the rows as material
+                // properties so the scene can be saved, reopened and built normally.
+                mat.SetVector("_SourceViewX",new Vector4(v[0],v[4],-v[8],v[12]));
+                mat.SetVector("_SourceViewY",new Vector4(v[1],v[5],-v[9],v[13]));
+                mat.SetVector("_SourceViewW",new Vector4(v[3],v[7],-v[11],v[15]));
+                mat.SetVector("_SourceEye",new Vector4(view.eye[0],view.eye[1],view.eye[2],1));
+                mat.EnableKeyword("THREE_SOURCE_VIEW");
+            }
+            if(m.bakedSurface)mat.SetOverrideTag("ThreeBakedSurface","true");
+            var planar=p.planar;
+            if(planar!=null && planar.plane!=null && planar.plane.Length==4 && mat.HasProperty("_PlanarOptics")){
+                var optics=Texture(mat,"_PlanarOptics",source,planar.optics);
+                if(optics && Texture(mat,"_PlanarBase",source,planar.baseMap)){
+                    ImportOptics(optics);
+                    if(view!=null && Texture(mat,"_PlanarViewBase",source,view.baseMap)){
+                        var detailed=Texture(mat,"_PlanarViewOptics",source,view.optics);
+                        if(detailed){ImportOptics(detailed);mat.SetFloat("_HasPlanarView",1);}
+                    }
+                    if(liveSceneColor){
+                        Texture(mat,"_Scatter",source,planar.scatter);
+                        ImportOptics(Texture(mat,"_Transmission",source,planar.transmission));
+                        ImportOptics(Texture(mat,"_RefractOffset",source,planar.refractOffset));
+                        if(view!=null && !string.IsNullOrEmpty(view.transmission)){
+                            Texture(mat,"_ViewScatter",source,view.scatter);
+                            ImportOptics(Texture(mat,"_ViewTransmission",source,view.transmission));
+                            ImportOptics(Texture(mat,"_ViewRefractOffset",source,view.refractOffset));
+                            mat.SetFloat("_HasRefractView",1);
+                        }
+                    }
+                    var v=planar.plane;
+                    mat.SetVector("_PlanarPlane",new Vector4(v[0],v[1],v[2],v[3]));
+                    if(planar.eye!=null && planar.eye.Length==3 && planar.fresnel!=null && planar.fresnel.Length==3){
+                        var e=planar.eye;var f=planar.fresnel;
+                        mat.SetVector("_PlanarSourceEye",new Vector4(e[0],e[1],e[2],1));
+                        mat.SetVector("_PlanarFresnel",new Vector4(f[0],f[1],f[2],1));
+                    }
+                    mat.SetFloat("_PlanarScale",Mathf.Clamp(planar.scale,.1f,1));
+                    mat.EnableKeyword("THREE_LIVE_PLANAR");
+                }
+            }
+            var tint=Linear(m.color,Color.white);tint.a=m.opacity;
+            if(mat.HasProperty("_Tint"))mat.SetVector("_Tint",tint);
+            else if(mat.HasProperty("_BaseColor"))mat.SetColor("_BaseColor",tint.gamma);
+            else if(mat.HasProperty("_UnlitColor"))mat.SetColor("_UnlitColor",tint.gamma);
+            else if(mat.HasProperty("_Color"))mat.SetColor("_Color",tint.gamma);
+            string albedo=String.IsNullOrEmpty(m.map)?p.albedo:m.map;
+            string mapKey=mat.HasProperty("_BaseColorMap")?"_BaseColorMap":mat.HasProperty("_BaseMap")?"_BaseMap":mat.HasProperty("_UnlitColorMap")?"_UnlitColorMap":"_MainTex";
+            // JsonUtility constructs a zero-filled object for a missing nested
+            // class. It must not overwrite a regular material's sampler.
+            if(!p.binaryCutout && p.cutoutSampling!=null && p.cutoutSampling.min>=1003 && !string.IsNullOrEmpty(albedo)){
+                var importer=AssetImporter.GetAtPath(source+"/"+albedo) as TextureImporter;
+                var sample=p.cutoutSampling;
+                if(importer){
+                    bool mips=sample.mips && sample.min!=1003 && sample.min!=1006;
+                    var filter=mips && (sample.min==1005 || sample.min==1008)?FilterMode.Trilinear:
+                        sample.mag==1003 && (sample.min==1003 || sample.min==1004)?FilterMode.Point:FilterMode.Bilinear;
+                    int aniso=Mathf.Clamp(sample.anisotropy,1,16);
+                    if(importer.textureCompression!=TextureImporterCompression.Uncompressed || importer.mipmapEnabled!=mips || importer.filterMode!=filter || importer.anisoLevel!=aniso){
+                        importer.textureCompression=TextureImporterCompression.Uncompressed;
+                        importer.mipmapEnabled=mips;importer.filterMode=filter;importer.anisoLevel=aniso;importer.SaveAndReimport();
+                    }
+                }
+            }
+            if(p.faceChart && !string.IsNullOrEmpty(albedo)){
+                var importer=AssetImporter.GetAtPath(source+"/"+albedo) as TextureImporter;
+                if(importer && (importer.mipmapEnabled || importer.textureCompression!=TextureImporterCompression.Uncompressed)){
+                    importer.mipmapEnabled=false;importer.textureCompression=TextureImporterCompression.Uncompressed;
+                    importer.filterMode=FilterMode.Bilinear;importer.SaveAndReimport();
+                }
+            }
+            if(p.binaryCutout && !string.IsNullOrEmpty(albedo)){
+                var importer=AssetImporter.GetAtPath(source+"/"+albedo) as TextureImporter;
+                if(importer && (!importer.alphaIsTransparency || !importer.mipMapsPreserveCoverage ||
+                    !Mathf.Approximately(importer.alphaTestReferenceValue,.5f))){
+                    importer.alphaIsTransparency=true;
+                    importer.mipMapsPreserveCoverage=true;
+                    importer.alphaTestReferenceValue=.5f;
+                    importer.SaveAndReimport();
+                }
+            }
+            if(Texture(mat,mapKey,source,albedo)) {
+                if(m.repeat!=null && m.repeat.Length==2)mat.SetTextureScale(mapKey,new Vector2(m.repeat[0],m.repeat[1]));
+                if(m.offset!=null && m.offset.Length==2)mat.SetTextureOffset(mapKey,new Vector2(m.offset[0],m.offset[1]));
+            }
+            Texture(mat,"_NormalMap",source,p.normal);Texture(mat,"_RoughMap",source,p.roughMap);
+            if(p.normalMatrix?.Length==9&&mat.HasProperty("_NormalU")){
+                var a=p.normalMatrix;
+                mat.SetVector("_NormalU",new Vector4(a[0],a[3],a[6],1));
+                mat.SetVector("_NormalV",new Vector4(a[1],a[4],a[7],p.normalFlip?1:0));
+            }
+            Texture(mat,"_MetalMap",source,p.metalMap);Texture(mat,"_EmissionMap",source,p.glowMap);
+            if(mat.HasProperty("_LinearData"))mat.SetVector("_LinearData",new Vector4(
+                LinearData(source,p.normal),LinearData(source,p.roughMap),LinearData(source,p.metalMap),0));
+            if(!m.bakedSurface && p.alphaMatrix!=null && p.alphaMatrix.Length==9 && Texture(mat,"_OpacityTex",source,p.alphaMap)){
+                var a=p.alphaMatrix;
+                mat.SetVector("_OpacityU",new Vector4(a[0],a[3],a[6],0));
+                mat.SetVector("_OpacityV",new Vector4(a[1],a[4],a[7],0));
+                int wrapS=p.alphaWrap!=null && p.alphaWrap.Length==2?p.alphaWrap[0]:1001;
+                int wrapT=p.alphaWrap!=null && p.alphaWrap.Length==2?p.alphaWrap[1]:1001;
+                mat.SetVector("_OpacityOptions",new Vector4(wrapS,wrapT,p.alphaFlip?1:0,1));
+            }
+            Float(mat,"_NormalStrengthY",string.IsNullOrEmpty(p.normal)?0:p.normalScale!=null && p.normalScale.Length>1?p.normalScale[1]:1);
+            Float(mat,"_NormalStrength",string.IsNullOrEmpty(p.normal)?0:p.normalScale!=null && p.normalScale.Length>0?p.normalScale[0]:1);
+            Float(mat,"_HasRoughMap",string.IsNullOrEmpty(p.roughMap)?0:1);Float(mat,"_HasMetalMap",string.IsNullOrEmpty(p.metalMap)?0:1);
+            Float(mat,"_Flip",m.flipY?0:1);Float(mat,"_UseColor",m.vertexColors?1:0);
+            Float(mat,"_FlatShading",p.flatShading?1:0);
+            Float(mat,"_WrapS",m.wrapS);Float(mat,"_WrapT",m.wrapT);
+            Float(mat,"_UseFog",p.skipFog || m.bakedSurface ? 0:1);
+            if(mat.HasProperty("_Emission"))mat.SetVector("_Emission",Linear(m.emissive,Color.black)*m.emissiveIntensity);
+            Float(mat,"_Metallic",p.metalness);Float(mat,"_Roughness",p.roughness);Float(mat,"_Smoothness",1-p.roughness);
+            Float(mat,"_Unlit",p.role=="unlit" || p.role=="custom" ? 1:0);
+            Float(mat,"_Cutoff",m.alphaTest);Float(mat,"_Cull",m.side==2?0:m.side==1?1:2);
+            Float(mat,"_ZWrite",m.depthWrite?1:0);
+            Float(mat,"_ColorMask",m.noColorWrite?0:15);
+            if(m.type=="SpriteMaterial"&&mat.HasProperty("_SpriteFrame")){
+                mat.SetVector("_SpriteFrame",new Vector4(.5f,.5f,0,1));
+                mat.SetFloat("_FixedSprite",p.fixedSize?1:0);
+                if(p.overlay){
+                    mat.SetFloat("_DepthMode",(float)CompareFunction.Always);
+                    mat.SetFloat("_ZWrite",0);
+                }
+            }
+            Float(mat,"_SrcBlend",(int)(m.transparent?BlendMode.SrcAlpha:BlendMode.One));
+            Float(mat,"_DstBlend",(int)(m.additive?BlendMode.One:m.transparent?BlendMode.OneMinusSrcAlpha:BlendMode.Zero));
+            if(m.transparent){
+                Float(mat,"_Surface",1);Float(mat,"_SurfaceType",1);
+                mat.SetOverrideTag("RenderType","Transparent");mat.EnableKeyword("_SURFACE_TYPE_TRANSPARENT");
+                mat.renderQueue=p.overlay?(NativePipeline.HighDefinition?3100:(int)RenderQueue.Overlay):(int)RenderQueue.Transparent;
+            } else if(m.alphaTest>0) {
+                Float(mat,"_AlphaClip",1);mat.EnableKeyword("_ALPHATEST_ON");mat.renderQueue=(int)RenderQueue.AlphaTest;
+            }
+            if(liveSceneColor && !m.transparent)mat.renderQueue=(int)RenderQueue.Transparent-1;
+            if(srp&&!m.bakedSurface&&!m.additive&&m.transmission>0&&mat.HasProperty("_TransmissionWeight")){
+                mat.SetFloat("_TransmissionWeight",Mathf.Clamp01(m.transmission));
+                mat.SetFloat("_Ior",m.ior>=1?m.ior:1.5f);
+                mat.SetFloat("_SrcBlend",(int)BlendMode.SrcAlpha);
+                mat.SetFloat("_DstBlend",(int)BlendMode.OneMinusSrcAlpha);
+                mat.SetOverrideTag("RenderType","Transparent");
+                mat.renderQueue=(int)RenderQueue.Transparent-1;
+            }
+            // Physical transmission is independent of Material.transparent.
+            // Render after the opaque interior, preserving the source depth
+            // and shadow settings. Standard specular is already premultiplied.
+            if(!srp&&!instanced&&!m.bakedSurface&&!m.additive&&m.type=="MeshPhysicalMaterial"&&m.transmission>0
+                &&p.role=="pbr"&&!liveSceneColor&&p.planar?.plane?.Length!=4&&mat.HasProperty("_GlassTransmission")){
+                mat.SetFloat("_GlassTransmission",Mathf.Clamp01(m.transmission));
+                mat.SetFloat("_GlassIor",m.ior>=1?m.ior:1.5f);
+                mat.SetFloat("_GlassThickness",Mathf.Max(0,m.thickness));
+                mat.SetFloat("_GlassDistance",Mathf.Max(0,m.attenuationDistance));
+                mat.SetVector("_GlassVolume",Linear(m.attenuationColor,Color.white));
+                mat.SetFloat("_GlassCoat",Mathf.Clamp01(m.clearcoat));
+                mat.SetFloat("_GlassCoatRoughness",Mathf.Clamp01(m.clearcoatRoughness));
+                mat.SetFloat("_SrcBlend",(int)BlendMode.One);
+                mat.SetFloat("_DstBlend",(int)BlendMode.OneMinusSrcAlpha);
+                mat.SetOverrideTag("RenderType","Transparent");
+                mat.renderQueue=(int)RenderQueue.Transparent-1;
+            }
+            return mat;
+        }
+    }
+}

@@ -1,0 +1,813 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+using UnityEngine.Rendering;
+using UnityEngine.SceneManagement;
+using Object=UnityEngine.Object;
+
+namespace __NAMESPACE__
+{
+#pragma warning disable 0649
+    [Serializable] internal sealed class CSpan { public long offset; public int count; }
+    [Serializable] internal sealed class CGroup { public int start,count,materialIndex; }
+    [Serializable] internal sealed class CGeometry
+    {
+        public string id,name,topology;
+        public CSpan position,normal,uv,color,index;
+        public int customInstances;
+        public NativeInstanceStream[] instanceAttributes;
+        public CGroup[] groups;
+    }
+    [Serializable] internal sealed class CMaterial
+    {
+        public string id,name,type,map;
+        public NativeSurface nativeSurface;
+        public float[] color,emissive,repeat,offset,capturedSun;
+        public float transmission,ior,thickness,attenuationDistance,clearcoat,clearcoatRoughness;
+        public float[] attenuationColor;
+        public bool deferredFog;
+        public float emissiveIntensity,opacity,alphaTest,polygonOffsetFactor,polygonOffsetUnits,shadowFraction;
+        public bool transparent,vertexColors,flipY,depthWrite,bakedSurface,additive,noColorWrite;
+        public int side,wrapS,wrapT;
+    }
+    [Serializable] internal sealed class CShadow
+    {
+        public bool enabled,soft,manualUpdates;
+        public float updateInterval;
+        public int width,height;
+        public float bias,normalBias,intensity,near,far,radius;
+        public float[] projection;
+    }
+    [Serializable] internal sealed class CLight
+    {
+        public CShadow shadow;
+        public string type;public float[] color,groundColor,target;
+        public float intensity,distance,angle,decay,penumbra;
+    }
+    [Serializable] internal sealed class CLens { public bool active,orthographic;public float fov,near,far,top,bottom; }
+    [Serializable] internal sealed class CNode
+    {
+        public string id,parent,name,kind,geometry;
+        public string[] materials;public float[] matrix;
+        public bool visible,castShadow,receiveShadow,instanced,materialHidden;
+        public int renderOrder,layers;
+        public NativeBillboard billboard;
+        public NativeInstanceProgram program;
+        public CSpan instances,instanceColors,instanceMotion,instanceLocals;
+        public string[] instancePivots;
+        public bool instanceLoop,instanceStep;
+        public int instanceSampleRate;
+        public double[] instanceCycles;
+        public CLight light;public CLens camera;
+    }
+    [Serializable] internal sealed class CEnvironment {
+        public CSpan probe;
+        public float[] sky,ground,equator,horizon,glossSky,glossGround,glossEquator;
+    }
+    [Serializable] internal sealed class CFog { public string type;public float[] color;public float density,near,far; }
+    [Serializable] internal sealed class CComposite { public int side; public float range; public CSpan samples; public CBloom bloom; public CVolume volume; public NativeInstanceProgram display; }
+    [Serializable] internal sealed class CScene
+    {
+        public int version; public bool navigationPage;
+        public CEnvironment environment;
+        public CGeometry[] geometries;public CMaterial[] materials;public CNode[] nodes;
+        public float[] background;public Color pageBackdrop=Color.white;public CFog fog;
+        public NativeVariantManifest variants;
+        public NativeTimeline.Data timeline;
+        public NativeWorkerChannel[] workerChannels;
+        public NativeSky nativeSky;
+        public NativeAtmosphere nativeAtmosphere; public CComposite nativeComposite;
+        public ObservedTrackData[] observedMotion; public string observedStart;
+    }
+#pragma warning restore 0649
+
+    public static class CaptureSceneBuilder
+    {
+        private const string Package="Assets/ThreeImports/__IMPORT_ID__";
+        [Serializable] private class Entry {public string route,title,folder;public bool primary;public NativeSceneChoice[] links;}
+        [Serializable] private class Catalog {public Entry[] scenes;}
+
+        public static string BuildScene()
+        {
+            var catalog=JsonUtility.FromJson<Catalog>(File.ReadAllText(Disk(Package+"/scene-catalog.json")));
+            if(catalog==null || catalog.scenes==null || catalog.scenes.Length==0)throw new InvalidDataException("场景目录为空。");
+            string output=AssetDatabase.GUIDToAssetPath(AssetDatabase.CreateFolder(Package,"Generated"));
+            if(string.IsNullOrEmpty(output))throw new IOException("无法创建场景资产目录。");
+            var routes=new List<NativeSceneLink>();
+            foreach(var item in catalog.scenes)if(item.primary)routes.Add(new NativeSceneLink{route=item.route,scene=output+"/"+item.title+".unity"});
+            try{
+                foreach(var item in catalog.scenes){
+                    string local=Package+"/"+item.folder;
+                    string assets=item.folder==""?output:AssetDatabase.GUIDToAssetPath(AssetDatabase.CreateFolder(local.TrimEnd('/'),"Generated"));
+                    BuildEntry(item,local+"Capture",assets,output+"/"+item.title+".unity",routes.ToArray(),output);
+                }
+                return output+"/"+catalog.scenes[0].title+".unity";
+            }catch{AssetDatabase.DeleteAsset(output);throw;}
+        }
+        private static void BuildEntry(Entry entry,string source,string assets,string path,NativeSceneLink[] routes,string scenes)
+        {
+            string manifest=Disk(source+"/scene.json");
+            var data=JsonUtility.FromJson<CScene>(File.ReadAllText(manifest));
+            if(data==null || data.version!=1 || data.nodes==null || data.nodes.Length==0 ||
+               data.geometries==null || (data.geometries.Length==0&&!data.navigationPage))
+                throw new InvalidDataException("运行时采集结果缺少有效的节点或网格。");
+            var previous=SceneManager.GetActiveScene();
+            Scene destination=default(Scene);
+            try
+            {
+                destination=AutoSceneBuilder.CreateOutputScene(path);
+                using(var bin=new BinaryReader(File.OpenRead(Disk(source+"/geometry.bin"))))
+                    new Builder(data,bin,assets,source).Build();
+                foreach(var root in destination.GetRootGameObjects()){
+                    var ui=root.GetComponentInChildren<NativeInteractionUI>(true);if(!ui)continue;
+                    ui.sceneRoute=entry.route;ui.sceneLinks=routes;ui.sceneChoices=entry.links;
+                    foreach(var choice in ui.sceneChoices??new NativeSceneChoice[0])choice.scene=scenes+"/"+choice.title+".unity";
+                }
+                if(!EditorSceneManager.SaveScene(destination,path))throw new IOException("无法保存 Unity 场景。");
+                AutoSceneBuilder.VerifyNativeScene(destination,path,!data.navigationPage,
+                    data.navigationPage||File.Exists(Disk(assets+"/Interface/Interface.uxml")),component=>{
+                        if(!(component is CaptureInstances batch))return 0;
+                        if(!batch.mesh||!EditorUtility.IsPersistent(batch.mesh)||batch.mesh.vertexCount==0||
+                            !batch.data||!EditorUtility.IsPersistent(batch.data)||batch.InstanceCount==0||
+                            batch.materials==null||batch.materials.Length==0||Array.Exists(batch.materials,m=>!m||!m.shader))return -1;
+                        return batch.InstanceCount;
+                    });
+            }
+            finally
+            {
+                if(previous.IsValid()&&previous.isLoaded)SceneManager.SetActiveScene(previous);
+                if(destination.IsValid()&&destination.isLoaded)EditorSceneManager.CloseScene(destination,true);
+            }
+        }
+        private static string Disk(string path){return Path.Combine(Path.GetDirectoryName(Application.dataPath),path);}
+        private static Vector3 V(float[] a,Vector3 fallback)
+        {return a!=null&&a.Length>=3?new Vector3(a[0],a[1],a[2]):fallback;}
+        private static Vector3 Reflect(Vector3 p){return new Vector3(p.x,p.y,-p.z);}
+        private static Color Linear(float[] a,Color fallback)
+        {return a!=null&&a.Length>=3?new Color(a[0],a[1],a[2],1):fallback;}
+
+        private class Bank
+        {
+            private readonly string dir,prefix;
+            private CaptureAssetBank current;
+            private int number,size,count;
+            public Bank(string dir,string prefix){this.dir=dir;this.prefix=prefix;}
+            public void Add(Object asset,int bytes=64)
+            {
+                if(!current||size+bytes>24*1024*1024||count>=256)
+                {
+                    Flush();
+                    current=ScriptableObject.CreateInstance<CaptureAssetBank>();
+                    current.name=prefix+"-"+(++number).ToString("000");
+                    AssetDatabase.CreateAsset(current,dir+"/"+current.name+".asset");
+                    size=count=0;
+                }
+                AssetDatabase.AddObjectToAsset(asset,current);
+                EditorUtility.SetDirty(asset);
+                size+=bytes;count++;
+            }
+            public void Flush(){if(current){EditorUtility.SetDirty(current);AssetDatabase.SaveAssetIfDirty(current);}}
+        }
+        private sealed class Builder
+        {
+            private readonly CScene doc;
+            private readonly BinaryReader reader;
+            private readonly Dictionary<string,Transform> nodes=new Dictionary<string,Transform>();
+            private readonly Dictionary<string,NativePlanarReflection> mirrors=new Dictionary<string,NativePlanarReflection>();
+            private readonly Dictionary<string,Texture2D> programTextures=new Dictionary<string,Texture2D>();
+            private readonly Dictionary<string,CGeometry> specs=new Dictionary<string,CGeometry>();
+            private readonly Dictionary<string,Mesh> meshes=new Dictionary<string,Mesh>();
+            private readonly Dictionary<string,Material> mats=new Dictionary<string,Material>();
+            private readonly HashSet<string> shadowOnlyMaterials=new HashSet<string>();
+            private readonly string output,Source;
+            private int viewLayers=1;
+            private readonly Dictionary<string,string> materialLabels=new Dictionary<string,string>();
+            private string meshDirectory, materialDirectory;
+            private readonly Bank runtimeBank;
+            private Color sky=Color.black,earth=Color.black;
+            private Vector4 capturedSun;
+
+            private Material fallback;
+            private Texture3D atmosphere,environmentProbe;
+            private Texture3D srpGrade;
+            private bool needsDepth;
+
+            private Camera mainCamera;
+            public Builder(CScene data,BinaryReader binary,string output,string source)
+            {
+                doc=data;reader=binary;this.output=output;Source=source;
+                runtimeBank=new Bank(output,"SceneData");
+            }
+            public void Build()
+            {
+                foreach(var g in doc.geometries)specs[g.id]=g;
+                meshDirectory=output+"/Meshes";materialDirectory=output+"/Materials";
+                AssetDatabase.CreateFolder(output,"Meshes");AssetDatabase.CreateFolder(output,"Materials");
+                foreach(var n in doc.nodes) {
+                    if(n.camera!=null && n.camera.active)viewLayers=n.layers;
+                    if(n.materials==null || string.IsNullOrWhiteSpace(n.name))continue;
+                    foreach(var id in n.materials)
+                        if(!String.IsNullOrEmpty(id)&&!materialLabels.ContainsKey(id))materialLabels.Add(id,n.name);
+                }
+                CollectLighting();
+                NativeSceneMaterials.PrepareSampling(Source,doc.materials);
+                // JsonUtility can instantiate an absent nested class with zero fields.
+                if(doc.nativeAtmosphere!=null && (doc.nativeAtmosphere.az!=0 || doc.nativeAtmosphere.el!=0 || doc.nativeAtmosphere.depth!=0))
+                    atmosphere=NativeSceneMaterials.Atmosphere(doc.nativeAtmosphere,Floats(doc.nativeAtmosphere.samples),materialDirectory);
+                AssetDatabase.StartAssetEditing();
+                try
+                {
+                    if(doc.environment?.probe?.count==128*64*9*4){
+                        environmentProbe=new Texture3D(128,64,9,TextureFormat.RGBAFloat,false){
+                            name="Environment radiance",filterMode=FilterMode.Bilinear,
+                            wrapModeU=TextureWrapMode.Repeat,wrapModeV=TextureWrapMode.Clamp,wrapModeW=TextureWrapMode.Clamp};
+                        environmentProbe.SetPixelData(Floats(doc.environment.probe),0);environmentProbe.Apply(false);
+                        AssetDatabase.CreateAsset(environmentProbe,materialDirectory+"/EnvironmentProbe.asset");
+                    }
+                    if(doc.materials!=null)foreach(var m in doc.materials)mats.Add(m.id,MakeMaterial(m));
+                    fallback=MakeMaterial(new CMaterial{name="Captured material",color=new[]{1f,1f,1f},opacity=1,depthWrite=true,flipY=true});
+                    foreach(var n in doc.nodes)
+                    {
+                        var obj=new GameObject(string.IsNullOrWhiteSpace(n.name)?n.kind+" "+n.id:n.name);
+                        nodes.Add(n.id,obj.transform);
+                    }
+                    foreach(var n in doc.nodes)
+                    {
+                        var t=nodes[n.id];
+                        Transform parent;
+                        if(!string.IsNullOrEmpty(n.parent)&&nodes.TryGetValue(n.parent,out parent))t.SetParent(parent,false);
+                        if(n.matrix!=null&&n.matrix.Length>=16)ApplyMatrix(t,CaptureInstances.ConvertMatrix(n.matrix,0));
+                        t.gameObject.SetActive(n.visible);
+                    }
+                    int geometryNodes=0;
+                    foreach(var n in doc.nodes)
+                    {
+                        var t=nodes[n.id];
+                        if(!string.IsNullOrEmpty(n.geometry)) { MakeRenderable(n,t.gameObject);geometryNodes++; }
+                        if(n.kind=="light"&&n.light!=null)MakeLight(n,t.gameObject);
+                        if(n.kind=="camera"&&n.camera!=null)MakeCamera(n,t.gameObject);
+                    }
+                    if(!doc.navigationPage && (meshes.Count==0 || geometryNodes==0))throw new InvalidDataException("场景没有可绘制的 Unity 网格。");
+                    MakeEnvironment();
+                    runtimeBank.Flush();
+                }finally{AssetDatabase.StopAssetEditing();}
+                NativeSkinBuilder.Install(Source,nodes);
+                NativeShadowBuilder.Install(Package,doc.nodes,nodes,mainCamera.GetComponent<NativeComposite>());
+                InstallDirectionalDepth();
+                NativeInstanceProgramBuilder.InstallDepthTargets(Package,doc,nodes,mainCamera);
+                NativeClipBuilder.Install(Source,output,nodes);
+                NativeInteractionBuilder.Install(Source,output,mainCamera,nodes);
+                NativeObjectActionBuilder.Install(Source,output,nodes);
+                NativeOrbitBuilder.Install(Source,nodes);
+                NativeMotionBuilder.Install(Source,nodes,mainCamera);
+                NativeObservedMotionBuilder.Install(doc.observedMotion,doc.observedStart,nodes);
+                InstallWorkerMeshes();
+                NativeWorkerBuilder.Install(Source,output);
+                foreach(var root in SceneManager.GetActiveScene().GetRootGameObjects()){
+                    var ui=root.GetComponentInChildren<NativeInteractionUI>(true);
+                    if(!ui)continue;
+                    if(!String.IsNullOrEmpty(ui.mainCanvasElementName)){
+                        var viewport=mainCamera.gameObject.AddComponent<NativeViewportController>();
+                        viewport.sourceUI=ui;viewport.pageBackground=doc.pageBackdrop;
+                    }
+                    NativeSceneVariants.Install(doc.variants,nodes,ui);
+                    NativeProjectedLabels.Install(Source,ui,mainCamera);
+                    NativeControlEffects.Install(Source,nodes,ui,mainCamera);
+                    NativeMeshControls.Install(Source,nodes,ui,mainCamera);
+                    NativeTimeline.Install(doc.timeline,nodes,mainCamera,ui,Source);
+                    if(doc.timeline?.deformation?.Length>0){
+                        foreach(var d in doc.timeline.deformation){
+                            if(!nodes.TryGetValue(d.node,out var target)||!target.TryGetComponent<MeshFilter>(out var filter)||
+                               !filter.sharedMesh||d.times==null||d.count<=0||d.count>12582912||d.channel<0||d.channel>7||
+                               (long)d.times.Length*filter.sharedMesh.vertexCount*3!=d.count)continue;
+                            d.filter=filter;
+                            d.clip=ScriptableObject.CreateInstance<NativeVertexClip>();
+                            d.clip.name="Vertex samples "+d.node+" "+d.name;
+                            d.clip.samples=Bytes(new CSpan{offset=d.offset,count=d.count});
+                            runtimeBank.Add(d.clip,d.clip.samples.Length);
+                        }
+                        runtimeBank.Flush();
+                    }
+                    break;
+                }
+                if(NativePipeline.Supported)InstallSrpLighting();
+                else InstallPointRadiance();
+            }
+            void InstallSrpLighting()
+            {
+                var lights=new List<NativeSrpLighting.Emitter>();
+                var bound=new HashSet<Light>();
+                // Keep directional emitters ahead of local ones if the scene
+                // exceeds the shader's simultaneous-light budget.
+                foreach(bool sun in new[]{true,false})
+                    foreach(var n in doc.nodes){
+                        if(n.kind!="light"||!nodes[n.id].TryGetComponent(out Light l)||
+                            (l.type==LightType.Directional)!=sun)continue;
+                        lights.Add(new NativeSrpLighting.Emitter{light=l,decay=n.light.decay,finiteRange=n.light.distance>0});
+                        bound.Add(l);
+                    }
+                foreach(var root in SceneManager.GetActiveScene().GetRootGameObjects())
+                    foreach(var l in root.GetComponentsInChildren<Light>(true))
+                        if(!bound.Contains(l))lights.Add(new NativeSrpLighting.Emitter{light=l,decay=2,finiteRange=true});
+                var binding=mainCamera.gameObject.AddComponent<NativeSrpLighting>();
+                binding.emitters=lights.ToArray();
+                if(NativePipeline.HighDefinition&&RenderSettings.skybox&&RenderSettings.skybox.HasProperty("_Panorama"))
+                    binding.panoramaCube=Resources.GetBuiltinResource<Mesh>("Cube.fbx");
+                binding.grade=srpGrade;
+                binding.gradeRange=doc.nativeComposite?.range??0;
+                foreach(var n in doc.nodes){
+                    var sh=n.light?.shadow;
+                    if(n.light?.type!="DirectionalLight"||!n.castShadow||sh?.enabled!=true||
+                       !nodes[n.id].TryGetComponent(out NativeShadowMap map))continue;
+                    binding.shadow=map;binding.bias=sh.bias;binding.normalBias=sh.normalBias;
+                    break;
+                }
+            }
+            void InstallPointRadiance()
+            {
+                if(NativePipeline.Asset || doc.timeline?.shots?.Length>0)return;
+                var points=new List<NativeLightCycle.Track>();
+                var spots=new List<NativeLightCycle.Track>();
+                NativeLightCycle binder=null;
+                foreach(var n in doc.nodes){
+                    var data=n.light;
+                    if(data==null||data.decay<0||!nodes[n.id].TryGetComponent<Light>(out var light))continue;
+                    if(data.type=="PointLight"&&light.shadows==LightShadows.None)
+                        points.Add(new NativeLightCycle.Track{target=light,node=n.id,type=data.type,decay=data.decay,range=data.distance});
+                    if(data.type!="SpotLight"||light.cookie||light.cullingMask!=-1)continue;
+                    var spot=new NativeLightCycle.Track{target=light,node=n.id,type=data.type,decay=data.decay,range=data.distance};
+                    if(light.shadows!=LightShadows.None){
+                        var sh=data.shadow;
+                        if(sh?.projection?.Length!=16||sh.width<=0||sh.height<=0)continue;
+                        spot.shadow=new NativeLightCycle.Shadow{projection=sh.projection,width=sh.width,height=sh.height,
+                            bias=sh.bias,normalBias=sh.normalBias};
+                    }
+                    spots.Add(spot);
+                }
+                if(points.Count==0&&spots.Count==0)return;
+                foreach(var root in SceneManager.GetActiveScene().GetRootGameObjects()){
+                    binder=root.GetComponentInChildren<NativeLightCycle>(true);
+                    if(binder)break;
+                }
+                if(!binder)binder=mainCamera.gameObject.AddComponent<NativeLightCycle>();
+                binder.pointEmitters=points.ToArray();
+                if(spots.Count>0)binder.InstallSpots(spots,nodes,Source);
+            }
+            void InstallWorkerMeshes()
+            {
+                if(doc.workerChannels==null || doc.workerChannels.Length==0)return;
+                foreach(var node in doc.nodes){
+                    if(string.IsNullOrEmpty(node.geometry))continue;
+                    var channels=Array.FindAll(doc.workerChannels,c=>c.geometry==node.geometry);
+                    if(channels.Length==0)continue;
+                    var filter=nodes[node.id].GetComponent<MeshFilter>();
+                    if(!filter || !filter.sharedMesh)continue;
+                    var mesh=filter.gameObject.AddComponent<NativeProceduralMesh>();
+                    mesh.channels=channels;
+                }
+            }
+            private static void ApplyMatrix(Transform t,Matrix4x4 m)
+            {
+                Vector3 x=m.GetColumn(0),y=m.GetColumn(1),z=m.GetColumn(2);
+                Vector3 s=new Vector3(x.magnitude,y.magnitude,z.magnitude);
+                if(Vector3.Dot(Vector3.Cross(x,y),z)<0)s.x=-s.x;
+                t.localPosition=m.GetColumn(3);
+                t.localRotation=s.y>.0000001f&&s.z>.0000001f?Quaternion.LookRotation(z/s.z,y/s.y):Quaternion.identity;
+                t.localScale=s;
+            }
+            private byte[] Bytes(CSpan span,int stride=4)
+            {
+                if(span==null||span.count==0)return null;
+                long size=(long)span.count*stride;
+                if(span.offset<0||size<0||size>int.MaxValue||span.offset>reader.BaseStream.Length-size)
+                    throw new InvalidDataException("geometry.bin 的数据段超出可读取范围。");
+                reader.BaseStream.Position=span.offset;
+                var bytes=reader.ReadBytes((int)size);
+                if(bytes.Length!=size)throw new EndOfStreamException("geometry.bin 数据段不完整。");
+                return bytes;
+            }
+            private float[] Floats(CSpan span)
+            {
+                var bytes=Bytes(span);if(bytes==null)return null;
+                var values=new float[span.count];Buffer.BlockCopy(bytes,0,values,0,bytes.Length);
+                return values;
+            }
+            private Vector3[] Positions(CSpan span)
+            {
+                var f=Floats(span);if(f==null)return null;
+                var v=new Vector3[f.Length/3];
+                for(int i=0,k=0;i<v.Length;i++,k+=3)v[i]=new Vector3(f[k],f[k+1],-f[k+2]);
+                return v;
+            }
+            private Mesh BuildMesh(CGeometry g,bool grouped)
+            {
+                string key=g.id+(grouped?"_sub":"");
+                Mesh cached;if(meshes.TryGetValue(key,out cached))return cached;
+                var verts=Positions(g.position);
+                if(verts==null||verts.Length==0)return null;
+                var m=new Mesh{name=(string.IsNullOrEmpty(g.name)?g.id:g.name)+" ["+g.id+"]"};
+                m.indexFormat=verts.Length>65535?IndexFormat.UInt32:IndexFormat.UInt16;
+                m.vertices=verts;
+                var normals=Positions(g.normal);
+                if(normals!=null&&normals.Length==verts.Length)m.normals=normals;
+                var uv=Floats(g.uv);
+                if(uv!=null&&uv.Length==2*verts.Length)
+                {
+                    var a=new Vector2[verts.Length];for(int i=0;i<a.Length;i++)a[i]=new Vector2(uv[2*i],uv[2*i+1]);m.uv=a;
+                }
+                var colors=Floats(g.color);
+                if(colors!=null&&(colors.Length==verts.Length*3||colors.Length==verts.Length*4))
+                {
+                    var values=new Color[verts.Length];
+                    int channels=colors.Length/verts.Length;
+                    bool byteExact=true;
+                    for(int i=0,k=0;i<values.Length;i++,k+=channels){
+                        values[i]=new Color(colors[k],colors[k+1],colors[k+2],channels==4?colors[k+3]:1);
+                        if(!byteExact)continue;
+                        var packed=(Color)(Color32)values[i];
+                        byteExact=Mathf.Abs(packed.r-values[i].r)<.000001f &&
+                            Mathf.Abs(packed.g-values[i].g)<.000001f && Mathf.Abs(packed.b-values[i].b)<.000001f &&
+                            Mathf.Abs(packed.a-values[i].a)<.000001f;
+                    }
+                    if(byteExact)m.colors32=Array.ConvertAll(values,v=>(Color32)v);
+                    else m.colors=values;
+                }
+                var ib=Bytes(g.index);
+                var ix=new int[ib==null?verts.Length:ib.Length/4];
+                if(ib==null)for(int i=0;i<ix.Length;i++)ix[i]=i;else Buffer.BlockCopy(ib,0,ix,0,ib.Length);
+                MeshTopology topology=g.topology=="lines"?MeshTopology.Lines:g.topology=="lineStrip"?MeshTopology.LineStrip:
+                    g.topology=="points"?MeshTopology.Points:MeshTopology.Triangles;
+                if(topology==MeshTopology.Triangles)
+                    for(int i=0;i+2<ix.Length;i+=3){int a=ix[i+1];ix[i+1]=ix[i+2];ix[i+2]=a;}
+                m.subMeshCount=grouped?g.groups.Length:1;
+                for(int i=0;i<m.subMeshCount;i++)
+                {
+                    int start=grouped?g.groups[i].start:0;
+                    int count=grouped?g.groups[i].count:ix.Length;
+                    count=Mathf.Min(count,ix.Length-start);
+                    if(topology==MeshTopology.Triangles)count-=count%3;
+                    if(topology==MeshTopology.Lines)count-=count%2;
+                    m.SetIndices(ix,start,count,topology,i,false);
+                }
+                if(normals==null&&topology==MeshTopology.Triangles)m.RecalculateNormals();
+                if(uv!=null&&uv.Length==2*verts.Length&&topology==MeshTopology.Triangles)m.RecalculateTangents();
+                m.RecalculateBounds();
+                AssetDatabase.CreateAsset(m,meshDirectory+"/"+AssetName(g.id+" "+g.name)+(grouped?" submeshes":"")+".asset");
+                meshes.Add(key,m);
+                return m;
+            }
+            private void MakeRenderable(CNode n,GameObject obj)
+            {
+                CGeometry spec;
+                if(!specs.TryGetValue(n.geometry,out spec))return;
+                bool grouped=spec.groups!=null&&spec.groups.Length>0&&n.materials!=null&&(n.materials.Length>1||spec.groups.Length>1);
+                var mesh=BuildMesh(spec,grouped);if(!mesh)return;
+                var materials=new Material[mesh.subMeshCount];
+                for(int i=0;i<materials.Length;i++)
+                {
+                    int index=grouped?spec.groups[i].materialIndex:0;
+                    Material mat=null;
+                    if(n.materials!=null&&index>=0&&index<n.materials.Length&&!string.IsNullOrEmpty(n.materials[index]))
+                        mats.TryGetValue(n.materials[index],out mat);
+                    mat=mat?mat:fallback;
+                    materials[i]=mat;
+                }
+                bool translated=NativeInstanceProgramBuilder.TryBuild(n,Source,output,Floats,programTextures,mesh,out var expanded,out var programMaterial);
+                if(translated)
+                {
+                    mesh=expanded;
+                    materials=new[]{programMaterial};
+                    needsDepth|=n.program.needsDepth;
+                }
+                else if(n.instanced&&(n.instances==null||n.instances.count==0)){
+                    // Keep the prototype available for native setMatrixAt calls, without a phantom renderer.
+                    obj.AddComponent<MeshFilter>().sharedMesh=mesh;
+                    var empty=obj.AddComponent<MeshRenderer>();
+                    empty.enabled=false;empty.sharedMaterials=materials;
+                    return;
+                }
+                else if(n.instances!=null&&n.instances.count>0)
+                {
+                    var data=ScriptableObject.CreateInstance<CaptureInstanceData>();
+                    data.name="Instances "+n.id;
+                    data.matrices=Bytes(n.instances,64);data.colors=Bytes(n.instanceColors);
+                    if(n.instanceMotion!=null&&n.instanceMotion.count>0&&n.instanceMotion.count<=12*1024*1024&&
+                       n.instanceMotion.count%((long)n.instances.count*12)==0)
+                        data.animationMatrices=Bytes(n.instanceMotion);
+                    Transform[] pivots=null;
+                    if(n.instancePivots?.Length==n.instances.count&&n.instanceLocals?.count==n.instances.count*16L&&
+                       Array.TrueForAll(n.instancePivots,key=>!string.IsNullOrEmpty(key)&&nodes.ContainsKey(key))){
+                        pivots=Array.ConvertAll(n.instancePivots,key=>nodes[key]);
+                        data.pivotOffsets=Bytes(n.instanceLocals);
+                    }
+                    runtimeBank.Add(data,data.matrices.Length+(data.colors?.Length??0)+(data.animationMatrices?.Length??0)+(data.pivotOffsets?.Length??0));
+                    var inst=obj.AddComponent<CaptureInstances>();inst.mesh=mesh;inst.materials=materials;inst.data=data;
+                    inst.pivots=pivots;
+                    inst.loop=n.instanceLoop;
+                    inst.stepFrames=n.instanceStep;
+                    if(n.instanceCycles?.Length==n.instances.count*3)inst.cycles=n.instanceCycles;
+                    if(n.instanceSampleRate>0)inst.sampleRate=n.instanceSampleRate;
+                    inst.enabled=!n.materialHidden&&(n.layers & viewLayers)!=0;
+                    inst.castShadow=n.castShadow;inst.receiveShadow=n.receiveShadow;return;
+                }
+                if(n.billboard!=null&&n.billboard.center!=null&&n.billboard.center.Length==2)obj=NativeSprite.CreateVisual(obj,n.billboard);
+                obj.AddComponent<MeshFilter>().sharedMesh=mesh;
+                var renderer=obj.AddComponent<MeshRenderer>();
+                // forceRenderingOff belongs to the live player and is not a persistent scene flag.
+                bool animatedVisibility=n.materialHidden&&doc.timeline?.uniforms!=null&&Array.Exists(doc.timeline.uniforms,u=>u.visibility&&u.node==n.id);
+                renderer.enabled=(!n.materialHidden||animatedVisibility)&&(n.layers & viewLayers)!=0;
+                renderer.forceRenderingOff=animatedVisibility;
+                renderer.sharedMaterials=materials;
+                if(translated && n.program.animated)obj.AddComponent<NativeInstanceClock>();
+                NativePlanarReflection.Attach(renderer);
+                if(translated&&n.program.planar?.localProjection==true&&obj.TryGetComponent(out NativePlanarReflection localMirror)){
+                    localMirror.localProjection=true;
+                    localMirror.requiresSceneDepth=n.program.needsDepth;
+                }
+                if(translated&&n.program.planar?.rawProjection==true&&obj.TryGetComponent(out NativePlanarReflection projected)){
+                    var pass=n.program.planar;
+                    projected.rawProjection=true;
+                    projected.flipVertical=pass.flipVertical;
+                    projected.requiresSceneDepth=n.program.needsDepth;
+                    if(!string.IsNullOrEmpty(pass.root))nodes.TryGetValue(pass.root,out projected.reflectionRoot);
+                    if(!string.IsNullOrEmpty(pass.sharedTarget)&&!mirrors.TryGetValue(pass.sharedTarget,out projected.sharedWith))
+                        mirrors.Add(pass.sharedTarget,projected);
+                }
+                if(translated&&!string.IsNullOrEmpty(n.program.planar?.anchor)&&nodes.TryGetValue(n.program.planar.anchor,out var reference)){
+                    var planar=obj.GetComponent<NativePlanarReflection>();
+                    if(planar){
+                        planar.anchor=reference;
+                        foreach(var hit in n.program.planar.contacts??Array.Empty<NativeContactData>())
+                            if(nodes.TryGetValue(hit.node,out var child)&&child.parent==reference)
+                                planar.contacts.Add(new NativePlanarReflection.Contact{target=child,property=hit.property,axis=hit.axis,strength=hit.strength,w=hit.w});
+                    }
+                }
+                // A depth-only occluder must still enter the camera depth pass.
+                // Only suppress camera draws when every slot writes neither
+                // color nor depth, leaving the geometry as an editable caster.
+                bool shadowOnly=n.castShadow&&n.materials?.Length>0&&Array.TrueForAll(n.materials,shadowOnlyMaterials.Contains);
+                renderer.shadowCastingMode=shadowOnly?ShadowCastingMode.ShadowsOnly:n.castShadow?ShadowCastingMode.On:ShadowCastingMode.Off;
+                renderer.receiveShadows=n.receiveShadow;
+                renderer.lightProbeUsage=LightProbeUsage.Off;
+                renderer.reflectionProbeUsage=ReflectionProbeUsage.Off;
+                renderer.sortingOrder=Mathf.Clamp(n.renderOrder,-32768,32767);
+                if(doc.nativeSky!=null && renderer.sharedMaterial && renderer.sharedMaterial.GetTag("ThreeRole",false)=="sky")renderer.enabled=false;
+            }
+            private void CollectLighting()
+            {
+                // Do not sum mutually exclusive groups. Inactive lights must
+                // still become editable components when their branch opens.
+                var byId=new Dictionary<string,CNode>();
+                foreach(var row in doc.nodes)byId[row.id]=row;
+                bool Visible(CNode node){
+                    for(int i=0;i<doc.nodes.Length;i++){
+                        if(!node.visible)return false;
+                        if(string.IsNullOrEmpty(node.parent)||!byId.TryGetValue(node.parent,out node))return true;
+                    }
+                    return false;
+                }
+                int shadowLights=0;
+                foreach(var n in doc.nodes)
+                {
+                    var l=n.light;if(l==null||string.IsNullOrEmpty(l.type)||!Visible(n))continue;
+                    var c=Linear(l.color,Color.white)*l.intensity/Mathf.PI;
+                    if(n.castShadow&&l.type=="DirectionalLight"&&l.shadow!=null&&l.shadow.enabled)
+                        capturedSun=++shadowLights==1?new Vector4(c.r,c.g,c.b,1):Vector4.zero;
+                    if(l.type=="HemisphereLight"){sky+=c;earth+=Linear(l.groundColor,Color.white)*l.intensity/Mathf.PI;}
+                    if(l.type=="AmbientLight"){sky+=c;earth+=c;}
+                }
+            }
+            private HashSet<string> denseMaterials,instanceMaterials;
+            private Material MakeMaterial(CMaterial m)
+            {
+                if(m.noColorWrite&&!m.depthWrite&&!string.IsNullOrEmpty(m.id))shadowOnlyMaterials.Add(m.id);
+                string label;
+                if((m.name==m.type || string.IsNullOrEmpty(m.name))&&!string.IsNullOrEmpty(m.id)&&materialLabels.TryGetValue(m.id,out label))m.name=label;
+                if(denseMaterials==null){
+                    denseMaterials=new HashSet<string>();
+                    instanceMaterials=new HashSet<string>();
+                    foreach(var row in doc.nodes)if(row.instanced)
+                        foreach(var key in row.materials??Array.Empty<string>()){
+                            instanceMaterials.Add(key);
+                            if(row.instances!=null&&row.instances.count>=128)denseMaterials.Add(key);
+                        }
+                }
+                var material=NativeSceneMaterials.Create(Package,Source,m,denseMaterials.Contains(m.id),instanceMaterials.Contains(m.id));
+                if(m.bakedSurface&&m.shadowFraction>0&&material.HasProperty("_ShadowFraction")){
+                    material.SetFloat("_ShadowFraction",Mathf.Clamp01(m.shadowFraction));
+                    var rgb=m.capturedSun;
+                    var reference=rgb?.Length==3?new Vector4(rgb[0],rgb[1],rgb[2],1):capturedSun;
+                    if(material.HasProperty("_CapturedSun"))material.SetVector("_CapturedSun",reference);
+                }
+                if(m.bakedSurface&&m.deferredFog&&material.HasProperty("_UseFog"))material.SetFloat("_UseFog",1);
+                if(!(doc.timeline?.shots?.Length>0)&&doc.environment?.sky?.Length==3&&material.HasProperty("_EnvironmentSky")&&!m.bakedSurface){
+                    material.SetVector("_EnvironmentSky",Linear(doc.environment.sky,Color.black));
+                    material.SetVector("_EnvironmentGround",Linear(doc.environment.ground,Color.black));
+                    material.SetVector("_EnvironmentEquator",Linear(doc.environment.equator,Color.black));
+                    var env=doc.environment;
+                    if(environmentProbe&&m.nativeSurface?.role=="pbr"&&material.HasProperty("_EnvironmentProbe")){
+                        material.SetTexture("_EnvironmentProbe",environmentProbe);
+                        material.SetFloat("_HasEnvironmentProbe",1);
+                    }
+                    if(env.horizon?.Length==9&&material.HasProperty("_HorizonX")){
+                        var h=env.horizon;
+                        material.SetVector("_HorizonX",new Vector4(h[0],h[1],h[2],0));
+                        material.SetVector("_HorizonZ",new Vector4(h[3],h[4],h[5],0));
+                        material.SetVector("_HorizonAxes",new Vector4(h[6],h[7],h[8],0));
+                    }
+                    if(m.nativeSurface?.role=="pbr"&&env.glossSky?.Length==3&&env.glossGround?.Length==3
+                        &&env.glossEquator?.Length==3&&material.HasProperty("_GlossSky")){
+                        material.SetVector("_GlossSky",Linear(env.glossSky,Color.black));
+                        material.SetVector("_GlossGround",Linear(env.glossGround,Color.black));
+                        material.SetVector("_GlossEquator",Linear(env.glossEquator,Color.black));
+                    }
+                }
+                if(atmosphere && m.nativeSurface!=null && m.nativeSurface.applyAtmosphere && material.HasProperty("_Atmosphere")){
+                    var a=doc.nativeAtmosphere;
+                    material.SetTexture("_Atmosphere",atmosphere);
+                    material.SetVector("_AtmosphereGrid",new Vector4(1f/a.el,1f/a.depth,1f/a.logFar,a.horizonWeighted?2:1));
+                }
+                AssetDatabase.CreateAsset(material,materialDirectory+"/"+AssetName((m.id??"default")+" "+material.name)+".mat");
+                return material;
+            }
+            private static string AssetName(string name)
+            {
+                foreach(char c in Path.GetInvalidFileNameChars())name=name.Replace(c,'_');
+                name=name.Replace('/','_').Replace('\\','_').Trim().TrimEnd('.');
+                return name.Length>72?name.Substring(0,72):name;
+            }
+            private void InstallDirectionalDepth()
+            {
+                if(NativePipeline.Asset || QualitySettings.activeColorSpace!=ColorSpace.Linear ||
+                   doc.timeline?.shots?.Length>0)return;
+                CNode sun=null;
+                foreach(var n in doc.nodes){
+                    if(!n.castShadow||n.light?.type!="DirectionalLight"||n.light.shadow?.enabled!=true)continue;
+                    if(sun!=null||n.light.shadow.projection?.Length!=16)return;
+                    sun=n;
+                }
+                if(sun==null)return;
+                var light=nodes[sun.id].GetComponent<Light>();
+                if(!light||light.GetComponent<NativeShadowMap>())return;
+                var shader=AssetDatabase.LoadAssetAtPath<Shader>(Package+"/NativeShadow.shader");
+                if(!shader||ShaderUtil.ShaderHasError(shader))return;
+                var casters=new List<Renderer>();
+                var instances=new List<CaptureInstances>();
+                var materials=new HashSet<Material>();
+                var ignore=new List<Renderer>();
+                var receive=new HashSet<Material>();
+                foreach(var n in doc.nodes){
+                    if(string.IsNullOrEmpty(n.geometry))continue;
+                    var tr=nodes[n.id];
+                    var r=tr.GetComponent<Renderer>();var batch=tr.GetComponent<CaptureInstances>();
+                    if(!r&&!batch)continue;
+                    // A translated, unlit draw may own its entire lighting
+                    // calculation (e.g. a mirror) and has no source sun slot.
+                    // Do not discard the shadow pass of every other receiver.
+                    if(!n.castShadow&&!n.receiveShadow&&r&&n.program!=null&&r.sharedMaterial&&
+                       r.sharedMaterial.HasProperty("_SourceTime")&&!r.sharedMaterial.HasProperty("_SunReceiver"))continue;
+                    if(n.castShadow){
+                        if(r)casters.Add(r);
+                        if(batch)instances.Add(batch);
+                    }
+                    if(!n.receiveShadow&&r)ignore.Add(r);
+                    foreach(var m in r?r.sharedMaterials:batch.materials){
+                        if(!m||!m.HasProperty("_SunReceiver")||m.GetFloat("_ShadowFraction")>0||
+                           m.IsKeywordEnabled("THREE_LIVE_PLANAR")||m.IsKeywordEnabled("THREE_SOURCE_VIEW"))return;
+                        if(n.receiveShadow)receive.Add(m);
+                        materials.Add(m);
+                    }
+                }
+                if(casters.Count+instances.Count==0||receive.Count==0)return;
+                var sh=sun.light.shadow;
+                var depth=light.gameObject.AddComponent<NativeShadowMap>();
+                depth.depthShader=shader;depth.source=light;depth.forLocalLight=true;depth.cacheDirectional=true;
+                if(sh.manualUpdates&&sh.updateInterval>0)depth.updateInterval=sh.updateInterval;
+                depth.casters=casters.ToArray();depth.instances=instances.ToArray();
+                depth.width=Mathf.Clamp(sh.width,32,4096);depth.height=Mathf.Clamp(sh.height,32,4096);
+                for(int k=0;k<16;k++)depth.projection[k]=sh.projection[k];
+                var binder=light.gameObject.AddComponent<NativeDirectionalDepth>();
+                binder.depth=depth;binder.receiverBias=sh.bias;binder.normalBias=sh.normalBias;
+                binder.radius=Mathf.Max(0,sh.radius);binder.nonReceivers=ignore.ToArray();
+                foreach(var m in materials){
+                    m.EnableKeyword("THREE_NATIVE_SUN");
+                    EditorUtility.SetDirty(m);
+                }
+            }
+            private void MakeLight(CNode n,GameObject obj)
+            {
+                var l=n.light;if(l.type=="AmbientLight"||l.type=="HemisphereLight")return;
+                var light=obj.AddComponent<Light>();
+                light.type=l.type=="PointLight"?LightType.Point:l.type=="SpotLight"?LightType.Spot:LightType.Directional;
+                light.color=Linear(l.color,Color.white).gamma;
+                light.range=l.distance>0?l.distance:l.decay>0?Mathf.Clamp(Mathf.Sqrt(Mathf.Max(l.intensity,1)/.02f),4,100):100;
+                light.intensity=NativeControlEffects.LightIntensity(light,l.intensity,l.decay);
+                light.spotAngle=Mathf.Clamp(2*l.angle*Mathf.Rad2Deg,1,179);
+                if(light.type==LightType.Spot)light.innerSpotAngle=light.spotAngle*(1-Mathf.Clamp01(l.penumbra));
+                Vector3 toward=Reflect(V(l.target,Vector3.zero))-obj.transform.position;
+                if(toward.sqrMagnitude>.000001f&&light.type!=LightType.Point)
+                    obj.transform.rotation=Quaternion.LookRotation(toward,Mathf.Abs(toward.normalized.y)>.99999f?Vector3.forward:Vector3.up);
+                var sh=l.shadow;
+                bool configured=sh!=null&&sh.width>0;
+                if(n.castShadow&&(!configured||sh.enabled))
+                {
+                    light.shadows=(!configured||sh.soft)?LightShadows.Soft:LightShadows.Hard;
+                    if(configured){
+                        light.shadowStrength=Mathf.Clamp01(sh.intensity);
+                        light.shadowCustomResolution=Mathf.Clamp(Mathf.ClosestPowerOfTwo(Mathf.Max(sh.width,sh.height)),128,4096);
+                        light.shadowNearPlane=Mathf.Max(.01f,sh.near);
+                    }
+                    // Unity bias is in texels. Three's depth offset is normalized, normalBias in world units.
+                    float span=configured&&sh.projection?.Length==16&&light.type==LightType.Directional?
+                        2/Mathf.Max(.00001f,Mathf.Abs(sh.projection[0])):2*light.range;
+                    // Unity sizes the directional atlas from the camera's
+                    // shadow range. A tight orthographic box in Three would
+                    // otherwise push the caster away from its contact point.
+                    if(configured&&light.type==LightType.Directional){
+                        float reach=QualitySettings.shadowDistance;
+                        foreach(var view in doc.nodes)
+                            if(view.camera!=null&&view.camera.active&&view.camera.far>0)
+                                reach=Mathf.Min(reach,view.camera.far);
+                        span=Mathf.Max(span,reach);
+                    }
+                    float texels=configured?sh.width/Mathf.Max(.01f,span):0;
+                    light.shadowBias=configured?Mathf.Clamp(-sh.bias*(sh.far-sh.near)*texels,.015f,2):.035f;
+                    light.shadowNormalBias=configured?Mathf.Clamp(sh.normalBias*texels,.015f,2):.035f;
+                }
+                NativePipeline.SetupLight(light);
+                if(light.type==LightType.Directional && light.isActiveAndEnabled &&
+                    (RenderSettings.sun==null || light.shadows!=LightShadows.None))RenderSettings.sun=light;
+            }
+            private void MakeCamera(CNode n,GameObject go)
+            {
+                var c=go.AddComponent<Camera>();
+                c.fieldOfView=n.camera.fov>0?n.camera.fov:58;
+                c.orthographic=n.camera.orthographic;
+                if(c.orthographic)c.orthographicSize=Mathf.Max(.001f,(n.camera.top-n.camera.bottom)*.5f);
+                c.nearClipPlane=n.camera.near>0?n.camera.near:.1f;c.farClipPlane=n.camera.far>c.nearClipPlane?n.camera.far:1500;
+                c.clearFlags=CameraClearFlags.SolidColor;
+                var clear=Linear(doc.background,Color.gray).gamma;
+                clear.a=doc.background!=null&&doc.background.Length>3?Mathf.Clamp01(doc.background[3]):1;
+                c.backgroundColor=clear;
+                c.enabled=false;
+                NativePipeline.SetupCamera(c);
+                if(!mainCamera||n.camera.active)mainCamera=c;
+            }
+            private void MakeEnvironment()
+            {
+                RenderSettings.ambientMode=AmbientMode.Trilight;
+                RenderSettings.ambientSkyColor=sky.gamma;RenderSettings.ambientGroundColor=earth.gamma;
+                RenderSettings.ambientEquatorColor=((sky+earth)*.5f).gamma;
+                var fog=doc.fog;
+                if(fog!=null&&(fog.density>0||fog.far>fog.near))
+                {
+                    RenderSettings.fog=true;RenderSettings.fogColor=Linear(fog.color,Color.gray).gamma;
+                    RenderSettings.fogMode=fog.type=="FogExp2"?FogMode.ExponentialSquared:FogMode.Linear;
+                    RenderSettings.fogDensity=fog.density;RenderSettings.fogStartDistance=fog.near;RenderSettings.fogEndDistance=fog.far;
+                }
+                else RenderSettings.fog=false;
+                if(!mainCamera)
+                {
+                    mainCamera=new GameObject("Main Camera").AddComponent<Camera>();mainCamera.farClipPlane=2000;
+                }
+                mainCamera.enabled=true;mainCamera.gameObject.SetActive(true);mainCamera.tag="MainCamera";
+                if(needsDepth)mainCamera.depthTextureMode|=DepthTextureMode.Depth;
+                NativePipeline.SetupCamera(mainCamera,needsDepth);
+                if(mainCamera.GetComponent<AudioListener>()==null)mainCamera.gameObject.AddComponent<AudioListener>();
+                var grade=doc.nativeComposite;
+                if(grade!=null && grade.side>1 && (!NativePipeline.Asset||NativePipeline.Supported)){
+                    var bytes=Bytes(grade.samples,1);
+                    if(grade.side>64 || grade.range<=0 || bytes==null || bytes.Length!=4*grade.side*grade.side*grade.side)
+                        throw new InvalidDataException("最终画面调色表数据无效。");
+                    var lut=new Texture3D(grade.side,grade.side,grade.side,TextureFormat.RGBA32,false){
+                        name="Source color response",filterMode=FilterMode.Bilinear,wrapMode=TextureWrapMode.Clamp
+                    };
+                    lut.SetPixelData(bytes,0);lut.Apply(false);
+                    AssetDatabase.CreateAsset(lut,materialDirectory+"/ColorGrade.asset");
+                    if(NativePipeline.Supported)srpGrade=lut;
+                    else{
+                        var shader=AssetDatabase.LoadAssetAtPath<Shader>(Package+"/NativeComposite.shader");
+                        if(!shader)throw new InvalidDataException("最终画面调色着色器缺失。");
+                        var material=new Material(shader){name="Source color grade"};
+                        material.SetTexture("_Grade",lut);material.SetVector("_Domain",new Vector4(grade.range,grade.side,0,0));
+                        AssetDatabase.CreateAsset(material,materialDirectory+"/ColorGrade.mat");
+                        NativeCompositeBuilder.Install(mainCamera,material,grade.bloom,grade.volume,Source,nodes);
+                        NativeCompositeBuilder.Display(mainCamera,grade.display,Source,materialDirectory,Floats);
+                    }
+                }
+                if(doc.nativeSky!=null){
+                    var environment=NativeSceneMaterials.Sky(Package,Source,doc.nativeSky);
+                    if(environment){
+                        AssetDatabase.CreateAsset(environment,materialDirectory+"/Skybox.mat");
+                        RenderSettings.skybox=environment;
+                        if(NativePipeline.HighDefinition)environment.SetFloat("_FarDepth",1);
+                        else mainCamera.clearFlags=CameraClearFlags.Skybox;
+                    }
+                }
+            }
+        }
+    }
+}

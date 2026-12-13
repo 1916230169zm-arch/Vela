@@ -1,0 +1,88 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using UnityEditor;
+using UnityEngine;
+
+namespace __NAMESPACE__
+{
+    internal static class NativeClipBuilder
+    {
+        [Serializable] class Library { public int version; public Clip[] clips; }
+        [Serializable] class Clip { public string root,name,loop; public bool play; public float speed,weight; public Track[] tracks; }
+        [Serializable] class Track { public string node,property,component; public bool step; public float[] times,values; }
+        public static void Install(string source,string output,Dictionary<string,Transform> nodes)
+        {
+            string file=Path.Combine(source,"native-clips.json");
+            if(!File.Exists(file)) return;
+            var library=JsonUtility.FromJson<Library>(File.ReadAllText(file));
+            if(library.version!=1 || library.clips==null) throw new InvalidDataException("动画关键帧文件无效。");
+            string folder=output+"/Animations";
+            if(!AssetDatabase.IsValidFolder(folder)) AssetDatabase.CreateFolder(output,"Animations");
+            foreach(var group in library.clips.GroupBy(c=>c.root)) {
+                var root=nodes[group.Key];
+                var animation=root.gameObject.AddComponent<Animation>();
+                animation.playAutomatically=false;
+                var starts=new List<NativeClipStart>();
+                var assets=new List<AnimationClip>();
+                foreach(var sourceClip in group) {
+                    var clip=new AnimationClip {legacy=true,frameRate=30,name=sourceClip.name};
+                    clip.wrapMode=sourceClip.loop=="once"?WrapMode.Once:sourceClip.loop=="pingpong"?WrapMode.PingPong:WrapMode.Loop;
+                    string key="clip-"+(starts.Count+1);
+                    foreach(var track in sourceClip.tracks) {
+                        string path=AnimationUtility.CalculateTransformPath(nodes[track.node],root);
+                        if(path.Length>0 && root.Find(path)!=nodes[track.node]) {
+                            Debug.LogWarning("动画轨道的节点路径重复或不可访问："+path);
+                            continue;
+                        }
+                        string property=track.property=="position"?"m_LocalPosition":track.property=="scale"?"m_LocalScale":"m_LocalRotation";
+                        bool single=!string.IsNullOrEmpty(track.component);
+                        if(single && (track.component.Length!=1 || "xyz".IndexOf(track.component[0])<0))throw new InvalidDataException("动画分量无效。");
+                        int stride=single?1:track.property=="quaternion"?4:3;
+                        if(track.values.Length!=stride*track.times.Length) throw new InvalidDataException("动画轨道长度无效。");
+                        for(int axis=0;axis<stride;axis++) {
+                            var keys=new Keyframe[track.times.Length];
+                            for(int i=0;i<keys.Length;i++) keys[i]=new Keyframe(track.times[i],track.values[i*stride+axis]);
+                            var curve=new AnimationCurve(keys);
+                            var mode=track.step?AnimationUtility.TangentMode.Constant:AnimationUtility.TangentMode.Linear;
+                            for(int i=0;i<keys.Length;i++){
+                                AnimationUtility.SetKeyLeftTangentMode(curve,i,mode);
+                                AnimationUtility.SetKeyRightTangentMode(curve,i,mode);
+                            }
+                            var binding=EditorCurveBinding.FloatCurve(path,typeof(Transform),property+"."+(single?track.component[0]:"xyzw"[axis]));
+                            AnimationUtility.SetEditorCurve(clip,binding,curve);
+                        }
+                    }
+                    // Unity serializes position and scale as vector curves. Preserve the authored
+                    // values for axes missing from an imported scalar track.
+                    foreach(var channels in sourceClip.tracks.GroupBy(t=>new {t.node,t.property})){
+                        if(channels.Any(t=>string.IsNullOrEmpty(t.component)))continue;
+                        var target=nodes[channels.Key.node];
+                        string path=AnimationUtility.CalculateTransformPath(target,root);
+                        if(path.Length>0 && root.Find(path)!=target)continue;
+                        bool position=channels.Key.property=="position";
+                        Vector3 rest=position?target.localPosition:target.localScale;
+                        for(int i=0;i<3;i++){
+                            string axis="xyz"[i].ToString();
+                            if(channels.Any(t=>t.component==axis))continue;
+                            var binding=EditorCurveBinding.FloatCurve(path,typeof(Transform),(position?"m_LocalPosition.":"m_LocalScale.")+axis);
+                            AnimationUtility.SetEditorCurve(clip,binding,new AnimationCurve(new Keyframe(0,rest[i])));
+                        }
+                    }
+                    clip.EnsureQuaternionContinuity();
+                    string safe=String.Concat(sourceClip.name.Select(c=>Array.IndexOf(Path.GetInvalidFileNameChars(),c)<0 && c!='/'?c:'_')).Trim('.',' ');
+                    if(safe.Length>72)safe=safe.Substring(0,72);
+                    string asset=AssetDatabase.GenerateUniqueAssetPath(folder+"/"+key+" "+safe+".anim");
+                    clip.name=Path.GetFileNameWithoutExtension(asset);
+                    AssetDatabase.CreateAsset(clip,asset);
+                    assets.Add(clip);
+                    starts.Add(new NativeClipStart{state=clip.name,play=sourceClip.play,speed=sourceClip.speed,weight=sourceClip.weight});
+                }
+                AnimationUtility.SetAnimationClips(animation,assets.ToArray());
+                animation.clip=assets[0];
+                root.gameObject.AddComponent<NativeClipPlayback>().sourceActions=starts.ToArray();
+            }
+        }
+    }
+}
