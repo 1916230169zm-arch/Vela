@@ -1,0 +1,15 @@
+.native-stage { flex-grow: 1; }
+.native-page { position: absolute; left: 0; right: 0; top: 0; bottom: 0; }
+.native-fixed, .native-scroll { position: absolute; left: 0; right: 0; top: 0; bottom: 0; }
+.native-scroll-content { flex-shrink: 0; position: relative; }
+.native-control { margin: 0; padding: 0; flex-shrink: 0; }
+.native-radio .unity-toggle__checkmark { border-radius: 50px; }
+.native-select .unity-base-popup-field__text { margin: 0; padding: 0; overflow: hidden; white-space: nowrap; }
+.native-select .unity-base-field__input, .native-field .unity-base-field__input, .native-range .unity-base-field__input { margin: 0; padding: 0; min-width: 0; background-color: transparent; border-width: 0; }
+.native-range .unity-base-slider__tracker { height: 4px; margin-top: -2px; background-color: rgb(206, 207, 207); border-width: 0; border-radius: 2px; }
+.native-range .native-range-progress { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 2px; }
+.native-range .unity-base-slider__dragger { width: 14px; height: 14px; margin-top: -7px; border-radius: 7px; border-width: 0; }
+.native-range .unity-base-slider__dragger-border { display: none; }
+.native-audio { flex-direction: row; align-items: center; }
+.audio-play, .audio-mute { min-width: 28px; height: 85%; }
+.audio-seek { flex-grow: 1; }
