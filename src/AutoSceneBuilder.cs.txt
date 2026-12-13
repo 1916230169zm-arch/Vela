@@ -1,0 +1,474 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+
+namespace __NAMESPACE__
+{
+    [InitializeOnLoad]
+    public static class AutoSceneBuilder
+    {
+        private const string Package = "Assets/ThreeImports/__IMPORT_ID__/";
+        private static readonly string Jobs = Path.Combine(Path.GetDirectoryName(Application.dataPath), "Library/ThreeToUnity/__IMPORT_ID__");
+        private static double nextPoll, discoveryDeadline;
+        private static readonly bool NewProject=__NEW_PROJECT__;
+
+        static AutoSceneBuilder()
+        {
+            if (Application.isBatchMode) return;
+            EditorSceneManager.sceneOpened += (scene,mode) => {
+                if(scene.path.StartsWith(Package+"Generated/",StringComparison.Ordinal))EditorApplication.delayCall+=SelectFullHD;
+            };
+            if(SceneManager.GetActiveScene().path.StartsWith(Package+"Generated/",StringComparison.Ordinal))EditorApplication.delayCall+=SelectFullHD;
+            SetPlayFlag(EditorApplication.isPlayingOrWillChangePlaymode);
+            EditorApplication.playModeStateChanged += change => SetPlayFlag(
+                change==PlayModeStateChange.ExitingEditMode || change==PlayModeStateChange.EnteredPlayMode ||
+                change==PlayModeStateChange.ExitingPlayMode);
+            if(File.Exists(Marker("register-delivered-scenes")))EditorApplication.update+=RegisterDeliveredScenes;
+            if (File.Exists(Marker("done"))) {
+                ListenForOpenRequest();
+                return;
+            }
+            if (File.Exists(Marker("error"))) return;
+            // A newly published package may compile just before the desktop process queues its request.
+            if (!Directory.Exists(Jobs) && File.GetLastWriteTimeUtc(Package + "Editor/AutoSceneBuilder.cs") < DateTime.UtcNow.AddMinutes(-2)) return;
+            discoveryDeadline = EditorApplication.timeSinceStartup + 45;
+            EditorApplication.update += Tick;
+        }
+
+        private static void SetPlayFlag(bool playing)
+        {
+            using(var editor=System.Diagnostics.Process.GetCurrentProcess()) {
+                string flag=Path.Combine(Path.GetDirectoryName(Application.dataPath),"Temp",
+                    "ThreeToUnity-play-"+editor.Id+"-"+(editor.StartTime.ToFileTimeUtc()/TimeSpan.TicksPerSecond));
+                try {
+                    if(playing) { if(!File.Exists(flag))File.WriteAllText(flag,""); }
+                    else if(File.Exists(flag)) File.Delete(flag);
+                }
+                catch(IOException) { }
+                catch(UnauthorizedAccessException) { }
+            }
+        }
+
+        private static string Marker(string name) { return Path.Combine(Jobs, name); }
+
+        // Inspect only the generated package and the saved scene's own roots.
+        // An editor, third-party SDK, or unrelated scene open alongside this
+        // one must not become a runtime dependency merely by sharing a project.
+        private const string AuditFile=Package+"__VELA_AuditFile__";
+        private static readonly Regex BrowserType=new Regex(
+            @"(?:^|[.:\s])(?:WebView2?|CoreWebView2|WebViewObject|UniWebView|IWebView|BaseWebView|WebViewPrefab|CanvasWebViewPrefab|ChromiumWebBrowser|CefBrowser|CefSharp|CefGlue|ZFBrowser|EmbeddedBrowser|Vuplex\.WebView|Microsoft\.Web\.WebView2)(?:[.:\s<>()\[\],;]|$)",
+            RegexOptions.IgnoreCase|RegexOptions.CultureInvariant);
+        private static readonly Regex BrowserLibrary=new Regex(
+            @"^(?:libcef|chrome_elf|CefSharp(?:\..+)?|WebView2Loader|EmbeddedBrowser|Microsoft\.Web\.WebView2(?:\..+)?|Vuplex\.WebView(?:\..+)?|UniWebView|WebView2?|ZFBrowser)(?:\.dll|\.so|\.dylib|\.bundle|\.aar)?$",
+            RegexOptions.IgnoreCase|RegexOptions.CultureInvariant);
+        private static bool BrowserCall(string text){
+            // Exclude comments and string literals from identifier checks.
+            var clean=Regex.Replace(text,@"//[^\r\n]*|/\*[\s\S]*?\*/|@""(?:""""|[^""])*""|""(?:\\.|[^""\\])*""|'(?:\\.|[^'\\])*'"," ");
+            if(BrowserType.IsMatch(clean)||Regex.IsMatch(clean,@"\bApplication\s*\.\s*OpenURL\s*\("))return true;
+            if(Regex.IsMatch(clean,@"\b(?:Process\s*\.\s*Start|ProcessStartInfo|DllImport)\b")&&
+                Regex.IsMatch(text,@"(?i)""[^""\r\n]*(?:\b(?:msedge|firefox|chromium|chrome|libcef|WebView2Loader)\b|https?://|\.html?\b)"))return true;
+            return false;
+        }
+        internal static void VerifyNativeScene(Scene scene,string path,bool requireGeometry,bool requireUI,
+            Func<Component,int> instanceSize=null)
+        {
+            if(!path.StartsWith(Package+"Generated/",StringComparison.Ordinal)||!scene.IsValid()||
+                !scene.isLoaded||scene.path!=path||!AssetDatabase.LoadAssetAtPath<SceneAsset>(path))
+                throw new InvalidDataException("__VELA_MissingScene__ "+path);
+            int nodes=0,cameras=0,meshes=0,instances=0,panels=0,behaviours=0,missing=0,scripts=0;
+            var faults=new HashSet<string>();
+            var roots=scene.GetRootGameObjects();
+            var types=new HashSet<Type>();
+            var checkedShaders=new HashSet<Shader>();
+            void CheckMaterials(Material[] materials,string name){
+                if(materials==null||materials.Length==0){faults.Add("__VELA_MissingMaterials__ "+name);return;}
+                foreach(var m in materials){
+                    if(!m||!m.shader){faults.Add("__VELA_NullMaterial__ "+name);continue;}
+                    if(checkedShaders.Add(m.shader)&&ShaderUtil.ShaderHasError(m.shader))
+                        faults.Add("__VELA_ShaderError__ "+m.shader.name);
+                }
+            }
+            foreach(var root in roots)foreach(var tr in root.GetComponentsInChildren<Transform>(true)){
+                nodes++;
+                foreach(var component in tr.GetComponents<Component>()){
+                    if(!component){missing++;faults.Add("__VELA_MissingScript__ "+tr.name);continue;}
+                    var type=component.GetType();
+                    if(types.Add(type)&&(BrowserType.IsMatch(type.FullName)||BrowserLibrary.IsMatch(type.Assembly.GetName().Name)))
+                        faults.Add("__VELA_BrowserComponent__ "+type.FullName);
+                    if(component is MonoBehaviour)behaviours++;
+                    if(component is Camera camera&&camera.isActiveAndEnabled)cameras++;
+                    if(component is UnityEngine.UIElements.UIDocument ui){
+                        if(!ui.panelSettings||!ui.visualTreeAsset||!EditorUtility.IsPersistent(ui.visualTreeAsset)||!EditorUtility.IsPersistent(ui.panelSettings))
+                            faults.Add("__VELA_MissingPanel__ "+tr.name);
+                        else panels++;
+                    }
+                    if(component is MeshRenderer||component is SkinnedMeshRenderer){
+                        var renderer=(Renderer)component;
+                        Mesh mesh=renderer is SkinnedMeshRenderer skin?skin.sharedMesh:tr.GetComponent<MeshFilter>()?.sharedMesh;
+                        if(!mesh||!EditorUtility.IsPersistent(mesh)||mesh.vertexCount==0){
+                            if(renderer.enabled)faults.Add("__VELA_MissingMesh__ "+tr.name);
+                        }else{
+                            meshes++;
+                            if(renderer.enabled)CheckMaterials(renderer.sharedMaterials,tr.name);
+                        }
+                    }
+                    if(instanceSize!=null){
+                        int count=instanceSize(component);
+                        if(count<0)faults.Add("__VELA_MissingInstances__ "+tr.name);
+                        else if(count>0){meshes++;instances+=count;}
+                    }
+                }
+            }
+            if(nodes==0)faults.Add("__VELA_NoObjects__");
+            if(cameras==0)faults.Add("__VELA_NoCameras__");
+            if(requireGeometry&&meshes==0)faults.Add("__VELA_NoMeshes__");
+            if(requireUI&&panels==0)faults.Add("__VELA_NoUI__");
+            foreach(string file in Directory.EnumerateFiles(Package,"*.cs",SearchOption.AllDirectories)){
+                string rel=file.Replace('\\','/');
+                if(rel.IndexOf("/Editor/",StringComparison.OrdinalIgnoreCase)>=0)continue;
+                scripts++;
+                if(BrowserCall(File.ReadAllText(file)))faults.Add("__VELA_BrowserScript__ "+rel);
+            }
+            foreach(string file in AssetDatabase.GetDependencies(path,true))
+                if(BrowserLibrary.IsMatch(Path.GetFileName(file)))faults.Add("__VELA_BrowserDependency__ "+file);
+            var log=new StringBuilder();
+            log.AppendLine(path);
+            log.AppendLine("__VELA_Roots__ "+roots.Length+"    __VELA_Objects__ "+nodes+"    __VELA_Cameras__ "+cameras+"    __VELA_MeshComponents__ "+meshes+"    __VELA_Instances__ "+instances);
+            log.AppendLine("__VELA_Panels__ "+panels+"    __VELA_Behaviours__ "+behaviours+"    __VELA_MissingScripts__ "+missing+"    __VELA_Scripts__ "+scripts);
+            foreach(string issue in faults)log.AppendLine("• "+issue);
+            log.AppendLine(faults.Count==0?"__VELA_Passed__":"__VELA_Failed__");
+            log.AppendLine("__VELA_Scope__");
+            File.AppendAllText(AuditFile,log.ToString()+Environment.NewLine,new UTF8Encoding(true));
+            if(faults.Count!=0)throw new InvalidDataException("__VELA_AuditError__ "+AuditFile+Environment.NewLine+String.Join(Environment.NewLine,faults));
+        }
+
+        // A complete, verified import can be placed in an open project while its
+        // current scene is in use. Register its scenes after Unity imports them.
+        private static void RegisterDeliveredScenes()
+        {
+            if(EditorApplication.isPlayingOrWillChangePlaymode || EditorApplication.isCompiling || EditorApplication.isUpdating)return;
+            string receipt=Marker("register-delivered-scenes");
+            if(!File.Exists(receipt)){EditorApplication.update-=RegisterDeliveredScenes;return;}
+            string[] paths=File.ReadAllLines(receipt);
+            foreach(string path in paths){
+                if(!path.StartsWith(Package+"Generated/",StringComparison.Ordinal)||path.Contains("..")||!path.EndsWith(".unity",StringComparison.OrdinalIgnoreCase))return;
+                if(!AssetDatabase.LoadAssetAtPath<SceneAsset>(path))return;
+            }
+            if(NewProject || paths.Length>1)
+                foreach(string path in paths)RegisterBuildScene(path,true);
+            File.Delete(receipt);
+            EditorApplication.update-=RegisterDeliveredScenes;
+        }
+
+        private static void ListenForOpenRequest()
+        {
+            if (Application.isBatchMode || !File.Exists(Marker("open-manually"))) return;
+            EditorApplication.update -= HandleOpenRequest;
+            EditorApplication.update += HandleOpenRequest;
+        }
+
+        private static void HandleOpenRequest()
+        {
+            double now=EditorApplication.timeSinceStartup;
+            if(now<nextPoll)return;
+            nextPoll=now+0.5;
+            if (!File.Exists(Marker("open-manually"))) {
+                EditorApplication.update -= HandleOpenRequest;
+                return;
+            }
+            string request=Marker("open-request");
+            if (EditorApplication.isCompiling || EditorApplication.isUpdating ||
+                EditorApplication.isPlayingOrWillChangePlaymode || !File.Exists(request)) return;
+            try {
+                File.Delete(request);
+                string scene=File.ReadAllText(Marker("done")).TrimEnd('\r','\n');
+                string expected=File.ReadAllText(Marker("open-manually")).TrimEnd('\r','\n');
+                const string prefix=Package+"Generated/";
+                if(scene!=expected || !scene.StartsWith(prefix,StringComparison.Ordinal) ||
+                   !scene.EndsWith(".unity",StringComparison.OrdinalIgnoreCase) ||
+                   scene.Substring(prefix.Length).IndexOfAny(Path.GetInvalidFileNameChars())>=0 ||
+                   !AssetDatabase.LoadAssetAtPath<SceneAsset>(scene)) {
+                    Debug.LogWarning("[Three to Unity] __VELA_Rebuild__");
+                    return;
+                }
+                if (!EditorSceneManager.SaveCurrentModifiedScenesIfUserWantsTo()) return;
+                EditorSceneManager.OpenScene(scene,OpenSceneMode.Single);
+                File.Delete(Marker("open-manually"));
+                EditorApplication.update -= HandleOpenRequest;
+            } catch(Exception ex) { Debug.LogException(ex); }
+        }
+
+        public static Scene CreateOutputScene(string finalPath)
+        {
+            // NewScene(Additive) rejects an untitled scene, even when the user wants to keep it.
+            // Opening an existing empty asset additively preserves that scene and its dirty objects.
+            bool untitled = false;
+            for (int i = 0; i < SceneManager.sceneCount; i++)
+                if (String.IsNullOrEmpty(SceneManager.GetSceneAt(i).path)) untitled = true;
+            Scene result;
+            if (untitled)
+            {
+                if (!finalPath.StartsWith(Package, StringComparison.Ordinal) || File.Exists(finalPath))
+                    throw new IOException("__VELA_InvalidDestination__");
+                using (var file = new FileStream(finalPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (var writer = new StreamWriter(file, new UTF8Encoding(false)))
+                    writer.Write("%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!104 &2\nRenderSettings:\n  m_ObjectHideFlags: 0\n  serializedVersion: 9\n  m_Fog: 0\n");
+                AssetDatabase.ImportAsset(finalPath, ImportAssetOptions.ForceSynchronousImport);
+                result = EditorSceneManager.OpenScene(finalPath, OpenSceneMode.Additive);
+            }
+            else result = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Additive);
+            if (result.IsValid() && result.isLoaded && (SceneManager.GetActiveScene() == result || SceneManager.SetActiveScene(result)))
+                return result;
+            if (result.IsValid() && result.isLoaded && SceneManager.sceneCount > 1) EditorSceneManager.CloseScene(result, true);
+            throw new IOException("__VELA_CannotActivate__");
+        }
+
+        private static void Tick()
+        {
+            double now = EditorApplication.timeSinceStartup;
+            if (now < nextPoll) return;
+            nextPoll = now + 0.5;
+            if (!File.Exists(Marker("request")))
+            {
+                if (now > discoveryDeadline || File.Exists(Marker("cancelled"))) EditorApplication.update -= Tick;
+                return;
+            }
+            if (EditorApplication.isPlayingOrWillChangePlaymode)
+            {
+                if (!File.Exists(Marker("playing"))) File.WriteAllText(Marker("playing"), "");
+                return;
+            }
+            if (EditorApplication.isCompiling || EditorApplication.isUpdating) return;
+            EditorApplication.update -= Tick;
+            try { Execute(); }
+            catch (Exception ex) { Debug.LogException(ex); }
+        }
+
+        public static void RunBatch()
+        {
+            if (!File.Exists(Marker("done"))) Execute();
+        }
+
+        private static void Execute()
+        {
+            string request = Marker("request");
+            if (!File.Exists(request)) throw new IOException("__VELA_NoRequest__");
+            // Moving the unique request claims it once across editor updates, reloads, and batch calls.
+            File.Move(request, Marker("running"));
+            EditorApplication.LockReloadAssemblies();
+            try
+            {
+                __VERIFY_PIPELINE__
+                Scene previous = SceneManager.GetActiveScene();
+                string previousPath = previous.IsValid() ? previous.path : null;
+                bool singleCleanScene = SceneManager.sceneCount == 1 && previous.IsValid() && previous.isLoaded && !previous.isDirty;
+                string scene = __BUILDER__.BuildScene();
+                if (String.IsNullOrEmpty(scene) || !scene.StartsWith(Package, StringComparison.Ordinal) ||
+                    !scene.EndsWith(".unity", StringComparison.OrdinalIgnoreCase) ||
+                    !AssetDatabase.LoadAssetAtPath<SceneAsset>(scene))
+                    throw new IOException("__VELA_CannotLoad__");
+                // A fresh project opens on the template scene. Make its converted world
+                // ready for Play while preserving multi-scene or edited workspaces.
+                if (!Application.isBatchMode) {
+                    if (!File.Exists(Marker("keep-editor-scene")) && CanOpenResult(previous, previousPath, singleCleanScene))
+                        EditorSceneManager.OpenScene(scene, OpenSceneMode.Single);
+                    else if (SceneManager.GetActiveScene().path != scene) {
+                        WriteMarker("open-manually",scene);
+                        Debug.Log("[Three to Unity] __VELA_Retained__ " + scene);
+                    }
+                }
+                // A desktop conversion is headless until the user explicitly asks to open the result.
+                if (Application.isBatchMode && File.Exists(Marker("keep-editor-scene")))
+                    WriteMarker("open-manually",scene);
+                var sceneFiles=Directory.GetFiles(Path.GetDirectoryName(scene),"*.unity",SearchOption.TopDirectoryOnly);
+                // Multi-scene navigation needs build entries. Single-scene imports in an
+                // existing project don't change the user's list or global player size.
+                if(NewProject || sceneFiles.Length>1){
+                    RegisterBuildScene(scene,sceneFiles.Length>1);
+                    foreach(var file in sceneFiles){var path=file.Replace('\\','/');if(path!=scene)RegisterBuildScene(path,true);}
+                }
+                if(NewProject){
+                    PlayerSettings.defaultIsNativeResolution=false;
+                    PlayerSettings.defaultScreenWidth=__PIXEL_WIDTH__;
+                    PlayerSettings.defaultScreenHeight=__PIXEL_HEIGHT__;
+                }
+                if(NewProject && Application.isBatchMode) AssetDatabase.SaveAssets();
+                else{
+                    foreach(var guid in AssetDatabase.FindAssets("",new[]{Package.TrimEnd('/')}))
+                        AssetDatabase.SaveAssetIfDirty(new GUID(guid));
+                }
+                WriteMarker("done", scene);
+                ListenForOpenRequest();
+                Debug.Log("[Three to Unity] __VELA_Generated__ " + scene);
+            }
+            catch (Exception ex)
+            {
+                WriteMarker("error", ex.ToString());
+                throw;
+            }
+            finally
+            {
+                EditorApplication.UnlockReloadAssemblies();
+                if (File.Exists(Marker("running"))) File.Delete(Marker("running"));
+            }
+        }
+
+        private static void WriteMarker(string name, string value)
+        {
+            string temp = Marker(name + ".tmp");
+            File.WriteAllText(temp, value, new UTF8Encoding(false));
+            File.Move(temp, Marker(name));
+        }
+
+        // Select a matching preset once, without opening or focusing a Game view.
+        // Add missing custom dimensions in memory only (no global preference write).
+        private static void SelectFullHD()
+        {
+            const string key="ThreeToUnity.FullHD.__IMPORT_ID__";
+            if(SessionState.GetBool(key,false) || !SceneManager.GetActiveScene().path.StartsWith(Package+"Generated/",StringComparison.Ordinal))return;
+            try{
+                var assembly=typeof(EditorWindow).Assembly;
+                var viewType=assembly.GetType("UnityEditor.GameView");
+                var sizesType=assembly.GetType("UnityEditor.GameViewSizes");
+                if(viewType==null || sizesType==null)return;
+                var views=Resources.FindObjectsOfTypeAll(viewType);
+                if(views.Length==0)return;
+                var singleton=typeof(ScriptableSingleton<>).MakeGenericType(sizesType).GetProperty("instance").GetValue(null,null);
+                var group=sizesType.GetProperty("currentGroup").GetValue(singleton,null);
+                var count=(int)group.GetType().GetMethod("GetTotalCount").Invoke(group,null);
+                var getter=group.GetType().GetMethod("GetGameViewSize");
+                int selected=-1;
+                for(int i=0;i<count;i++){
+                    var size=getter.Invoke(group,new object[]{i});
+                    var t=size.GetType();
+                    if((int)t.GetProperty("width").GetValue(size,null)!=__PIXEL_WIDTH__ || (int)t.GetProperty("height").GetValue(size,null)!=__PIXEL_HEIGHT__ ||
+                       t.GetProperty("sizeType").GetValue(size,null).ToString()!="FixedResolution")continue;
+                    selected=i;
+                    break;
+                }
+                if(selected<0){
+                    var fixedSize=Enum.Parse(assembly.GetType("UnityEditor.GameViewSizeType"),"FixedResolution");
+                    var custom=Activator.CreateInstance(assembly.GetType("UnityEditor.GameViewSize"),
+                        new object[]{fixedSize,__PIXEL_WIDTH__,__PIXEL_HEIGHT__,"__VELA_Brand__ __PIXEL_WIDTH__ × __PIXEL_HEIGHT__"});
+                    group.GetType().GetMethod("AddCustomSize").Invoke(group,new[]{custom});
+                    selected=count;
+                }
+                var index=viewType.GetProperty("selectedSizeIndex");
+                foreach(var view in views)index.SetValue(view,selected,null);
+                SessionState.SetBool(key,true);
+            } catch(Exception e){Debug.LogWarning("[__VELA_Brand__] __VELA_GameView__ __PIXEL_WIDTH__ × __PIXEL_HEIGHT__  "+e.GetBaseException().Message);}
+        }
+
+        private static void RegisterBuildScene(string scene,bool forceEnabled)
+        {
+            var entries = EditorBuildSettings.scenes;
+            var updated = new List<EditorBuildSettingsScene>();
+            bool registered = false, changed = false;
+            for (int i = 0; i < entries.Length; i++) {
+                var entry = entries[i];
+                bool enabled = entry.enabled;
+                string path = entry.path;
+                if (!File.Exists(path)) path = SerializedBuildPath(i, out enabled) ?? path;
+                if (path == scene || PreviousExport(path, scene)) {
+                    if (!registered) updated.Add(new EditorBuildSettingsScene(scene, enabled || forceEnabled));
+                    changed |= registered || path != scene || forceEnabled&&!enabled;
+                    registered = true;
+                } else if (!File.Exists(path) && IsGeneratedScene(path)) {
+                    // The conversion receipt identifies a deleted generated scene.
+                    changed = true;
+                } else {
+                    updated.Add(entry);
+                }
+            }
+            if (!registered) updated.Add(new EditorBuildSettingsScene(scene, true));
+            if (!registered || changed) EditorBuildSettings.scenes = updated.ToArray();
+        }
+
+        private static string SerializedBuildPath(int index,out bool enabled)
+        {
+            enabled=false;
+            const string settings="ProjectSettings/EditorBuildSettings.asset";
+            if(!File.Exists(settings))return null;
+            int slot=-1;
+            string[] lines=File.ReadAllLines(settings);
+            for(int i=0;i<lines.Length;i++) {
+                string field=lines[i].TrimStart();
+                if(field.StartsWith("- enabled:",StringComparison.Ordinal)) {
+                    slot++;
+                    enabled=field.Substring(10).Trim()=="1";
+                }
+                if(slot!=index || !field.StartsWith("path: ",StringComparison.Ordinal))continue;
+                string value=field.Substring(6).Trim();
+                if(value.StartsWith("\"",StringComparison.Ordinal)) {
+                    while(!value.EndsWith("\"",StringComparison.Ordinal) && i+1<lines.Length &&
+                          lines[i+1].StartsWith("      ",StringComparison.Ordinal))
+                        value+=" "+lines[++i].Trim();
+                    if(value.Length<2 || value[value.Length-1]!='"') return null;
+                    try{return System.Text.RegularExpressions.Regex.Unescape(value.Substring(1,value.Length-2));}
+                    catch(ArgumentException){return null;}
+                }
+                return value;
+            }
+            return null;
+        }
+        private static bool CanOpenResult(Scene previous,string previousPath,bool singleCleanScene)
+        {
+            var active=SceneManager.GetActiveScene();
+            if(!singleCleanScene || SceneManager.sceneCount!=1 || !active.IsValid() || !active.isLoaded ||
+               active!=previous || active.isDirty) return false;
+            if(!String.IsNullOrEmpty(active.path))
+                return active.path=="Assets/Scenes/SampleScene.unity" || IsGeneratedScene(active.path);
+            // Refresh may detach a deleted asset from its still-loaded scene. Only reuse
+            // the path recorded for this same scene handle, or replace a truly empty scene.
+            return active.rootCount==0 || IsGeneratedScene(previousPath);
+        }
+
+        private static bool IsGeneratedScene(string path)
+        {
+            if (String.IsNullOrEmpty(path) || !path.StartsWith("Assets/ThreeImports/",StringComparison.Ordinal))return false;
+            var parts=path.Split('/');
+            if(parts.Length!=5 || parts[3]!="Generated" || !parts[4].EndsWith(".unity",StringComparison.OrdinalIgnoreCase) ||
+               parts[2].Length==0 || parts[2]==".." || parts[2]=="." || parts[2].IndexOfAny(Path.GetInvalidFileNameChars())>=0) return false;
+            string package=String.Join("/",parts,0,3);
+            if(File.Exists(package+"/Editor/AutoSceneBuilder.cs"))return true;
+            if(Directory.Exists(package) || !System.Text.RegularExpressions.Regex.IsMatch(parts[2],@"^World_[0-9a-fA-F]{10}$")) return false;
+            string receipt=Path.Combine(Path.GetDirectoryName(Jobs),parts[2],"done");
+            try {
+                return File.Exists(receipt) && String.Equals(File.ReadAllText(receipt).TrimEnd('\r','\n'),path,StringComparison.Ordinal);
+            }
+            catch(IOException) { return false; }
+            catch(UnauthorizedAccessException) { return false; }
+        }
+
+        private static bool PreviousExport(string candidate,string current)
+        {
+            if (string.IsNullOrEmpty(candidate) || candidate == current ||
+                !candidate.StartsWith("Assets/ThreeImports/",StringComparison.Ordinal)) return false;
+            var parts=candidate.Split('/');
+            if(parts.Length!=5 || parts[3]!="Generated") return false;
+            string sourceFile=Package+"import-source.txt";
+            if(!File.Exists(sourceFile)) return false;
+            string oldPackage=String.Join("/",parts,0,3);
+            if(oldPackage+"/"==Package || Path.GetFileName(candidate)!=Path.GetFileName(current))return false;
+            // Repair a removed tool-generated build entry without modifying named user scenes.
+            if(!Directory.Exists(oldPackage)) return !File.Exists(candidate) && parts[2].StartsWith("World_",StringComparison.Ordinal) && Path.GetFileName(candidate)==Path.GetFileName(current);
+            if(!IsGeneratedScene(candidate))return false;
+            var previous=oldPackage+"/import-source.txt";
+            string source=File.ReadAllText(sourceFile).Trim();
+            if(File.Exists(previous)) return String.Equals(File.ReadAllText(previous).Trim(),source,StringComparison.OrdinalIgnoreCase);
+            // Legacy exports predate import-source.txt and always used a Chinese report.
+            var report=oldPackage+"/转换报告.txt";
+            if(!File.Exists(report) || !File.Exists(oldPackage+"/Editor/AutoSceneBuilder.cs")) return false;
+            foreach(var line in File.ReadLines(report))
+                if(line.StartsWith("源文件  ",StringComparison.Ordinal))
+                    return String.Equals(line.Substring(5).Trim(),source,StringComparison.OrdinalIgnoreCase);
+            return false;
+        }
+    }
+}

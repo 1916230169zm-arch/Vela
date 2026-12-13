@@ -1,0 +1,641 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+using UnityEngine.Rendering;
+using UnityEngine.SceneManagement;
+
+namespace __NAMESPACE__
+{
+    // JsonUtility populates these fields from scene-data.json.
+#pragma warning disable 0649
+    [Serializable] internal class ThreeDocument
+    {
+        public ThreeNode[] nodes;
+        public string background;
+    }
+    [Serializable] internal class ThreeNode
+    {
+        public string id, name, kind, parent, asset;
+        public float[] position, rotation, scale, spin, lookAt;
+        public bool visible = true;
+        public ThreeGeometry geometry;
+        public ThreeMaterial material;
+        public ThreeCamera camera;
+        public ThreeLight light;
+    }
+    [Serializable] internal class ThreeGeometry { public string type; public float[] args; }
+    [Serializable] internal class ThreeMaterial
+    {
+        public string type, color, texture;
+        public float opacity = 1, roughness = 1, metalness;
+        public bool transparent, wireframe;
+        public int side;
+    }
+    [Serializable] internal class ThreeLight
+    {
+        public string color;
+        public float intensity = 1, distance, angle;
+    }
+    [Serializable] internal class ThreeCamera
+    {
+        public float fov, near, far, left, right, top, bottom;
+        public bool active;
+    }
+#pragma warning restore 0649
+
+    public static class ThreeSceneBuilder
+    {
+        private const string Package = "Assets/ThreeImports/__IMPORT_ID__";
+        private const string Menu = "Three to Unity/__IMPORT_ID__/生成场景";
+
+        [MenuItem(Menu, true)]
+        private static bool CanBuild()
+        {
+            return !EditorApplication.isPlayingOrWillChangePlaymode;
+        }
+
+        [MenuItem(Menu)]
+        private static void Build()
+        {
+            try
+            {
+                var scene = AssetDatabase.LoadAssetAtPath<SceneAsset>(BuildScene());
+                Selection.activeObject = scene;
+                EditorGUIUtility.PingObject(scene);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogException(ex);
+                EditorUtility.DisplayDialog("Three to Unity", ex.Message, "确定");
+            }
+        }
+
+        public static string BuildScene()
+        {
+            if (EditorApplication.isPlayingOrWillChangePlaymode)
+                throw new InvalidOperationException("Unity 正在播放，无法创建编辑器场景。");
+            Scene previous = SceneManager.GetActiveScene();
+            Scene generated = default(Scene);
+            string output = null;
+            string scenePath = null;
+            bool saved = false;
+            try
+            {
+                var asset = AssetDatabase.LoadAssetAtPath<TextAsset>(Package + "/scene-data.json");
+                if (!asset) throw new InvalidDataException("没有找到 scene-data.json。请完整复制导出目录。");
+                var data = JsonUtility.FromJson<ThreeDocument>(asset.text);
+                if (data == null || data.nodes == null || data.nodes.Length == 0)
+                    throw new InvalidDataException("没有可以生成的场景节点，请查看转换报告。");
+                output = AssetDatabase.GUIDToAssetPath(AssetDatabase.CreateFolder(Package, "Generated"));
+                if (string.IsNullOrEmpty(output)) throw new IOException("无法创建 Generated 目录。");
+                scenePath = output + "/ConvertedScene.unity";
+                generated = AutoSceneBuilder.CreateOutputScene(scenePath);
+                new Importer(output).Populate(data);
+                if (!EditorSceneManager.SaveScene(generated, scenePath))
+                    throw new IOException("场景保存失败：" + scenePath);
+                AutoSceneBuilder.VerifyNativeScene(generated, scenePath, true, false);
+                saved = true;
+                return scenePath;
+            }
+            finally
+            {
+                if (previous.IsValid() && previous.isLoaded) SceneManager.SetActiveScene(previous);
+                if (generated.IsValid() && generated.isLoaded && SceneManager.sceneCount > 1)
+                    EditorSceneManager.CloseScene(generated, true);
+                if (!saved && !string.IsNullOrEmpty(output) &&
+                    output.StartsWith(Package + "/Generated", StringComparison.Ordinal))
+                    AssetDatabase.DeleteAsset(output);
+            }
+        }
+
+        private sealed class Importer
+        {
+            private readonly string output;
+            private readonly Dictionary<string, GameObject> objects = new Dictionary<string, GameObject>();
+            private readonly Dictionary<string, Mesh> meshes = new Dictionary<string, Mesh>();
+            private readonly Dictionary<string, Material> materials = new Dictionary<string, Material>();
+            private readonly HashSet<string> warnings = new HashSet<string>();
+            private Color ambient = Color.black;
+            private Color background;
+
+            internal Importer(string output) { this.output = output; }
+
+            internal void Populate(ThreeDocument document)
+            {
+                background = ParseColor(document.background, Color.black);
+                ThreeNode cameraNode = null;
+                foreach (var node in document.nodes)
+                {
+                    if (string.IsNullOrEmpty(node.id) || objects.ContainsKey(node.id))
+                        throw new InvalidDataException("场景数据中的节点 ID 缺失或重复。");
+                    objects.Add(node.id, new GameObject(string.IsNullOrEmpty(node.name) ? node.kind : node.name));
+                    if (IsCamera(node) && (cameraNode == null || (node.camera != null && node.camera.active)))
+                        cameraNode = node;
+                }
+                foreach (var node in document.nodes)
+                {
+                    var go = objects[node.id];
+                    GameObject parent;
+                    if (!string.IsNullOrEmpty(node.parent) && objects.TryGetValue(node.parent, out parent))
+                        go.transform.SetParent(parent.transform, false);
+                    go.transform.localPosition = Reflect(Vector(node.position, Vector3.zero));
+                    go.transform.localScale = Vector(node.scale, Vector3.one);
+                    go.transform.localRotation = ThreeSpin.FromThreeEuler(Vector(node.rotation, Vector3.zero));
+                    go.SetActive(node.visible);
+                }
+                // Apply world-space targets in hierarchy order after all local transforms exist.
+                var ordered = new List<ThreeNode>(document.nodes);
+                ordered.Sort(delegate(ThreeNode a, ThreeNode b)
+                {
+                    return Depth(objects[a.id].transform).CompareTo(Depth(objects[b.id].transform));
+                });
+                foreach (var node in ordered)
+                {
+                    var go = objects[node.id];
+                    if (node.kind == "model") AddModel(go, node.asset);
+                    if (node.kind == "mesh") AddMesh(go, node);
+                    if (IsCamera(node)) AddCamera(go, node, node == cameraNode);
+                    if (node.kind == "ambientLight" || node.kind == "directionalLight" ||
+                        node.kind == "pointLight" || node.kind == "spotLight") AddLight(go, node);
+                    Aim(go, node);
+                    var speed = Vector(node.spin, Vector3.zero);
+                    if (speed.sqrMagnitude > 0)
+                    {
+                        var spin = go.AddComponent<ThreeSpin>();
+                        spin.sourceEuler = Vector(node.rotation, Vector3.zero);
+                        spin.radiansPerSecond = speed;
+                    }
+                }
+                if(!ordered.Exists(n=>n.kind!=null && n.kind.EndsWith("Light",StringComparison.Ordinal))){
+                    ambient=new Color(.48f,.48f,.48f);
+                    var fill=new GameObject("预览光").AddComponent<Light>();
+                    fill.type=LightType.Directional;fill.intensity=1f;fill.transform.rotation=Quaternion.Euler(40,-35,0);
+                    NativePipeline.SetupLight(fill);
+                }
+                RenderSettings.ambientMode = AmbientMode.Flat;
+                RenderSettings.ambientLight = ambient;
+                RenderSettings.skybox = null;
+                if (cameraNode == null) FrameMeshes(ordered);
+            }
+
+            private void FrameMeshes(List<ThreeNode> nodes)
+            {
+                var bounds=new Bounds();bool found=false;
+                foreach(var node in nodes){
+                    var go=objects[node.id];
+                    if(go.transform.parent!=null)continue;
+                    foreach(var r in go.GetComponentsInChildren<Renderer>()){
+                        if(!r.enabled)continue;
+                        if(found)bounds.Encapsulate(r.bounds);else{bounds=r.bounds;found=true;}
+                    }
+                }
+                float radius=found?Mathf.Max(.01f,bounds.extents.magnitude):1f;
+                var camera=new GameObject("预览相机").AddComponent<Camera>();
+                camera.tag="MainCamera";camera.backgroundColor=background;camera.clearFlags=CameraClearFlags.SolidColor;
+                camera.transform.position=bounds.center+new Vector3(.8f,.6f,-1).normalized*radius*3.5f;
+                camera.transform.LookAt(bounds.center);camera.nearClipPlane=Mathf.Max(.001f,radius*.002f);camera.farClipPlane=Mathf.Max(100,radius*20);
+                NativePipeline.SetupCamera(camera);
+                camera.gameObject.AddComponent<AudioListener>();
+                Warn("未识别到源码相机，已按可见模型范围设置可编辑的预览相机。");
+            }
+
+            private static int Depth(Transform value)
+            {
+                int depth = 0;
+                while (value.parent != null) { value = value.parent; depth++; }
+                return depth;
+            }
+
+            private static bool IsCamera(ThreeNode node)
+            {
+                return node.kind == "perspectiveCamera" || node.kind == "orthographicCamera";
+            }
+
+            private void Warn(string message)
+            {
+                if (warnings.Add(message)) Debug.LogWarning("[Three to Unity] " + message);
+            }
+
+            private static string AssetPath(string path)
+            {
+                if (string.IsNullOrEmpty(path)) return null;
+                string clean = path.Replace('\\', '/');
+                if (clean.StartsWith("/") || clean.Contains(":")) return null;
+                var parts = clean.Split('/');
+                foreach (string part in parts)
+                    if (part == ".." || part == "." || part.Length == 0) return null;
+                return Package + "/ResourcesSource/" + clean;
+            }
+
+            private void AddModel(GameObject root, string asset)
+            {
+                string path = AssetPath(asset);
+                var prefab = path == null ? null : AssetDatabase.LoadAssetAtPath<GameObject>(path);
+                if (prefab)
+                {
+                    PrefabUtility.InstantiatePrefab(prefab, root.transform);
+                    return;
+                }
+                Warn("保留了模型节点“" + root.name + "”。Unity 未能把 " + asset +
+                     " 导入为 GameObject。请检查资源路径；GLB / glTF 需要兼容的 Unity 导入器。");
+            }
+
+            private void AddMesh(GameObject go, ThreeNode node)
+            {
+                if (node.geometry == null || string.IsNullOrEmpty(node.geometry.type))
+                {
+                    Warn("节点“" + go.name + "”没有可生成的几何体。");
+                    return;
+                }
+                var spec = node.material ?? new ThreeMaterial { color = "#ffffff", opacity = 1, roughness = 1 };
+                string meshKey = JsonUtility.ToJson(node.geometry) + "/" + spec.side + "/" + spec.wireframe;
+                Mesh mesh;
+                if (!meshes.TryGetValue(meshKey, out mesh))
+                {
+                    mesh = new Surface(node.geometry, Warn).Create(spec.side, spec.wireframe);
+                    if (!mesh) { Warn("未识别几何体 " + node.geometry.type + "。"); return; }
+                    mesh.name = node.geometry.type;
+                    AssetDatabase.CreateAsset(mesh, output + "/Mesh-" + (meshes.Count + 1) + ".asset");
+                    meshes.Add(meshKey, mesh);
+                }
+                var filter = go.AddComponent<MeshFilter>();
+                filter.sharedMesh = mesh;
+                string materialKey = JsonUtility.ToJson(spec);
+                Material material;
+                if (!materials.TryGetValue(materialKey, out material))
+                {
+                    material = MakeMaterial(spec);
+                    material.name = (spec.type ?? "Material") + "-" + (materials.Count + 1);
+                    AssetDatabase.CreateAsset(material, output + "/Material-" + (materials.Count + 1) + ".mat");
+                    materials.Add(materialKey, material);
+                }
+                go.AddComponent<MeshRenderer>().sharedMaterial = material;
+            }
+
+            private Material MakeMaterial(ThreeMaterial spec)
+            {
+                bool basic = spec.type == "basic" || spec.wireframe;
+                var pipeline = NativePipeline.Asset;
+                bool urp = NativePipeline.Universal, hdrp = NativePipeline.HighDefinition;
+                if (pipeline && !urp && !hdrp) Warn("当前使用自定义渲染管线，请在生成后检查材质着色器。");
+                string shaderName = hdrp ? "HDRP/" + (basic ? "Unlit" : "Lit") :
+                                          urp ? "Universal Render Pipeline/" + (basic ? "Unlit" : "Lit") :
+                                          (basic ? "Particles/Standard Unlit" : "Standard");
+                var shader = pipeline&&!urp&&!hdrp ? pipeline.defaultShader : Shader.Find(shaderName);
+                if (!shader) shader = pipeline ? pipeline.defaultShader : Shader.Find("Standard");
+                if (!shader) throw new InvalidDataException("找不到可用着色器：" + shaderName);
+                var mat = new Material(shader);
+                Color color = ParseColor(spec.color, Color.white);
+                color.a = spec.transparent ? Mathf.Clamp01(spec.opacity) : 1;
+                if (mat.HasProperty("_Color")) mat.SetColor("_Color", color);
+                if (mat.HasProperty("_BaseColor")) mat.SetColor("_BaseColor", color);
+                if (mat.HasProperty("_UnlitColor")) mat.SetColor("_UnlitColor", color);
+                Set(mat, "_Metallic", spec.metalness);
+                Set(mat, "_Smoothness", 1 - Mathf.Clamp01(spec.roughness));
+                Set(mat, "_Glossiness", 1 - Mathf.Clamp01(spec.roughness));
+                Set(mat, "_Cull", (float)CullMode.Back);
+                if (!string.IsNullOrEmpty(spec.texture))
+                {
+                    string path = AssetPath(spec.texture);
+                    var texture = path == null ? null : AssetDatabase.LoadAssetAtPath<Texture2D>(path);
+                    if (texture)
+                    {
+                        if (mat.HasProperty("_BaseMap")) mat.SetTexture("_BaseMap", texture);
+                        if (mat.HasProperty("_BaseColorMap")) mat.SetTexture("_BaseColorMap", texture);
+                        if (mat.HasProperty("_UnlitColorMap")) mat.SetTexture("_UnlitColorMap", texture);
+                        if (mat.HasProperty("_MainTex")) mat.SetTexture("_MainTex", texture);
+                    }
+                    else Warn("找不到贴图 " + spec.texture + "，已保留材质的基础颜色。");
+                }
+                if (spec.transparent)
+                {
+                    Set(mat, "_Mode", 2);
+                    Set(mat, "_Surface", 1);
+                    Set(mat, "_SurfaceType", 1);
+                    Set(mat, "_Blend", 0);
+                    Set(mat, "_SrcBlend", (float)(hdrp?BlendMode.One:BlendMode.SrcAlpha));
+                    Set(mat, "_DstBlend", (float)BlendMode.OneMinusSrcAlpha);
+                    Set(mat, "_SrcBlendAlpha", (float)BlendMode.One);
+                    Set(mat, "_DstBlendAlpha", (float)BlendMode.OneMinusSrcAlpha);
+                    Set(mat, "_AlphaSrcBlend", (float)BlendMode.One);
+                    Set(mat, "_AlphaDstBlend", (float)BlendMode.OneMinusSrcAlpha);
+                    Set(mat, "_ZWrite", 0);
+                    mat.SetOverrideTag("RenderType", "Transparent");
+                    mat.EnableKeyword(pipeline ? "_SURFACE_TYPE_TRANSPARENT" : "_ALPHABLEND_ON");
+                    mat.renderQueue = (int)RenderQueue.Transparent;
+                    mat.SetShaderPassEnabled("ShadowCaster", false);
+                }
+                if(hdrp){
+                    var api=pipeline.GetType().Assembly.GetType("UnityEngine.Rendering.HighDefinition.HDMaterial");
+                    api?.GetMethod("ValidateMaterial",new[]{typeof(Material)})?.Invoke(null,new object[]{mat});
+                }
+                if (spec.type == "normal" || spec.type == "physical" || spec.type == "phong" || spec.type == "lambert")
+                    Warn("材质 " + spec.type + " 使用 Unity 标准光照近似，特殊着色效果需手动适配。");
+                return mat;
+            }
+
+            private static void Set(Material material, string property, float value)
+            {
+                if (material.HasProperty(property)) material.SetFloat(property, value);
+            }
+
+            private void AddCamera(GameObject go, ThreeNode node, bool active)
+            {
+                ThreeCamera spec = node.camera ?? new ThreeCamera { fov = 50, near = 0.1f, far = 2000 };
+                bool ortho = node.kind == "orthographicCamera";
+                Vector3 offset = new Vector3((spec.left + spec.right) / 2, (spec.top + spec.bottom) / 2, 0);
+                if (ortho && offset != Vector3.zero)
+                {
+                    var opticalCenter = new GameObject("Optical Center");
+                    opticalCenter.transform.SetParent(go.transform, false);
+                    opticalCenter.transform.localPosition = offset;
+                    go = opticalCenter;
+                }
+                var camera = go.AddComponent<Camera>();
+                camera.orthographic = ortho;
+                camera.clearFlags = CameraClearFlags.SolidColor;
+                camera.backgroundColor = background;
+                camera.fieldOfView = spec.fov > 0 ? Mathf.Clamp(spec.fov, 1, 179) : 50;
+                camera.orthographicSize = Mathf.Max(0.001f, Mathf.Abs(spec.top - spec.bottom) / 2);
+                camera.nearClipPlane = Mathf.Max(ortho ? 0 : 0.001f, spec.near);
+                camera.farClipPlane = spec.far > camera.nearClipPlane ? spec.far : 2000;
+                camera.enabled = active;
+                NativePipeline.SetupCamera(camera);
+                if (active) go.tag = "MainCamera";
+                if (ortho) Warn("正交相机使用原始上下边界，水平可见范围随 Unity Game 视图的宽高比变化。");
+            }
+
+            private void AddLight(GameObject go, ThreeNode node)
+            {
+                var spec = node.light ?? new ThreeLight { intensity = 1 };
+                Color color = ParseColor(spec.color, Color.white);
+                if (node.kind == "ambientLight")
+                {
+                    if (go.activeInHierarchy) ambient += color * spec.intensity;
+                    return;
+                }
+                Light light = go.AddComponent<Light>();
+                light.type = node.kind == "pointLight" ? LightType.Point :
+                             node.kind == "spotLight" ? LightType.Spot : LightType.Directional;
+                light.color = color;
+                light.intensity = Mathf.Max(0, spec.intensity);
+                if (light.type != LightType.Directional)
+                {
+                    light.range = spec.distance > 0 ? spec.distance : 1000;
+                    if (spec.distance <= 0) Warn("Three.js 中未限定距离的局部灯光使用 1000 单位范围。");
+                }
+                if (light.type == LightType.Spot) light.spotAngle = Mathf.Clamp(2 * spec.angle * Mathf.Rad2Deg, 1, 179);
+                NativePipeline.SetupLight(light);
+            }
+
+            private void Aim(GameObject go, ThreeNode node)
+            {
+                if (node.lookAt == null || node.lookAt.Length < 3) return;
+                Vector3 direction = Reflect(Vector(node.lookAt, Vector3.zero)) - go.transform.position;
+                if (direction.sqrMagnitude < 1e-12f) return;
+                // Camera and targeted lights face source -Z, ordinary Three objects face +Z.
+                if (!IsCamera(node) && node.kind != "directionalLight" && node.kind != "spotLight") direction = -direction;
+                Vector3 forward = direction.normalized;
+                Vector3 up = Mathf.Abs(Vector3.Dot(forward, Vector3.up)) > 0.99999f ? Vector3.forward : Vector3.up;
+                go.transform.rotation = Quaternion.LookRotation(forward, up);
+            }
+        }
+
+        private static Vector3 Vector(float[] values, Vector3 fallback)
+        {
+            return values != null && values.Length >= 3 ? new Vector3(values[0], values[1], values[2]) : fallback;
+        }
+
+        private static Vector3 Reflect(Vector3 value) { return new Vector3(value.x, value.y, -value.z); }
+
+        private static Color ParseColor(string text, Color fallback)
+        {
+            Color value;
+            return !string.IsNullOrEmpty(text) && ColorUtility.TryParseHtmlString(text, out value) ? value : fallback;
+        }
+
+        private sealed class Surface
+        {
+            private const float Tau = 2 * Mathf.PI;
+            private readonly ThreeGeometry spec;
+            private readonly Action<string> warn;
+            private readonly List<Vector3> positions = new List<Vector3>();
+            private readonly List<Vector3> normals = new List<Vector3>();
+            private readonly List<Vector2> uvs = new List<Vector2>();
+            private readonly List<int> indices = new List<int>();
+
+            private struct Sample
+            {
+                internal Vector3 point, normal;
+                internal Vector2 uv;
+                internal Sample(Vector3 p, Vector3 n, float u, float v)
+                {
+                    point = p; normal = n; uv = new Vector2(u, v);
+                }
+            }
+
+            internal Surface(ThreeGeometry spec, Action<string> warn)
+            {
+                this.spec = spec;
+                this.warn = warn;
+            }
+
+            private float Arg(int index, float fallback)
+            {
+                return spec.args != null && index < spec.args.Length ? spec.args[index] : fallback;
+            }
+
+            private int Segments(int index, int fallback, int minimum)
+            {
+                int n = Mathf.FloorToInt(Arg(index, fallback));
+                if (n > 128) warn("几何体 " + spec.type + " 的单轴分段已限制为 128。");
+                return Mathf.Clamp(n, minimum, 128);
+            }
+
+            internal Mesh Create(int side, bool wireframe)
+            {
+                switch (spec.type)
+                {
+                    case "plane":
+                        Face(Vector3.zero, Vector3.right * Arg(0, 1), Vector3.up * Arg(1, 1),
+                             Vector3.forward, Segments(2, 1, 1), Segments(3, 1, 1));
+                        break;
+                    case "box": Box(); break;
+                    case "sphere": Sphere(); break;
+                    case "cylinder": Cylinder(false); break;
+                    case "cone": Cylinder(true); break;
+                    case "torus": Torus(); break;
+                    default: return null;
+                }
+                if (side == 1)
+                {
+                    for (int i = 0; i < normals.Count; i++) normals[i] = -normals[i];
+                    for (int i = 0; i < indices.Count; i += 3)
+                    {
+                        int tmp = indices[i + 1]; indices[i + 1] = indices[i + 2]; indices[i + 2] = tmp;
+                    }
+                }
+                if (side == 2 && !wireframe)
+                {
+                    int count = positions.Count;
+                    int front = indices.Count;
+                    for (int i = 0; i < count; i++)
+                    {
+                        positions.Add(positions[i]); normals.Add(-normals[i]); uvs.Add(uvs[i]);
+                    }
+                    for (int i = 0; i < front; i += 3)
+                    {
+                        indices.Add(count + indices[i]); indices.Add(count + indices[i + 2]); indices.Add(count + indices[i + 1]);
+                    }
+                }
+                var mesh = new Mesh();
+                if (positions.Count > 65535) mesh.indexFormat = IndexFormat.UInt32;
+                mesh.SetVertices(positions);
+                mesh.SetNormals(normals);
+                mesh.SetUVs(0, uvs);
+                if (wireframe)
+                {
+                    var edges = new HashSet<ulong>();
+                    var lines = new List<int>();
+                    for (int i = 0; i < indices.Count; i += 3)
+                    {
+                        Edge(edges, lines, indices[i], indices[i + 1]);
+                        Edge(edges, lines, indices[i + 1], indices[i + 2]);
+                        Edge(edges, lines, indices[i + 2], indices[i]);
+                    }
+                    mesh.SetIndices(lines.ToArray(), MeshTopology.Lines, 0);
+                }
+                else
+                {
+                    mesh.SetTriangles(indices, 0);
+                    mesh.RecalculateTangents();
+                }
+                mesh.RecalculateBounds();
+                return mesh;
+            }
+
+            private static void Edge(HashSet<ulong> keys, List<int> lines, int a, int b)
+            {
+                ulong key = ((ulong)(uint)Math.Min(a, b) << 32) | (uint)Math.Max(a, b);
+                if (keys.Add(key)) { lines.Add(a); lines.Add(b); }
+            }
+
+            private void Grid(int width, int height, Func<float, float, Sample> sample)
+            {
+                int first = positions.Count;
+                for (int y = 0; y <= height; y++)
+                {
+                    for (int x = 0; x <= width; x++)
+                    {
+                        Sample s = sample((float)x / width, (float)y / height);
+                        positions.Add(Reflect(s.point)); normals.Add(Reflect(s.normal)); uvs.Add(s.uv);
+                    }
+                }
+                for (int y = 0; y < height; y++)
+                {
+                    for (int x = 0; x < width; x++)
+                    {
+                        int a = first + y * (width + 1) + x;
+                        int b = a + 1, c = a + width + 1, d = c + 1;
+                        Triangle(a, b, d);
+                        Triangle(a, d, c);
+                    }
+                }
+            }
+
+            private void Triangle(int a, int b, int c)
+            {
+                Vector3 cross = Vector3.Cross(positions[b] - positions[a], positions[c] - positions[a]);
+                if (cross.sqrMagnitude == 0) return;
+                bool outward = Vector3.Dot(cross, normals[a] + normals[b] + normals[c]) >= 0;
+                indices.Add(a);
+                indices.Add(outward ? b : c);
+                indices.Add(outward ? c : b);
+            }
+
+            private void Face(Vector3 center, Vector3 across, Vector3 up, Vector3 normal, int w, int h)
+            {
+                Grid(w, h, delegate(float u, float v)
+                {
+                    return new Sample(center + across * (u - 0.5f) + up * (v - 0.5f), normal, u, v);
+                });
+            }
+
+            private void Box()
+            {
+                Vector3 x = Vector3.right * Arg(0, 1), y = Vector3.up * Arg(1, 1), z = Vector3.forward * Arg(2, 1);
+                int sx = Segments(3, 1, 1), sy = Segments(4, 1, 1), sz = Segments(5, 1, 1);
+                Face( x / 2, -z,  y, Vector3.right,   sz, sy);
+                Face(-x / 2,  z,  y, Vector3.left,    sz, sy);
+                Face( y / 2,  x, -z, Vector3.up,      sx, sz);
+                Face(-y / 2,  x,  z, Vector3.down,    sx, sz);
+                Face( z / 2,  x,  y, Vector3.forward, sx, sy);
+                Face(-z / 2, -x,  y, Vector3.back,    sx, sy);
+            }
+
+            private void Sphere()
+            {
+                float radius = Arg(0, 1), phiStart = Arg(3, 0), phiLength = Arg(4, Tau);
+                float thetaStart = Arg(5, 0), thetaLength = Arg(6, Mathf.PI);
+                int width = Segments(1, 32, 3), height = Segments(2, 16, 2);
+                Grid(width, height, delegate(float u, float v)
+                {
+                    float phi = phiStart + phiLength * u;
+                    float theta = thetaStart + thetaLength * (1 - v);
+                    float sin = Mathf.Sin(theta);
+                    if (Mathf.Abs(sin) < 1e-7f) sin = 0;
+                    var normal = new Vector3(-Mathf.Cos(phi) * sin, Mathf.Cos(theta), Mathf.Sin(phi) * sin);
+                    float offset = sin == 0 ? (normal.y > 0 ? 0.5f : -0.5f) / width : 0;
+                    return new Sample(normal * radius, normal, u + offset, v);
+                });
+            }
+
+            private void Cylinder(bool cone)
+            {
+                int shift = cone ? -1 : 0;
+                float top = cone ? 0 : Arg(0, 1), bottom = Arg(1 + shift, 1);
+                float height = Arg(2 + shift, 1), half = height / 2;
+                int radial = Segments(3 + shift, 32, 3), vertical = Segments(4 + shift, 1, 1);
+                bool open = Arg(5 + shift, 0) != 0;
+                float start = Arg(6 + shift, 0), length = Arg(7 + shift, Tau);
+                float slope = height == 0 ? 0 : (bottom - top) / height;
+                Grid(radial, vertical, delegate(float u, float v)
+                {
+                    float angle = start + length * u, sin = Mathf.Sin(angle), cos = Mathf.Cos(angle);
+                    float radius = Mathf.Lerp(bottom, top, v);
+                    return new Sample(new Vector3(radius * sin, height * v - half, radius * cos),
+                                      new Vector3(sin, slope, cos).normalized, u, v);
+                });
+                if (!open && top > 0) Cap(top, half, 1, start, length, radial);
+                if (!open && bottom > 0) Cap(bottom, -half, -1, start, length, radial);
+            }
+
+            private void Cap(float radius, float height, int sign, float start, float length, int radial)
+            {
+                Grid(radial, 1, delegate(float u, float v)
+                {
+                    float angle = start + length * u;
+                    float x = Mathf.Sin(angle) * v, z = Mathf.Cos(angle) * v;
+                    return new Sample(new Vector3(radius * x, height, radius * z), Vector3.up * sign,
+                                      0.5f + z * 0.5f, 0.5f + x * sign * 0.5f);
+                });
+            }
+
+            private void Torus()
+            {
+                float radius = Arg(0, 1), tube = Arg(1, 0.4f), arc = Arg(4, Tau);
+                float thetaStart = Arg(5, 0), thetaLength = Arg(6, Tau);
+                Grid(Segments(3, 48, 3), Segments(2, 12, 3), delegate(float u, float v)
+                {
+                    float phi = u * arc, theta = thetaStart + v * thetaLength;
+                    var centerDir = new Vector3(Mathf.Cos(phi), Mathf.Sin(phi), 0);
+                    var normal = centerDir * Mathf.Cos(theta) + Vector3.forward * Mathf.Sin(theta);
+                    return new Sample(centerDir * radius + normal * tube, normal, u, v);
+                });
+            }
+        }
+    }
+}

@@ -1,0 +1,32 @@
+using UnityEngine;
+
+namespace __NAMESPACE__
+{
+    public sealed class ThreeSpin : MonoBehaviour
+    {
+        public Vector3 sourceEuler;
+        public Vector3 radiansPerSecond;
+        private Vector3 angles;
+        private Quaternion initialOffset;
+
+        public static Quaternion FromThreeEuler(Vector3 radians)
+        {
+            // Three.js composes XYZ in this order. Reflecting Z reverses the X and Y angles.
+            return Quaternion.AngleAxis(-radians.x * Mathf.Rad2Deg, Vector3.right)
+                 * Quaternion.AngleAxis(-radians.y * Mathf.Rad2Deg, Vector3.up)
+                 * Quaternion.AngleAxis( radians.z * Mathf.Rad2Deg, Vector3.forward);
+        }
+
+        private void Awake()
+        {
+            angles = sourceEuler;
+            initialOffset = transform.localRotation * Quaternion.Inverse(FromThreeEuler(angles));
+        }
+
+        private void Update()
+        {
+            angles += radiansPerSecond * Time.deltaTime;
+            transform.localRotation = initialOffset * FromThreeEuler(angles);
+        }
+    }
+}
