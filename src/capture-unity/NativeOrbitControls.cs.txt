@@ -51,6 +51,7 @@ namespace __NAMESPACE__
         [Tooltip("垂直轨道角，以度为单位。")] public float minPolarAngle, maxPolarAngle=180;
         [Tooltip("水平轨道角，以度为单位。")] public float minAzimuthAngle=-180,maxAzimuthAngle=180;
         [HideInInspector] public float orthoHalf;
+        public float homeHalf;
         [Tooltip("左、中、右键对应的操作。0 旋转，1 缩放，2 平移。")] public int[] mouse={0,1,2};
         public int[] touch={0,2};
         public string[] keys={"ArrowLeft","ArrowUp","ArrowRight","ArrowDown"};
@@ -130,6 +131,7 @@ namespace __NAMESPACE__
             ClearInertia();tap=false;
             if(navigation)navigation.StopWalking();
             if(settings.restoreCenter&&!navigation)settings.target=settings.homeTarget;
+            if(settings.homeHalf>0&&view&&view.orthographic)view.orthographicSize=settings.homeHalf;
             transform.position=settings.homePosition+(navigation?settings.target-homeTarget:Vector3.zero);
             transform.LookAt(settings.target,settings.up);
         }
