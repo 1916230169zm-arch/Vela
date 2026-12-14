@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gull Point Harbor</title>
+  <style>body { margin: 0 } canvas { display: block }</style>
+</head>
+<body>
+<script type="module">
+// SPDX-License-Identifier: MIT
+import * as THREE from 'three';
+
+const scene = new THREE.Scene();
+scene.name = 'Gull Point Harbor';
+scene.background = new THREE.Color(0xfff9ed);
+const camera = new THREE.PerspectiveCamera(17, 16 / 9, 0.1, 100);
+camera.position.set(0, 11.2, 29.4);
+camera.lookAt(0, 1.11, 0);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+document.body.appendChild(renderer.domElement);
+
+const navy = 0x203e58, red = 0xff5936, ivory = 0xfff6da, gold = 0xffb238;
+const wood = 0xd98954, foam = 0xd1fff3, teal = 0x148e89;
+const tau = Math.PI * 2;
+const materials = new Map();
+function place(parent, object, name, x, y, z) {
+  object.name = name;
+  object.position.set(x, y, z);
+  parent.add(object);
+  return object;
+}
+function group(parent, name, x = 0, y = 0, z = 0) {
+  return place(parent, new THREE.Group(), name, x, y, z);
+}
+function mesh(parent, name, color, geometry, x, y, z) {
+  if (!materials.has(color)) {
+    const paint = new THREE.MeshBasicMaterial({ color, vertexColors: true, side: THREE.DoubleSide });
+    paint.name = name + ' paint';
+    materials.set(color, paint);
+  }
+  return place(parent, new THREE.Mesh(geometry, materials.get(color)), name, x, y, z);
+}
+function drum(parent, name, color, x, y, z, bottom, top, height, sides = 20) {
+  return mesh(parent, name, color, new THREE.CylinderGeometry(top, bottom, height, sides), x, y, z);
+}
+function box(parent, name, color, x, y, z, w, h, d) {
+  return mesh(parent, name, color, new THREE.BoxGeometry(w, h, d), x, y, z);
+}
+function stone(parent, name, color, x, y, z, w, h, d) {
+  const rock = mesh(parent, name, color, new THREE.DodecahedronGeometry(1), x, y, z);
+  rock.scale.set(w, h, d);
+  rock.rotation.y = x + z;
+  return rock;
+}
+function oval(parent, name, color, x, y, z, w, d) {
+  const disk = drum(parent, name, color, x, y, z, 1, 1, 0.012, 36);
+  disk.scale.set(w, 1, d);
+  return disk;
+}
+function cloth(parent, name, color, points) {
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(points.flat(), 3));
+  return mesh(parent, name, color, geometry, 0, 0, 0);
+}
+
+// Enamel plinth and shallow water.
+const bay = group(scene, 'Bay');
+oval(bay, 'Soft shadow', 0xf2eada, 0.22, -0.77, -0.15, 6.27, 6.28);
+oval(bay, 'Contact shadow', 0xe1dacf, 0.14, -0.75, -0.1, 6, 6);
+drum(bay, 'Keel', navy, 0, -0.63, 0, 5.69, 5.92, 0.22, 72);
+drum(bay, 'Brass trim', gold, 0, -0.48, 0, 5.92, 5.92, 0.08, 72);
+drum(bay, 'Deep water', 0x127299, 0, -0.28, 0, 5.92, 6, 0.32, 72);
+drum(bay, 'Sea', 0x21c2c7, 0, -0.06, 0, 6, 6, 0.12, 72);
+oval(bay, 'Shallows', 0x57dace, -1.2, 0.01, -0.75, 4.1, 3.32);
+oval(bay, 'Breakers', foam, -1.24, 0.03, -0.7, 3.62, 2.66);
+oval(bay, 'Reef', teal, -1.24, 0.05, -0.7, 3.46, 2.5);
+
+const island = group(scene, 'Island', -1.24, 0, -0.7);
+drum(island, 'Cliff', 0x536b79, 0, 0.5, 0, 3.23, 2.58, 0.98, 14).scale.z = 0.7;
+drum(island, 'Sandstone', 0xe4ba77, 0, 1, 0, 2.64, 2.52, 0.16, 14).scale.z = 0.71;
+drum(island, 'Meadow', 0xacca65, 0, 1.1, 0, 2.56, 2.49, 0.12, 14).scale.z = 0.71;
+const granite = [0x758b99, 0x4a6175, 0x9aa9ab, 0x63788a];
+for (let i = 0; i < 23; i++) {
+  const a = i * tau / 23;
+  const x = 2.78 * Math.sin(a), z = 1.94 * Math.cos(a);
+  const s = 0.65 + 0.18 * Math.sin(i * 11);
+  stone(island, 'Granite ' + i, granite[i % 4], x, 0.32, z, s, s * 1.15, 0.55);
+  if (i % 3 === 1) {
+    oval(island, 'Surf ' + i, foam, x * 1.22, 0.07, z * 1.26, 0.68, 0.5);
+    stone(island, 'Skerry ' + i, granite[i % 3], x * 1.22, 0.08, z * 1.26, 0.53, 0.43, 0.39);
+  }
+}
+function pine(x, z, size) {
+  const tree = group(island, 'Pine', x, 1.16, z);
+  tree.scale.setScalar(size);
+  oval(tree, 'Shade', 0x759c51, 0.14, 0.015, -0.05, 0.5, 0.34);
+  drum(tree, 'Trunk', 0x84422e, 0, 0.26, 0, 0.09, 0.07, 0.5, 7);
+  [0x116058, 0x158269, 0x37a66c].forEach((color, i) => {
+    drum(tree, 'Boughs ' + i, color, 0, 0.74 + i * 0.38, 0, 0.52 - i * 0.08, 0, 1, 8);
+  });
+}
+pine(-2, -0.52, 0.83);
+pine(-1.48, -0.88, 1.21);
+pine(-2.16, 0.35, 0.53);
+pine(1.13, -0.92, 1.05);
+pine(1.83, -0.41, 0.7);
+pine(1.95, 0.32, 0.43);
+
+const house = group(island, 'Keeper cottage', -1.28, 1.16, 0.56);
+house.rotation.y = 0.55;
+oval(house, 'Shade', 0x819f51, 0.1, 0.012, 0, 0.86, 0.62);
+box(house, 'Walls', ivory, 0, 0.34, 0, 1.1, 0.68, 0.82);
+box(house, 'Attic', ivory, 0, 0.65, 0, 1.09, 0.57, 0.57).rotation.x = Math.PI / 4;
+for (const side of [-1, 1]) {
+  box(house, 'Roof', red, 0, 0.85, 0.26 * side, 1.32, 0.11, 0.76).rotation.x = side * Math.PI / 4;
+  box(house, 'Shutter', navy, side * 0.33, 0.37, 0.42, 0.21, 0.25, 0.035);
+  box(house, 'Window', gold, side * 0.33, 0.37, 0.445, 0.14, 0.18, 0.03);
+}
+box(house, 'Door', teal, 0, 0.27, 0.42, 0.25, 0.54, 0.04);
+box(house, 'Chimney', navy, -0.34, 1.04, -0.12, 0.16, 0.48, 0.17);
+
+const tower = group(island, 'Lighthouse', 0.17, 1.16, 0.05);
+tower.rotation.y = -0.36;
+oval(tower, 'Shade', 0x729450, 0.21, 0.022, 0, 0.99, 0.76);
+drum(tower, 'Foundation', navy, 0, 0.1, 0, 0.77, 0.72, 0.2);
+for (let i = 0; i < 5; i++) {
+  const r = 0.67 - i * 0.055;
+  drum(tower, 'Course ' + (i + 1), i % 2 ? red : ivory, 0, 0.43 + i * 0.5, 0, r, r - 0.055, 0.5);
+}
+box(tower, 'Door frame', navy, 0, 0.52, 0.62, 0.37, 0.69, 0.12);
+box(tower, 'Oak door', wood, 0, 0.48, 0.69, 0.28, 0.6, 0.04);
+stone(tower, 'Knob', gold, 0.08, 0.5, 0.724, 0.04, 0.04, 0.04);
+for (const i of [0, 1]) {
+  const window = group(tower, 'Porthole', 0, 1.43 + i, 0);
+  window.rotation.y = 0.88 - 0.82 * i;
+  drum(window, 'Frame', navy, 0, 0, 0.53 - 0.11 * i, 0.149, 0.149, 0.08).rotation.x = Math.PI / 2;
+  drum(window, 'Glass', gold, 0, 0, 0.575 - 0.11 * i, 0.095, 0.095, 0.02).rotation.x = Math.PI / 2;
+}
+const lantern = group(tower, 'Lantern', 0, 2.68, 0);
+drum(lantern, 'Gallery', navy, 0, 0.08, 0, 0.47, 0.72, 0.18);
+drum(lantern, 'Deck', navy, 0, 0.19, 0, 0.72, 0.72, 0.075);
+drum(lantern, 'Beacon', 0xffd14f, 0, 0.55, 0, 0.4, 0.4, 0.65, 10);
+for (let i = 0; i < 10; i++) {
+  const a = tau * i / 10;
+  drum(lantern, 'Mullion ' + i, navy, 0.4 * Math.sin(a), 0.55, 0.4 * Math.cos(a), 0.027, 0.027, 0.66, 6);
+  drum(lantern, 'Post ' + i, navy, 0.68 * Math.sin(a), 0.37, 0.68 * Math.cos(a), 0.019, 0.019, 0.32, 6);
+}
+mesh(lantern, 'Railing', navy, new THREE.TorusGeometry(0.68, 0.025, 6, 30), 0, 0.53, 0).rotation.x = Math.PI / 2;
+drum(lantern, 'Eaves', navy, 0, 0.88, 0, 0.58, 0.58, 0.09);
+drum(lantern, 'Cap', red, 0, 1.09, 0, 0.61, 0.115, 0.35, 12);
+drum(lantern, 'Finial', navy, 0, 1.38, 0, 0.045, 0.035, 0.29);
+stone(lantern, 'Crown', gold, 0, 1.53, 0, 0.09, 0.09, 0.09);
+
+const dock = group(island, 'Jetty', 0.53, 0, 1.34);
+dock.rotation.y = 0.35;
+for (let i = 0; i < 14; i++) {
+  const y = Math.max(0.34, 1.23 - Math.max(0, i - 3) * 0.145);
+  box(dock, 'Plank ' + i, i % 2 ? wood : 0xf3b372, 0, y, i * 0.21, 0.9, 0.13, 0.198);
+}
+for (const x of [-0.41, 0.41]) {
+  for (const z of [2.04, 2.62]) {
+    drum(dock, 'Bollard', 0x7d483c, x, 0.34, z, 0.075, 0.075, 0.68, 8);
+    drum(dock, 'Rope', ivory, x, 0.56, z, 0.087, 0.087, 0.075, 8);
+  }
+}
+
+const boat = group(scene, 'Sailboat', 2.92, 0, 1.76);
+boat.rotation.y = 0.42;
+oval(boat, 'Wake', foam, -0.15, 0.04, 0, 1.71, 0.73);
+oval(boat, 'Shadow', teal, 0, 0.06, 0, 1.45, 0.59);
+drum(boat, 'Hull', navy, 0, 0.23, 0, 0.78, 1, 0.39, 10).scale.set(1.46, 1, 0.55);
+drum(boat, 'Gunwale', 0xff6b34, 0, 0.445, 0, 1, 1, 0.09, 10).scale.set(1.49, 1, 0.57);
+oval(boat, 'Teak deck', 0xffca81, 0, 0.492, 0, 1.31, 0.48);
+drum(boat, 'Mast', navy, 0, 1.94, 0, 0.046, 0.032, 2.94, 8);
+box(boat, 'Boom', wood, -0.57, 0.75, 0, 1.32, 0.065, 0.06);
+cloth(boat, 'Pennant', red, [[0,3.42,0], [-0.71,3.32,0], [0,3.08,0]]);
+const foot = [-1.24,0.79,0], clew = [-0.08,0.79,0], head = [-0.08,3.02,0];
+const fold = [-0.48,1.54,0.24];
+cloth(boat, 'Mainsail', 0xfffbe8, [foot,clew,fold, clew,head,fold, head,foot,fold]);
+cloth(boat, 'Jib', 0xffbd39, [[0.09,0.86,0],[1.28,0.67,0],[0.09,2.82,0]]);
+cloth(boat, 'Jib stripe', red, [[0.09,1.13,0.01],[1.085,1.02,0.01],[0.09,1.42,0.01],
+  [0.09,1.42,0.01],[1.085,1.02,0.01],[0.91,1.34,0.01]]);
+
+const ripples = group(bay, 'Whitecaps');
+for (let i = 0; i < 57; i++) {
+  const a = 2.4 * i, r = 3 + (i * 0.713) % 2.57;
+  const x = r * Math.cos(a), z = r * Math.sin(a);
+  if ((x + 1.2) ** 2 + (z + 0.7) ** 2 < 12) continue;
+  stone(ripples, 'Ripple ' + i, i % 3 ? foam : 0x78e4d5, x, 0.034, z, 0.13 + i % 5 * 0.062, 0.036, 0.071);
+}
+for (const [x,y,z,s] of [[1.58,4.39,-1.2,0.68],[2.63,4.72,-1.6,0.42],[-3.47,3.85,0,0.42]]) {
+  const bird = group(scene, 'Gull', x, y, z);
+  bird.scale.setScalar(s);
+  for (const side of [1,-1]) {
+    cloth(bird, 'Wing', navy, [[0,0,0],[0.44*side,0.28,0],[0.29*side,0.04,0],
+      [0.29*side,0.04,0],[0.44*side,0.28,0],[0.85*side,0.16,0]]);
+  }
+}
+
+// Bake one daylight tint per facet while keeping each paint editable.
+scene.updateMatrixWorld(true);
+const sun = new THREE.Vector3(-0.68, 0.86, 0.43).normalize();
+scene.traverse(object => {
+  if (!object.isMesh) return;
+  const g = object.geometry.index ? object.geometry.toNonIndexed() : object.geometry;
+  g.computeVertexNormals();
+  const normal = new THREE.Vector3();
+  const transform = new THREE.Matrix3().getNormalMatrix(object.matrixWorld);
+  const colors = [];
+  for (let i = 0; i < g.attributes.normal.count; i += 3) {
+    normal.fromBufferAttribute(g.attributes.normal, i).applyNormalMatrix(transform);
+    const light = THREE.MathUtils.clamp(normal.dot(sun) + 0.23, 0, 1);
+    const tint = [0.46 + 0.54 * light, 0.57 + 0.43 * light, 0.72 + 0.28 * light];
+    colors.push(...tint, ...tint, ...tint);
+  }
+  g.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  object.geometry = g;
+});
+function render() {
+  camera.aspect = innerWidth / innerHeight;
+  camera.fov = THREE.MathUtils.radToDeg(2 * Math.atan(Math.max(0.156, 0.22 / camera.aspect)));
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  renderer.render(scene, camera);
+}
+addEventListener('resize', render);
+render();
+</script>
+</body>
+</html>
