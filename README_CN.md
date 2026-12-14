@@ -1,14 +1,29 @@
-# Vela
+# Vela 帆里朵 · Three.js 转 Unity
 
-[English](README.md) · 简体中文 · [日本語](README_JA.md) · [下载 Windows x64 版](../../releases/latest) · [使用指南](docs/usage_CN.md) · [从源码构建](docs/build_CN.md)
+[English](README.md) · 简体中文 · [日本語](README_JA.md)
 
-Vela 把本地 Three.js 项目转换成可编辑的 Unity 场景。打开生成的 `.unity` 文件，就能在 Hierarchy 中选中物体，调整网格、材质和位置。Vela 还能还原部分相机控制、动画、界面元素和场景切换操作。
+把 Three.js 项目拖进 Vela，在 Unity 里打开生成的 `.unity` 场景，即可单独编辑网格、材质和相机。**场景运行时无需浏览器。**
+
+[**下载 Windows x64 版**](../../releases/latest)　·　[**看 26 秒演示**](../../raw/main/images/aoba-demo.mp4)　·　[**下载示例 ZIP**](../../raw/main/examples/Gull-Point-Harbor.zip)
+
+[![《青葉》相同视角对比，左侧为 Three.js 原版，右侧为导入的 Unity 原生场景。](images/aoba-comparison.png)](../../raw/main/images/aoba-demo.mp4)
+
+**从 HTML 到 Unity 的《青葉》街角**。预览版导入了 124 个网格和 126 个材质，生成了 24 个 Unity 着色器。可查看 1920 × 1080 的 [Three.js 原图](images/aoba-three.png)和 [Unity 原图](images/aoba-unity.png)。视频用相同的相机路径展示两个场景，转换过程和运镜均经过剪辑。
+
+演示采用 Unity 2022.3.55f1c1 内置渲染管线。Unity 中的咖啡店偏暗，部分光照烘焙到了顶点色，采样动画可能停顿或跳帧。演示展示了 Vela 0.7.4 中的改动。可下载的[开源示例](examples/harbor)是另一个体积较小的港湾场景。
+
+<details>
+<summary>查看软件界面和支持的项目类型</summary>
 
 ![Vela 简体中文转换界面](images/vela-zh.png)
 
+可选 Built-in、URP 或 HDRP 新建工程，也可导入已有工程。支持还原部分相机操作、动画、界面及场景跳转。自定义着色器和复杂 JavaScript 逻辑可能需要手动调整。[使用指南](docs/usage_CN.md) · [从源码构建](docs/build_CN.md)
+
+</details>
+
 ## 第一次转换
 
-Vela 0.7.3 适用于 Windows x64，需要 .NET Framework 4.8，以及本机已安装并激活的 Unity 编辑器 2022.2 或更高版本。采集运行中的网页还需要 Microsoft Edge 或 Google Chrome。
+Vela 0.7.4 适用于 Windows x64，需要 .NET Framework 4.8，以及本机已安装并激活的 Unity 编辑器 2022.2 或更高版本。采集运行中的网页还需要 Microsoft Edge 或 Google Chrome。
 
 **只转换来源可信的项目和依赖。** Vela 会在采集时运行网页代码，并向目标工程写入脚本。导入已有工程前，请先保存当前工作并备份工程。
 

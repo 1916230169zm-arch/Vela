@@ -1,10 +1,25 @@
-# Vela
+# Vela — Three.js から Unity への変換ツール
 
-[English](README.md) · [简体中文](README_CN.md) · 日本語 · [Windows x64 版をダウンロード](../../releases/latest) · [使い方（英語）](docs/usage.md) · [ビルド手順（英語）](docs/build.md)
+[English](README.md) · [简体中文](README_CN.md) · 日本語
 
-Vela はローカルの Three.js プロジェクトを Unity で編集できるシーンに変換します。生成された `.unity` ファイルを開くと、ヒエラルキーでオブジェクトを選んで、メッシュやマテリアル、位置などを変更できます。カメラ操作、アニメーション、画面上のボタンやシーン遷移にも一部対応しています。
+Three.js のプロジェクトを Vela にドロップし、生成された `.unity` ファイルを Unity エディターで開きます。メッシュ、マテリアル、カメラを個別に編集できます。**シーンの実行にブラウザーは不要です。**
+
+[**Windows x64 版をダウンロード**](../../releases/latest)　·　[**26 秒のデモを見る**](../../raw/main/images/aoba-demo.mp4)　·　[**サンプル ZIP**](../../raw/main/examples/Gull-Point-Harbor.zip)
+
+[![青葉の街角を同じ視点で比較。左が Three.js、右が Unity のネイティブシーンです。](images/aoba-comparison.png)](../../raw/main/images/aoba-demo.mp4)
+
+**青葉の街角を HTML から Unity へ。** プレビュー版でメッシュ 124 個とマテリアル 126 個を取り込み、Unity シェーダー 24 個を生成しました。[Three.js の画像](images/aoba-three.png)と [Unity の画像](images/aoba-unity.png)を 1920 × 1080 で比較できます。動画は両方のシーンで同じカメラ経路をたどります。変換とカメラ移動の再生速度を調整しています。
+
+Unity 2022.3.55f1c1 のビルトインレンダーパイプラインを使用しました。Unity ではカフェがやや暗く、光の一部は頂点カラーに焼き込まれています。記録したアニメーションに停止や継ぎ目が生じる場合があります。デモには Vela 0.7.4 の変更が含まれます。ダウンロード用の[サンプル](examples/harbor)には、別の小さな港のシーンとソースコードを収録しています。
+
+<details>
+<summary>アプリの画面と対応機能を見る</summary>
 
 ![Vela の日本語画面](images/vela-ja.png)
+
+Built-in、URP、HDRP で新規作成するか、既存のプロジェクトに取り込めます。カメラ操作、アニメーション、UI、シーン遷移の一部に対応しています。独自のシェーダーや複雑な JavaScript は手作業での調整が必要な場合があります。[使い方（英語）](docs/usage.md) · [ビルド手順（英語）](docs/build.md)
+
+</details>
 
 ## 日本語に切り替える
 
@@ -14,7 +29,7 @@ Vela はローカルの Three.js プロジェクトを Unity で編集できる�
 
 ## はじめての変換
 
-Vela 0.7.3 を使用するには、Windows x64、.NET Framework 4.8、ライセンス認証済みの Unity エディター 2022.2 以降が必要です。変換時のシーン取得には Microsoft Edge または Google Chrome を使用します。
+Vela 0.7.4 を使用するには、Windows x64、.NET Framework 4.8、ライセンス認証済みの Unity エディター 2022.2 以降が必要です。変換時のシーン取得には Microsoft Edge または Google Chrome を使用します。
 
 **信頼できるプロジェクトと依存関係だけを使用してください。** 変換中に Web コードが実行され、保存先のプロジェクトにスクリプトが追加されます。既存のプロジェクトを使う場合は、作業を保存してからバックアップを取ってください。
 

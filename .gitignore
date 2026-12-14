@@ -11,6 +11,7 @@
 *.log
 *.tmp
 *.zip
+!/examples/Gull-Point-Harbor.zip
 *.tgz
 *.tar.gz
 /bin/
