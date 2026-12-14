@@ -323,12 +323,18 @@ function removeSampledAtmosphere(shader,original,writer) {
 // once per vertex. No screen image or project-specific attribute is involved.
 function bakeMeshVertices(original,obj,writer,entry) {
   const {renderer,scene,camera}=writer.options.context||{},T=writer.T,g=obj?.geometry,at=g?.attributes;
-  if(!obj?.isMesh||obj.isSkinnedMesh||obj.isInstancedMesh||Array.isArray(obj.material)||!original.isShaderMaterial||
+  // Built-in diffuse materials can supply the entire lighting model via
+  // onBeforeCompile. Preserve that response on merged, UV-less color meshes.
+  const hooked=original.isMeshLambertMaterial&&original.vertexColors&&at?.color?.itemSize===3&&at.normal&&
+    !original.flatShading&&!original.alphaMap&&!original.emissiveMap&&!original.normalMap&&!original.bumpMap&&
+    (writer.options.context?.customMaterials?.has(original)||
+      original.onBeforeCompile?.toString()!==Object.getPrototypeOf(original)?.onBeforeCompile?.toString());
+  if(!obj?.isMesh||obj.isSkinnedMesh||obj.isInstancedMesh||Array.isArray(obj.material)||!(original.isShaderMaterial||hooked)||
     original.isRawShaderMaterial||original.transparent||original.alphaTest||entry.map||entry.nativeSurface.albedo||
     !at?.position?.count||at.uv||obj.morphTargetInfluences?.length||g.isInstancedBufferGeometry||
     !renderer?.capabilities?.isWebGL2||!renderer.extensions?.has('EXT_color_buffer_float')||!scene||!camera)return false;
   const count=at.position.count;
-  if(count>4194304||!Object.entries(at).some(([key,a])=>!['normal','position','tangent'].includes(key)&&
+  if(count>4194304||!hooked&&!Object.entries(at).some(([key,a])=>!['normal','position','tangent'].includes(key)&&
     a.count===count&&original.vertexShader.includes(key)))return false;
   const side=Math.ceil(Math.sqrt(count));
   if(side>renderer.capabilities.maxTextureSize)return false;
@@ -341,7 +347,8 @@ function bakeMeshVertices(original,obj,writer,entry) {
     geo.setAttribute(name,attr);
   }
   const material=original.clone(),world=lightingWorld(T,scene,obj,entry);
-  material.uniforms={...original.uniforms};
+  if(original.isShaderMaterial)material.uniforms={...original.uniforms};
+  if(hooked&&original.defines)material.defines={...original.defines};
   material.side=T.DoubleSide;material.depthTest=false;material.depthWrite=false;material.blending=T.NoBlending;
   let nativeAtmosphere=false;
   material.onBeforeCompile=(shader,...args)=>{
@@ -355,6 +362,7 @@ function bakeMeshVertices(original,obj,writer,entry) {
   };
   material.customProgramCacheKey=()=>original.uuid+'-point-bake-'+side;
   const copy=new T.Points(geo,material);
+  if(hooked)copy.receiveShadow=separateShadow(obj,original,world,entry);
   copy.matrixAutoUpdate=false;copy.matrix.copy(obj.matrixWorld);copy.layers.enableAll();copy.frustumCulled=false;world.add(copy);
   const target=new T.WebGLRenderTarget(side,side,{depthBuffer:false,stencilBuffer:false,type:T.FloatType});
   const prev=renderer.getRenderTarget(),face=renderer.getActiveCubeFace?.()||0,level=renderer.getActiveMipmapLevel?.()||0;

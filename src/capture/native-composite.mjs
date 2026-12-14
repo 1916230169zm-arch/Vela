@@ -335,7 +335,13 @@ export function measureComposite(writer){
   const source=original.fragmentShader;
   // Accept display-encoded composite output only when the author applies an
   // explicit display transfer. Linear color targets require a different chain.
-  if(!/\b(?:linearToOutputTexel|LinearTosRGB|sRGBTransferOETF|toSRGB)\s*\(/i.test(source))return;
+  // A probe renders to a linear byte texture. For the standard display
+  // chunk, request the same transfer that Three injects on the sRGB canvas.
+  const outputChunk=/#include\s*<(?:colorspace_fragment|encodings_fragment)>/g;
+  const displayChunk=!pass.output&&ctx.srgbTarget&&renderer.outputColorSpace==='srgb'&&
+    /#include\s*<(?:colorspace_fragment|encodings_fragment)>/.test(source)&&
+    /\bvec4\s+sRGBTransferOETF\s*\(/.test(T.ShaderChunk?.colorspace_pars_fragment||'');
+  if(!displayChunk&&!/\b(?:linearToOutputTexel|LinearTosRGB|sRGBTransferOETF|toSRGB)\s*\(/i.test(source))return;
   const variables=Object.entries(original.uniforms);
   const side=25,width=side*side,count=side**3,range=4;
   // Repeated samples of the SAME color let us reject authored spatial
@@ -354,6 +360,7 @@ export function measureComposite(writer){
   const calls=new RegExp('\\b(?:texture2D|texture)\\s*\\(\\s*'+colorKey+'\\s*,','g');
   if(!calls.test(source)){material.dispose();return;}
   material.fragmentShader=source.replace(calls,'threeUnityColor(');
+  if(displayChunk)material.fragmentShader=material.fragmentShader.replace(outputChunk,'gl_FragColor=sRGBTransferOETF(gl_FragColor);');
   material.fragmentShader='uniform sampler2D threeUnityChart;\nvec4 threeUnityColor(vec2 ignored){return texelFetch(threeUnityChart,ivec2(int(gl_FragCoord.x),int(gl_FragCoord.y)%'+side+'),0);}\n'+material.fragmentShader;
   const color=new Float32Array(count*4);
   for(let i=0;i<count;i++){
@@ -424,7 +431,7 @@ export function measureComposite(writer){
       const view=views?.get(pass.uniforms[colorKey]);
       const depth=inputs.filter(([,v])=>v?.isDepthTexture&&view&&view===views.get(v));
       const known=inputs.every(([k,v])=>!v?.isRenderTargetTexture||v.isDepthTexture||k===colorKey||k===path?.key);
-      if(depth.length===1&&known&&view.camera===ctx.camera&&/\bsRGBTransferOETF\s*\(/.test(source)){
+      if(depth.length===1&&known&&view.camera===ctx.camera&&(displayChunk||/\bsRGBTransferOETF\s*\(/.test(source))){
         const display={};
         writer.displayPass={pass,field,display,view,depthKey:depth[0][0],haloKey:path?.key};
         result.display=display;

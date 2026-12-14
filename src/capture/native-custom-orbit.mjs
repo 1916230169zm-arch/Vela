@@ -122,6 +122,16 @@ async function measureOrbit(writer,scene,camera,stepped){
       win.document.querySelector(domPath(home[0]))?.click();await advance(stepped?1750:840);
       if(restored())settings.resetControl=home[1].id;
     }
+    if(ortho&&!restored()){
+      // Probe a reset after both an orbit and a change of projection.
+      const resetZoom=settings.enableZoom && Math.abs((await wheel(-110)).half/a.half-1)>.005;
+      el.dispatchEvent(new win.MouseEvent('dblclick',{clientX:x,clientY:y,button:0,detail:2,bubbles:true,cancelable:true}));
+      await advance(stepped?1750:810);
+      if(restored()){
+        settings.doubleClick=true;settings.homeTarget=axis(target);settings.restoreCenter=true;
+        if(resetZoom&&Math.abs(read().half/a.half-1)<.002)settings.homeHalf=a.half;
+      }
+    }
     if(restored()){
       keyEvent(win,el,'ArrowLeft');await advance(700);const left=read();
       keyEvent(win,el,'ArrowUp');await advance(700);const up=read();

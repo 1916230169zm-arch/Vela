@@ -304,8 +304,23 @@ function textureValue(writer,t){
   return {...info,...layouts.get(key)};
 }
 
+// A direct clip-space background can be front-sided and static. Its CPU
+// bounds and winding are unrelated to the scene camera's view transform.
+function screenBackground(obj){
+  const m=obj.material;
+  if(!obj.isMesh||obj.isInstancedMesh||!m?.isShaderMaterial||m.depthTest||m.depthWrite||
+     m.transparent||!(obj.renderOrder<0))return false;
+  const source=m.vertexShader.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g,'');
+  return /\bgl_Position\s*=/.test(source)&&
+    !/\b(?:projectionMatrix|modelViewMatrix|viewMatrix|modelMatrix|project_vertex)\b/.test(source);
+}
+
 export function buildInstanceProgram(compiler,writer,obj,g,camera,floats,composite,rates) {
   const m=obj.material, streams=[],uniforms=[], attrs=new Map(),params=new Map(),varyings=new Map();
+  const screenBackdrop=screenBackground(obj);
+  const inverse=screenBackdrop && camera?.projectionMatrixInverse &&
+    camera.matrixWorld.clone().multiply(camera.projectionMatrixInverse);
+  if(!obj.display&&!obj.fullscreenVolume&&writer.options.context?.srgbTarget)composite=true;
   const mirror=writer.liveMirrors?.get(obj);
   // Unity supplies its own depth convention. The stock projector includes
   // common and optional logarithmic depth chunks even for a basic plane.
@@ -334,6 +349,7 @@ export function buildInstanceProgram(compiler,writer,obj,g,camera,floats,composi
   }
   let block='mat4 tuProjection; mat4 tuView; mat4 tuModel; vec4 tuEye; vec4 tuScreen; vec4 tuZ; float tuTime;\n';
   if(obj.fullscreenVolume)block+='mat4 tuInvProjection; mat4 tuCamWorld;\n';
+  if(inverse)block+='mat4 tuInverseVP;\n';
   if(mirror){
     mirror.link=referenceFrame(writer,mirror,m);
     block+='mat4 tuMirror;\n';
@@ -440,8 +456,16 @@ export function buildInstanceProgram(compiler,writer,obj,g,camera,floats,composi
       continue;
     }
     if(mirror?.scene&&name===mirror.scene.size){define(name,'tuBlock.tuScreen.xy');continue;}
+    if(inverse&&type==='mat4'&&!length&&value?.isMatrix4&&
+       value.elements.every((v,j)=>Math.abs(v-inverse.elements[j])<1e-5)){
+      define(name,'tuBlock.tuInverseVP');continue;
+    }
     if(obj.display){
       const d=obj.display;
+      if(type==='float'&&/^(?:u_?)?(?:view|ortho|frustum)height$/i.test(name)&&
+         Math.abs(value-2/d.viewScale)<1e-4){
+        define(name,'(2.*tuBlock.tuInvProjection[1][1])');continue;
+      }
       if(type==='mat4'&&value?.elements&&value.elements.every((v,j)=>Math.abs(v-d.inverse.elements[j])<1e-5)){
         define(name,'(tuBlock.tuCamWorld*tuBlock.tuInvProjection)');continue;
       }
@@ -599,7 +623,7 @@ export function buildInstanceProgram(compiler,writer,obj,g,camera,floats,composi
   const fragmentHeader=header.replace(/^#define (?:position|normal|uv|color) tu(?:Color|UV)\s*$/gm,'')
     .replace(/^#define (?:position|normal) \(tu(?:Position|Normal).*$/gm,'');
   const fragment=base64(compiler.compileGLSL(fragmentHeader+io('in')+'layout(location=0) out vec4 tuResult;\n'+frag,'fragment',true,'1.0'));
-  return {streams,uniforms,animated,timeLabels,needsDepth,pointQuads,cornerChannel,vertex,fragment,composite,side:pointQuads?2:m.side,depthWrite:m.depthWrite,
+  return {streams,uniforms,animated,timeLabels,needsDepth,pointQuads,cornerChannel,vertex,fragment,composite,screenBackdrop,side:pointQuads||screenBackdrop?2:m.side,depthWrite:m.depthWrite,
     depthTest:m.depthTest,noColorWrite:m.colorWrite===false,transparent:m.transparent,additive:m.blending===2,renderOrder:obj.renderOrder||0};
 }
 
@@ -657,7 +681,7 @@ function buildDisplayProgram(compiler,writer,camera,floats,record){
   const material={uniforms,defines:pass.material.defines,side:2,depthWrite:false,depthTest:false,
     vertexShader:'varying vec2 '+field+';void main(){'+field+'=uv;gl_Position=vec4(uv.x*2.-1.,1.-uv.y*2.,0.,1.);}',
     fragmentShader:pass.material.fragmentShader.replace(/\bgl_FragCoord\.xy\b/g,'('+field+'*tuBlock.tuScreen.xy)')};
-  const obj={material,fullscreenVolume:true,display:{width,height,inverse,colorKey:pass.colorKey,depthKey,haloKey}};
+  const obj={material,fullscreenVolume:true,display:{width,height,inverse,viewScale:view.projection.elements[5],colorKey:pass.colorKey,depthKey,haloKey}};
   const g={position:{count:12},index:{count:6},customInstances:1};
   const program=buildInstanceProgram(compiler,writer,obj,g,camera,floats,false);
   if(!program.needsDepth||!program.uniforms.some(u=>u.buffer==='color'))throw Error('缺少颜色或深度输入');
@@ -674,7 +698,7 @@ export async function captureInstancePrograms(writer,camera,floats,composite,rat
   for(const [obj,id] of writer.objects){
     const mirror=writer.liveMirrors?.get(obj);
     const surface=dynamicSurface(obj);
-    const backdrop=obj.isMesh&&obj.material?.isShaderMaterial&&!obj.material.depthWrite&&
+    const backdrop=screenBackground(obj)||obj.isMesh&&obj.material?.isShaderMaterial&&!obj.material.depthWrite&&
       obj.renderOrder<0&&!obj.material.transparent&&!obj.isInstancedMesh&&
       (obj.material.side===1&&(!obj.material.depthTest||surface)||writer.timeline&&(obj.material.side===1||!obj.material.depthTest));
     if(!eligible(obj)&&!mirror&&!backdrop)continue;
