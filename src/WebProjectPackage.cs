@@ -192,6 +192,9 @@ namespace ThreeToUnity
         {
             Directory.CreateDirectory(Path.GetDirectoryName(to));
             File.Copy(source,to,true);
+            // File.Copy preserves ReadOnly. The capture pipeline rewrites staged HTML and scripts.
+            FileAttributes flags=File.GetAttributes(to);
+            if((flags&FileAttributes.ReadOnly)!=0)File.SetAttributes(to,flags&~FileAttributes.ReadOnly);
         }
         public static bool TryPrepare(string source,string work,Action<string> log,out string hostRoot,out string entry,out string title,bool fromArchive=false)
         {

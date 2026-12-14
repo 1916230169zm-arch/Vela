@@ -222,6 +222,14 @@
         state = 'exporting';
         try {
             ctx.cameraLayers = composedLayers(ctx.scene,ctx.camera);
+            // An sRGB framebuffer encodes even raw fragment outputs. Only
+            // assume this transfer when every observed world pass agrees.
+            const targets=cameraPasses.get(ctx.scene)?.get(ctx.camera)?.targets;
+            ctx.srgbTarget=!!targets?.size && [...targets.keys()].every(t=>{
+                const tex=t?.texture;
+                return tex?.colorSpace==='srgb' && tex.type===ctx.THREE.UnsignedByteType &&
+                    (!tex.internalFormat||tex.internalFormat==='SRGB8_ALPHA8');
+            });
             ctx.colorComposite = colorComposite(ctx.scene,ctx.camera,ctx.renderer);
             ctx.offscreenViews = offscreenViews;
             if (!ctx.renderer?.domElement?.isConnected && !ctx.canvas) {
@@ -387,7 +395,12 @@
         if(scene.isMesh||scene.children.length===1){
             const quad=scene.isMesh?scene:scene.children[0],mat=quad.material;
             const fullTriangle=scene.isMesh&&camera.isOrthographicCamera&&quad.geometry?.attributes?.position?.count===3;
-            if(quad.isMesh && mat?.isShaderMaterial && (fullTriangle||mat.depthTest===false && mat.depthWrite===false) && history.passes.length<128){
+            // A dedicated 2x2 screen quad can keep Three's default depth state
+            // when it is the only draw in a cleared orthographic view.
+            const plane=quad.geometry?.parameters;
+            const fullQuad=cleared&&camera.isOrthographicCamera&&plane?.width===2&&plane.height===2&&
+                /\bgl_Position\s*=\s*vec4\s*\(\s*position\.xy\s*,/.test(mat?.vertexShader||'');
+            if(quad.isMesh && mat?.isShaderMaterial && (fullTriangle||fullQuad||mat.depthTest===false && mat.depthWrite===false) && history.passes.length<128){
                 const inputs=Object.entries(mat.uniforms||{}).filter(([,u])=>u.value?.isRenderTargetTexture).map(([key,u])=>({key,texture:u.value}));
                 if(inputs.length){
                     // A composer often mutates one quad's texel step and weights between draws.

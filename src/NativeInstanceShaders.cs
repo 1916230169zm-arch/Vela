@@ -22,6 +22,7 @@ namespace ThreeToUnity
                 {"tuBlock_tuProjection","transpose(UNITY_MATRIX_P)"},
                 {"tuBlock_tuInvProjection","transpose(_TuInvProjection)"},
                 {"tuBlock_tuCamWorld","transpose(_TuCamWorld)"},
+                {"tuBlock_tuInverseVP","transpose(mul(mul(tuFlipZ,unity_CameraToWorld),unity_CameraInvProjection))"},
                 {"tuBlock_tuView","transpose(mul(UNITY_MATRIX_V,tuFlipZ))"},
                 {"tuBlock_tuModel","transpose(mul(mul(tuFlipZ,unity_ObjectToWorld),tuFlipZ))"},
                 {"tuBlock_tuEye","float4(_WorldSpaceCameraPos*float3(1,1,-1),1)"},
@@ -110,7 +111,16 @@ namespace ThreeToUnity
             shader.AppendLine("static const float4x4 tuFlipZ=float4x4(1,0,0,0, 0,1,0,0, 0,0,-1,0, 0,0,0,1);");
             shader.Append(inputs);
             shader.AppendLine("#if defined(SHADER_STAGE_VERTEX)");
-            shader.AppendLine(InstanceStage(vertex,symbols,true,false));
+            string vertexStage=InstanceStage(vertex,symbols,true,false);
+            if(ShaderFlag(program,"screenBackdrop"))
+            {
+                // A clip-space quad bypasses UNITY_MATRIX_P's render-target flip.
+                if(!vertexStage.Contains("stage_output.gl_Position") || !vertexStage.Contains("return stage_output;"))
+                    throw new InvalidDataException("Missing clip-space background position.");
+                vertexStage=vertexStage.Replace("return stage_output;","stage_output.gl_Position.y *= _ProjectionParams.x;\n"+
+                    "    stage_output.gl_Position.z = 0.5 * (stage_output.gl_Position.z + stage_output.gl_Position.w);\n    return stage_output;");
+            }
+            shader.AppendLine(vertexStage);
             shader.AppendLine("#else");
             shader.AppendLine(InstanceStage(fragment,symbols,false,ShaderFlag(program,"composite")));
             shader.AppendLine("#endif");
