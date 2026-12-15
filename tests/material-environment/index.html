@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Directional reflections</title>
+<style>body{margin:0}canvas{display:block}</style></head>
+<body><script type="module">
+import * as T from 'three';
+
+// Identical spheres in a strongly asymmetric environment. A reflection
+// approximation using only sky, horizon and ground loses the two side lights.
+const panel=document.createElement('canvas');
+panel.width=1024;panel.height=512;
+const g=panel.getContext('2d');
+const gradient=g.createLinearGradient(0,0,0,512);
+gradient.addColorStop(0,'#a4bad8');
+gradient.addColorStop(.46,'#28374a');
+gradient.addColorStop(.54,'#0a1521');
+gradient.addColorStop(1,'#495363');
+g.fillStyle=gradient;g.fillRect(0,0,1024,512);
+for(const [x,color] of [[72,'#46dcff'],[416,'#ff9853'],[815,'#ffefda']]){
+  g.fillStyle=color;
+  for(let i=0;i<3;i++)g.fillRect(x+34*i,104,26,174);
+}
+g.fillStyle='#ffffff';g.fillRect(0,36,1024,20);
+const scene=new T.Scene(),camera=new T.PerspectiveCamera(29,innerWidth/innerHeight,.1,70);
+scene.background=new T.Color(0x101927);
+scene.environment=new T.CanvasTexture(panel);
+scene.environment.mapping=T.EquirectangularReflectionMapping;
+scene.environment.colorSpace=T.SRGBColorSpace;
+scene.environmentIntensity=1.9;
+const renderer=new T.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth,innerHeight);
+document.body.append(renderer.domElement);
+camera.position.set(0,2.9,11.2);camera.lookAt(0,0,0);
+const sphere=new T.SphereGeometry(.86,64,40);
+const stand=new T.CylinderGeometry(.91,.96,.36,64);
+const plinth=new T.MeshStandardMaterial({color:0x697b90,roughness:.6});
+for(const [i,roughness] of [.06,.18,.36,.62,.94].entries()){
+  const metal=new T.MeshStandardMaterial({color:0xfafafa,roughness,metalness:1});
+  metal.name='Silver '+roughness;
+  const ball=new T.Mesh(sphere,metal),base=new T.Mesh(stand,plinth);
+  ball.name='Sphere '+i;base.name='Base '+i;
+  ball.position.set((i-2)*2,.16,0);base.position.set(ball.position.x,-.88,0);
+  scene.add(ball,base);
+}
+function frame(){
+  renderer.render(scene,camera);
+  requestAnimationFrame(frame);
+}
+frame();
+</script></body></html>
