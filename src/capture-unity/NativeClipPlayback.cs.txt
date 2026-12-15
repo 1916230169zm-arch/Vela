@@ -5,25 +5,123 @@ namespace __NAMESPACE__
 {
     [Serializable] public class NativeClipStart
     {
-        public string state;
-        public bool play;
-        public float speed,weight;
+        public string state,name;
+        public bool play,clamp;
+        public float speed,weight,time;
+    }
+    [Serializable] public class NativeClipCommand
+    {
+        public string root,control,value,name,restore,restoreControl;
+        public bool selection,timed;
+        public float fade,fadeOut,time,restoreFade,restoreFadeOut,speed,weight;
+        public float restoreSpeed,restoreWeight,restoreTime;
     }
 
     [RequireComponent(typeof(Animation))]
     public sealed class NativeClipPlayback : MonoBehaviour
     {
         public NativeClipStart[] sourceActions;
+        public NativeClipCommand[] commands;
+        Animation player;
+        NativeClipCommand selected,pending;
+        AnimationState transient;
+        struct Fade {
+            public AnimationState state;
+            public float from,to,elapsed,duration;
+        }
+        Fade[] fades;
+        int count;
+        void OnEnable(){
+            NativeInteractionUI.ControlInvoked+=Button;
+            NativeInteractionUI.SelectionInvoked+=Select;
+        }
+        void OnDisable(){
+            NativeInteractionUI.ControlInvoked-=Button;
+            NativeInteractionUI.SelectionInvoked-=Select;
+        }
         void Start()
         {
-            var player=GetComponent<Animation>();
+            player=GetComponent<Animation>();
+            fades=new Fade[sourceActions.Length];
             foreach(var source in sourceActions) {
                 var state=player[source.state];
                 if (!source.play || state==null) continue;
                 player.Blend(source.state,source.weight,0);
                 state.speed=source.speed;
-                state.time=source.speed<0?state.length:0;
+                state.time=source.time>0?source.time:source.speed<0?state.length:0;
             }
+        }
+        void Button(NativeInteractionUI sender,string id){Run(sender,id,"",false);}
+        void Select(NativeInteractionUI sender,string id,string val){Run(sender,id,val,true);}
+        void Run(NativeInteractionUI sender,string id,string val,bool selection){
+            if(!player||commands==null||sender.gameObject.scene!=gameObject.scene)return;
+            TriggerCommand(id,val,selection);
+        }
+        public bool TriggerCommand(string id,string val,bool selection){
+            if(!player||commands==null)return false;
+            foreach(var c in commands){
+                if(c.control!=id||c.selection!=selection||(selection&&c.value!=val))continue;
+                bool restore=!string.IsNullOrEmpty(c.restore);
+                var state=Transition(c.name,c.fade,c.timed?c.fadeOut:c.fade,c.speed,c.weight,c.time,restore);
+                if(state==null)return false;
+                if(selection)selected=c;
+                pending=restore?c:null;
+                transient=pending==null?null:state;
+                return true;
+            }
+            return false;
+        }
+        // An interrupted blend starts from every currently visible contribution.
+        // Keep an outgoing one-shot on its last pose until its fade finishes.
+        void Schedule(AnimationState state,float from,float to,float seconds){
+            state.enabled=true;
+            state.weight=from;
+            if(seconds<=.00001f||Mathf.Abs(from-to)<.00001f){
+                state.weight=to;state.enabled=to>0;return;
+            }
+            fades[count++]=new Fade{state=state,from=from,to=to,duration=seconds};
+        }
+        AnimationState Transition(string name,float fade,float exit,float speed,float weight,float time,bool restore){
+            foreach(var s in sourceActions)if(s.name==name){
+                var state=player[s.state];
+                if(state==null)return null;
+                count=0;
+                foreach(var other in sourceActions){
+                    if(other.state==s.state)continue;
+                    var active=player[other.state];
+                    if(active!=null&&active.enabled&&active.layer==state.layer)Schedule(active,active.weight,0,exit);
+                }
+                float current=state.enabled?state.weight:0;
+                state.wrapMode=restore?WrapMode.ClampForever:state.clip.wrapMode;
+                state.time=time>0?Mathf.Min(time,state.length):speed<0?state.length:0;
+                state.speed=speed;
+                Schedule(state,current,Mathf.Max(0,weight),fade);
+                return state;
+            }
+            return null;
+        }
+        void Update(){AdvanceBlend(Time.deltaTime);}
+        public void AdvanceBlend(float seconds){
+            if(!(seconds>0)||count==0)return;
+            int keep=0;
+            for(int i=0;i<count;i++){
+                var f=fades[i];
+                if(f.state==null||!f.state.enabled)continue;
+                f.elapsed+=seconds;
+                f.state.weight=Mathf.Lerp(f.from,f.to,f.elapsed/f.duration);
+                if(f.elapsed<f.duration)fades[keep++]=f;
+                else if(f.to==0)f.state.enabled=false;
+            }
+            count=keep;
+        }
+        void LateUpdate(){
+            if(pending==null||transient==null)return;
+            if(transient.enabled&&(transient.speed<0?transient.time>0:transient.time<transient.length-.00001f))return;
+            var c=pending;pending=null;transient=null;
+            float exit=c.timed?c.restoreFadeOut:c.restoreFade;
+            if(selected!=null&&selected.control==c.restoreControl)
+                Transition(selected.name,c.restoreFade,exit,selected.speed,selected.weight,selected.time,false);
+            else Transition(c.restore,c.restoreFade,exit,c.timed?c.restoreSpeed:1,c.timed?c.restoreWeight:1,c.restoreTime,false);
         }
     }
 }

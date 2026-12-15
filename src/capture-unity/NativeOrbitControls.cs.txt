@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.UIElements;
 #if ENABLE_INPUT_SYSTEM && !ENABLE_LEGACY_INPUT_MANAGER
@@ -41,6 +42,8 @@ namespace __NAMESPACE__
         public Framing framing;
         public float wheelExponent,idleSeconds;
         public string resetControl,spaceButton;
+        [Serializable] public class ButtonShortcut { public string key,element; }
+        public ButtonShortcut[] buttonShortcuts;
         public string resetKey,toggleControl,toggleKey;
         public string[] toggleElements;
         public NativeWalkProfile walk;
@@ -52,6 +55,27 @@ namespace __NAMESPACE__
         [Tooltip("水平轨道角，以度为单位。")] public float minAzimuthAngle=-180,maxAzimuthAngle=180;
         [HideInInspector] public float orthoHalf;
         public float homeHalf;
+        [Tooltip("沿垂直轨道角采样的正交画幅。X 为角度，Y 为相对初始画幅的倍数。")]
+        public Vector2[] orthoFraming;
+        public float depthPivotZoom;
+        public bool limitTargetBox;
+        public Vector3 minTarget,maxTarget;
+        public bool pinchMeasured;
+        public float pinchPower;
+        [Tooltip("按 Shift、Ctrl、Meta 组合分组，每组三个鼠标操作。-1 表示不响应。")]
+        public int[] pointerActions;
+        public bool livePointerModifiers;
+        public float FrameScale(float polarDegrees){
+            var curve=orthoFraming;
+            if(curve==null||curve.Length<2)return 1f;
+            int lo=0,hi=curve.Length-1;
+            while(hi-lo>1){
+                int mid=(lo+hi)/2;
+                if(curve[mid].x<=polarDegrees)lo=mid;else hi=mid;
+            }
+            return Mathf.Max(.000001f,Mathf.Lerp(curve[lo].y,curve[hi].y,
+                Mathf.InverseLerp(curve[lo].x,curve[hi].x,polarDegrees)));
+        }
         [Tooltip("左、中、右键对应的操作。0 旋转，1 缩放，2 平移。")] public int[] mouse={0,1,2};
         public int[] touch={0,2};
         public string[] keys={"ArrowLeft","ArrowUp","ArrowRight","ArrowDown"};
@@ -69,7 +93,7 @@ namespace __NAMESPACE__
             settings.minDistance=mode.near;settings.maxDistance=mode.far;
             settings.minPolarAngle=mode.min;settings.maxPolarAngle=mode.max;
             navigationKeys=mode.keys;
-            foreach(var binding in navigationKeys??Array.Empty<Translation>())Enum.TryParse(binding.key,true,out binding.code);
+            foreach(var binding in navigationKeys??Array.Empty<Translation>())binding.code=NativeSceneInput.SourceKey(binding.key);
             ClearInertia();
         }
         public void Translate(Vector2 velocity,float seconds){
@@ -94,7 +118,7 @@ namespace __NAMESPACE__
         Vector2 previousPointer, pendingAngles;
         Vector3 pendingPan;
         float zoomScale=1,pinchDistance;
-        int button=-1,previousTouchCount;
+        int button=-1,buttonAction=-1,previousTouchCount;
         bool ignoredTouch;
         bool tap,hidden;
         Vector2 origin;
@@ -110,7 +134,12 @@ namespace __NAMESPACE__
             view=GetComponent<Camera>();viewport=GetComponent<NativeViewportController>();
             navigation=GetComponent<NativePointNavigation>();homeTarget=settings.target;
         }
-        void Start(){foreach(var item in FindObjectsOfType<NativeInteractionUI>())if(item.gameObject.scene==gameObject.scene){ui=item;break;}}
+        internal bool ConsumesWheel=>isActiveAndEnabled&&!inTransition&&settings.active&&settings.enableZoom&&view&&view.enabled;
+        void Start(){
+            ui=viewport?viewport.sourceUI:null;
+            if(!ui)foreach(var item in FindObjectsOfType<NativeInteractionUI>())if(item.gameObject.scene==gameObject.scene){ui=item;break;}
+            if(ui)ui.canvasOrbit=this;
+        }
         float idleTime;
         void OnEnable(){NativeInteractionUI.ControlInvoked+=HandleButton;}
         void OnDisable(){NativeInteractionUI.ControlInvoked-=HandleButton;ClearInertia();}
@@ -178,19 +207,231 @@ namespace __NAMESPACE__
             if(lastMouse>=0&&now-lastMouse<.45f&&(point-mouseOrigin).sqrMagnitude<36)DoubleTap(false);
             else {lastMouse=now;mouseOrigin=point;}
         }
-        public void SubmitShortcut(){
-            if(!ui||string.IsNullOrEmpty(settings.spaceButton))return;
-            var root=ui.Document.rootVisualElement;
-            var control=root.Q<UnityEngine.UIElements.Button>(settings.spaceButton);
+        public void SubmitShortcut(){SubmitElement(settings.spaceButton);}
+        void SubmitElement(string element){
+            if(!ui||string.IsNullOrEmpty(element))return;
+            var control=ui.FindControl(element) as UnityEngine.UIElements.Button;
             if(control==null||!control.enabledInHierarchy||control.resolvedStyle.display==DisplayStyle.None)return;
             using(var e=NavigationSubmitEvent.GetPooled()){e.target=control;control.SendEvent(e);}
         }
         [NonSerialized] public bool inTransition;
         bool OverUI(Vector2 point){return (viewport && viewport.isActiveAndEnabled && !viewport.TryPointer(point,out _)) || (ui && ui.OverControl(point));}
 
+        // The source may choose the action at pointer-down, independently for
+        // each button and modifier combination. Keep that action until release.
+        public int BeginPointer(int button,bool shift=false,bool ctrl=false,bool meta=false){
+            if(!settings.active||button<0||button>2)return -1;
+            int mask=(shift?1:0)|(ctrl?2:0)|(meta?4:0);
+            int action=settings.mouse!=null&&button<settings.mouse.Length?settings.mouse[button]:-1;
+            if(settings.pointerActions?.Length==24)action=settings.pointerActions[mask*3+button];
+            else if(mask!=0&&(action==0||action==2))action=2-action;
+            if(action==0&&settings.enableRotate)UpdateDepthPivot();
+            return action;
+        }
+
+        MeshRenderer[] depthSurfaces;
+        [Tooltip("近景旋转时使用静态网格的空间索引。脚本原地修改网格后调用 InvalidateDepthGeometry。")]
+        public bool accelerateDepth=true;
+        const int BlockIndices=128*3;
+        [Serializable] public sealed class DepthIndex {
+            public Mesh mesh;
+            public int vertices;
+            public Bounds bounds;
+            public int[] starts,counts,bases,offsets;
+            public Bounds[] blocks;
+            public string assetHash;
+            [NonSerialized] public bool invalid;
+        }
+        [HideInInspector] public DepthIndex[] depthIndices;
+        [NonSerialized] public int indexedDepthMeshes,depthBlocksTested,depthBlocksSkipped,depthTrianglesTested;
+        readonly Dictionary<Mesh,DepthIndex> depthLookup=new Dictionary<Mesh,DepthIndex>();
+        bool depthReady;
+        // For user scripts which change the contents of a shared mesh without
+        // replacing the asset, changing its bounds or changing the layout.
+        public void InvalidateDepthGeometry(Mesh mesh=null){
+            depthSurfaces=null;depthReady=false;
+            foreach(var item in depthIndices??Array.Empty<DepthIndex>())
+                if(item!=null&&(!mesh||item.mesh==mesh))item.invalid=true;
+        }
+#if UNITY_EDITOR && UNITY_2022_2_OR_NEWER
+        [ContextMenu("Rebuild orbit depth index")]
+        public void RebuildDepthIndex(){
+            depthSurfaces=null;depthReady=false;depthLookup.Clear();
+            var result=new List<DepthIndex>();
+            var visited=new HashSet<Mesh>();
+            int remaining=256*1024; // Budget for bounds and submesh tables before serialization.
+            foreach(var root in gameObject.scene.GetRootGameObjects())
+            foreach(var filter in root.GetComponentsInChildren<MeshFilter>(true)){
+                var mesh=filter.sharedMesh;
+                if(!mesh||!mesh.isReadable||!visited.Add(mesh)||filter.GetComponent<NativeProceduralMesh>()||
+                   !filter.GetComponent<MeshRenderer>()||mesh.subMeshCount>256)continue;
+                string path=UnityEditor.AssetDatabase.GetAssetPath(mesh);
+                if(string.IsNullOrEmpty(path))continue;
+                int count=0,n=mesh.subMeshCount;
+                for(int j=0;j<n;j++)if(mesh.GetTopology(j)==MeshTopology.Triangles)
+                    count+=(int)((mesh.GetIndexCount(j)+BlockIndices-1)/BlockIndices);
+                long bytes=24L*count+16L*n+128;
+                if(count<4||bytes>remaining)continue;
+                var index=new DepthIndex{mesh=mesh,vertices=mesh.vertexCount,bounds=mesh.bounds,
+                    starts=new int[n],counts=new int[n],bases=new int[n],offsets=new int[n],blocks=new Bounds[count],
+                    assetHash=UnityEditor.AssetDatabase.GetAssetDependencyHash(path).ToString()};
+                int slot=0;
+                mesh.GetVertices(vertices);
+                for(int j=0;j<n;j++){
+                    if(mesh.GetTopology(j)!=MeshTopology.Triangles)continue;
+                    mesh.GetTriangles(triangles,j,true);
+                    index.offsets[j]=(int)mesh.GetIndexStart(j);
+                    index.starts[j]=slot;index.counts[j]=triangles.Count;index.bases[j]=(int)mesh.GetBaseVertex(j);
+                    for(int i=0;i<triangles.Count;i+=BlockIndices){
+                        var bounds=new Bounds(vertices[triangles[i]],Vector3.zero);
+                        int end=Math.Min(i+BlockIndices,triangles.Count);
+                        for(int k=i+1;k<end;k++)bounds.Encapsulate(vertices[triangles[k]]);
+                        // Leave room for floating-point error on grazing rays.
+                        bounds.Expand(1e-5f*Mathf.Max(1f,bounds.center.magnitude+bounds.extents.magnitude));
+                        index.blocks[slot++]=bounds;
+                    }
+                }
+                result.Add(index);remaining-=(int)bytes;
+            }
+            depthIndices=result.ToArray();
+            vertices.Clear();triangles.Clear();vertices.TrimExcess();triangles.TrimExcess();
+            UnityEditor.EditorUtility.SetDirty(this);
+        }
+#endif
+#if UNITY_2022_2_OR_NEWER
+        // Imported, shared mesh assets only. Generated deformation components
+        // replace their mesh at run time and therefore miss the lookup.
+        bool TryIndexedDepth(Mesh mesh,Vector3 start,Vector3 dir,ref float nearest,ref bool hit){
+            if(!accelerateDepth||depthIndices==null||depthIndices.Length==0)return false;
+            if(!depthReady){
+                depthLookup.Clear();
+                foreach(var item in depthIndices)if(item!=null&&item.mesh)depthLookup[item.mesh]=item;
+                depthReady=true;
+            }
+            if(!depthLookup.TryGetValue(mesh,out var index)||index.invalid)return false;
+            if(index.vertices!=mesh.vertexCount||index.counts.Length!=mesh.subMeshCount||
+               index.offsets==null||index.offsets.Length!=mesh.subMeshCount||!index.bounds.Equals(mesh.bounds)){
+                index.invalid=true;return false;
+            }
+#if UNITY_EDITOR
+            string path=UnityEditor.AssetDatabase.GetAssetPath(mesh);
+            if(string.IsNullOrEmpty(path)||UnityEditor.EditorUtility.IsDirty(mesh)||
+               index.assetHash!=UnityEditor.AssetDatabase.GetAssetDependencyHash(path).ToString()){
+                index.invalid=true;return false;
+            }
+#endif
+            using(var data=Mesh.AcquireReadOnlyMeshData(mesh)){
+                var input=data[0];
+                const UnityEngine.Rendering.VertexAttribute position=UnityEngine.Rendering.VertexAttribute.Position;
+                if(!input.HasVertexAttribute(position)||
+                   input.GetVertexAttributeFormat(position)!=UnityEngine.Rendering.VertexAttributeFormat.Float32||
+                   input.GetVertexAttributeDimension(position)!=3)return false;
+                int stream=input.GetVertexAttributeStream(position);
+                int stride=input.GetVertexBufferStride(stream),offset=input.GetVertexAttributeOffset(position);
+                if((stride&3)!=0||(offset&3)!=0)return false;
+                stride/=4;offset/=4;
+                var buffer=input.GetVertexData<float>(stream);
+                bool wide=input.indexFormat==UnityEngine.Rendering.IndexFormat.UInt32;
+                var big=wide?input.GetIndexData<int>():default;
+                var small=wide?default:input.GetIndexData<ushort>();
+                var ray=new Ray(start,dir);
+                for(int j=0;j<input.subMeshCount&&j<materials.Count;j++){
+                    var sub=input.GetSubMesh(j);
+                    if(sub.topology!=MeshTopology.Triangles||!WritesDepth(materials[j]))continue;
+                    if(sub.indexCount!=index.counts[j]||sub.baseVertex!=index.bases[j]||sub.indexStart!=index.offsets[j]){
+                        index.invalid=true;return false;
+                    }
+                    Vector3 Read(int k){
+                        int i=((wide?big[k]:small[k])+sub.baseVertex)*stride+offset;
+                        return new Vector3(buffer[i],buffer[i+1],buffer[i+2]);
+                    }
+                    for(int i=0,block=index.starts[j];i<sub.indexCount;i+=BlockIndices,block++){
+                        // Ray normalizes its direction. Only use it for the
+                        // boolean box test, never to compare world distances.
+                        depthBlocksTested++;
+                        if(!index.blocks[block].IntersectRay(ray)){depthBlocksSkipped++;continue;}
+                        int end=sub.indexStart+Math.Min(i+BlockIndices,sub.indexCount);
+                        depthTrianglesTested+=(end-sub.indexStart-i)/3;
+                        for(int k=sub.indexStart+i;k+2<end;k+=3)
+                            if(NativeMeshControls.IntersectTriangle(start,dir,Read(k),Read(k+1),Read(k+2),ref nearest))hit=true;
+                    }
+                }
+            }
+            indexedDepthMeshes++;
+            return true;
+        }
+#endif
+        static bool WritesDepth(Material material)=>material&&
+            (material.HasProperty("_ZWrite")?material.GetFloat("_ZWrite")>=.5f:material.renderQueue<=2500);
+        readonly List<Vector3> vertices=new List<Vector3>();
+        readonly List<int> triangles=new List<int>();
+        readonly List<Material> materials=new List<Material>();
+        // Approximate an observed centre-depth lookup with the actual editable
+        // triangles. Query only on a qualifying press, never during a drag.
+        bool UpdateDepthPivot(){
+            indexedDepthMeshes=depthBlocksTested=depthBlocksSkipped=depthTrianglesTested=0;
+            var s=settings;
+            if(!(s.depthPivotZoom>0)||!view||!view.orthographic||!(s.orthoHalf>0))return false;
+            var offset=transform.position-s.target;
+            float radius=offset.magnitude;
+            if(radius<.00001f||s.orthoHalf*s.FrameScale(Vector3.Angle(offset,s.up))/view.orthographicSize<s.depthPivotZoom)return false;
+            if(depthSurfaces==null){
+                var surfaces=new List<MeshRenderer>();
+                foreach(var root in gameObject.scene.GetRootGameObjects())surfaces.AddRange(root.GetComponentsInChildren<MeshRenderer>(true));
+                depthSurfaces=surfaces.ToArray();
+            }
+            var ray=view.ViewportPointToRay(new Vector3(.5f,.5f,0));
+            float nearest=view.farClipPlane-view.nearClipPlane;
+            bool hit=false;
+            foreach(var surface in depthSurfaces){
+                if(!surface||!surface.enabled||!surface.gameObject.activeInHierarchy||
+                   (view.cullingMask&(1<<surface.gameObject.layer))==0||
+                   !surface.bounds.IntersectRay(ray,out float entry)||entry>=nearest||
+                   !surface.TryGetComponent(out MeshFilter filter))continue;
+                var mesh=filter.sharedMesh;
+                if(!mesh||!mesh.isReadable)continue;
+                var matrix=filter.transform.worldToLocalMatrix;
+                var start=matrix.MultiplyPoint3x4(ray.origin);var dir=matrix.MultiplyVector(ray.direction);
+                if(!mesh.bounds.IntersectRay(new Ray(start,dir)))continue;
+                surface.GetSharedMaterials(materials);vertices.Clear();
+#if UNITY_2022_2_OR_NEWER
+                if(TryIndexedDepth(mesh,start,dir,ref nearest,ref hit))continue;
+#endif
+                for(int j=0;j<mesh.subMeshCount&&j<materials.Count;j++){
+                    var material=materials[j];
+                    if(mesh.GetTopology(j)!=MeshTopology.Triangles||!WritesDepth(material))continue;
+                    if(vertices.Count==0)mesh.GetVertices(vertices);
+                    mesh.GetTriangles(triangles,j);
+                    depthTrianglesTested+=triangles.Count/3;
+                    for(int i=0;i+2<triangles.Count;i+=3)
+                        if(NativeMeshControls.IntersectTriangle(start,dir,vertices[triangles[i]],vertices[triangles[i+1]],
+                            vertices[triangles[i+2]],ref nearest))hit=true;
+                }
+            }
+            if(!hit)return false;
+            float depth=Vector3.Dot(ray.GetPoint(nearest)-s.target,transform.forward);
+            if(Mathf.Abs(depth)>=radius)return false;
+            var shift=transform.forward*depth;
+            transform.position+=shift;s.target+=shift;
+            return true;
+        }
+
+        public void TouchGesture(int fingers,Vector2 pixels,float height,float separationRatio,Vector2 center){
+            if(!settings.active||fingers<1||fingers>2||settings.touch==null||settings.touch.Length<fingers)return;
+            int mode=settings.touch[fingers-1];
+            if(fingers==2&&settings.enableZoom&&separationRatio>0){
+                float power=settings.pinchMeasured?settings.pinchPower:settings.zoomSpeed;
+                if(power>0){
+                    zoomScale*=Mathf.Pow(1f/separationRatio,power);zoomPoint=center;cursorZoom=true;
+                }
+            }
+            if(mode<0)return;
+            if(fingers==1||mode==2||mode==3)Drag(fingers==1?(mode==1?2:0):mode==2?2:0,pixels,height);
+        }
+
         public void Drag(int action,Vector2 pixels,float height,bool modifier=false)
         {
-            if(!settings.active || height<1)return;
+            if(!settings.active || height<1 || action<0)return;
             if(modifier && action!=1)action=action==0?2:0;
             if(action==0 && settings.enableRotate){
                 if(settings.customAngles!=Vector2.zero)pendingAngles+=Vector2.Scale(pixels,settings.customAngles)*Mathf.Rad2Deg;
@@ -237,10 +478,15 @@ namespace __NAMESPACE__
             polar=Mathf.Clamp(Mathf.Clamp(polar,s.minPolarAngle,s.maxPolarAngle),.0001f,179.9999f);
             float scale=zoomScale;
             if(view.orthographic){
-                float baseSize=s.orthoHalf>0?s.orthoHalf:view.orthographicSize;
+                // Preserve the user's zoom while automatic framing changes
+                // the unzoomed height. Limits apply to zoom, not world units.
+                float factor=s.FrameScale(polar);
+                float baseSize=s.orthoHalf>0?s.orthoHalf*factor:view.orthographicSize;
                 float oldSize=view.orthographicSize;
-                view.orthographicSize=baseSize/Mathf.Clamp(baseSize/Mathf.Max(.000001f,oldSize*scale),Mathf.Max(.000001f,s.minZoom),Mathf.Max(.000001f,s.maxZoom));
-                scale=view.orthographicSize/oldSize;
+                if(priorPolar!=polar)oldSize*=factor/s.FrameScale(priorPolar);
+                float next=Mathf.Clamp(oldSize*scale,baseSize/Mathf.Max(.000001f,s.maxZoom),baseSize/Mathf.Max(.000001f,s.minZoom));
+                if(view.orthographicSize!=next)view.orthographicSize=next;
+                scale=next/oldSize;
             }else{
                 float next=Mathf.Clamp(distance*scale,Mathf.Max(.000001f,s.minDistance),Mathf.Max(.000001f,s.maxDistance));scale=next/distance;distance=next;
             }
@@ -256,7 +502,11 @@ namespace __NAMESPACE__
             }
             s.target+=pendingPan*amount;
             var delta=s.target-s.cursor;
-            if(delta.sqrMagnitude>.00000001f)s.target=s.cursor+delta.normalized*Mathf.Clamp(delta.magnitude,s.minTargetRadius,s.maxTargetRadius);
+            float targetRadius=delta.magnitude;
+            if(targetRadius>.0001f&&(targetRadius<s.minTargetRadius||targetRadius>s.maxTargetRadius))
+                s.target=s.cursor+delta*(Mathf.Clamp(targetRadius,s.minTargetRadius,s.maxTargetRadius)/targetRadius);
+            if(s.limitTargetBox&&(pendingPan!=Vector3.zero||cursorZoom))
+                s.target=Vector3.Min(s.maxTarget,Vector3.Max(s.minTarget,s.target));
             float theta=azimuth*Mathf.Deg2Rad,phi=polar*Mathf.Deg2Rad;
             var f=s.framing;
             if(f!=null&&f.cols>1&&f.rows>0&&f.max>f.min&&f.grid?.Length==f.cols*(f.rows+1)&&f.response?.Length>0&&
@@ -273,9 +523,8 @@ namespace __NAMESPACE__
             pendingPan*=1-amount;pendingAngles*=1-amount;zoomScale=1;cursorZoom=false;
         }
 
-        void LateUpdate()
+        void ReadShortcuts()
         {
-            if(inTransition||!settings.active || !view || !view.enabled)return;
             ReadTranslation();
             if(!string.IsNullOrEmpty(settings.resetKey)&&KeyDown(settings.resetKey))Home();
             if(!string.IsNullOrEmpty(settings.toggleKey)&&KeyDown(settings.toggleKey))ToggleInterface();
@@ -291,8 +540,22 @@ namespace __NAMESPACE__
                 if(x!=0||y!=0){pendingAngles+=Vector2.Scale(new Vector2(x,y),settings.keyAngles)*Mathf.Rad2Deg;idleTime=0;}
             }
             if(!string.IsNullOrEmpty(settings.spaceButton)&&NativeSceneInput.Down(KeyCode.Space))SubmitShortcut();
+            foreach(var route in settings.buttonShortcuts??Array.Empty<NativeOrbitSettings.ButtonShortcut>())
+                if(KeyDown(route.key))SubmitElement(route.element);
+        }
+        void LateUpdate()
+        {
+            if(inTransition||!settings.active || !view || !view.enabled)return;
+            bool typing=ui&&ui.EditingText;
+            if(!typing)ReadShortcuts();
             Vector2 point=NativeSceneInput.Pointer();
             float height=Mathf.Max(1,view.pixelHeight);
+            if((button>=0||previousTouchCount>0||settings.keyPan)&&viewport&&viewport.isActiveAndEnabled&&ui){
+                // Supersampling changes render-target size, not pointer travel.
+                var canvas=ui.MainCanvas;
+                if(canvas!=null&&canvas.panel!=null&&canvas.panel.visualTree.worldBound.height>0)
+                    height=Mathf.Max(1,Screen.height*canvas.worldBound.height/canvas.panel.visualTree.worldBound.height);
+            }
             Vector2 a=Vector2.zero,b=Vector2.zero;
             int fingers=ReadTouches(ref a,ref b);
             Gestures(fingers,a,point);
@@ -317,28 +580,33 @@ namespace __NAMESPACE__
                 button=-1;Vector2 center=fingers==1?a:(a+b)*.5f;
                 float separation=fingers>1?Vector2.Distance(a,b):0;
                 if(previousTouchCount==0)ignoredTouch=OverUI(a);
+                if(fingers>1&&previousTouchCount<2&&(OverUI(a)||OverUI(b)))ignoredTouch=true;
+                if(!ignoredTouch&&previousTouchCount==0&&fingers==1&&settings.touch?.Length>0&&settings.touch[0]==0)UpdateDepthPivot();
                 if(!ignoredTouch && previousTouchCount==fingers){
                     var d=center-previousPointer;d.y=-d.y;
-                    int mode=settings.touch[fingers==1?0:1];
-                    if(fingers==2 && settings.enableZoom && pinchDistance>.1f && separation>.1f){
-                        zoomScale*=Mathf.Pow(pinchDistance/separation,settings.zoomSpeed);zoomPoint=center;cursorZoom=true;
-                    }
-                    if(fingers==1 || mode==2 || mode==3)Drag(fingers==1?(mode==1?2:0):mode==2?2:0,d,height);
+                    TouchGesture(fingers,d,height,pinchDistance>.1f&&separation>.1f?separation/pinchDistance:1,center);
                 }
                 previousPointer=center;pinchDistance=separation;
             }else{
-                bool modifier=Modifier();
+                int mask=Modifiers();bool modifier=mask!=0;
                 if(button>=0&&!MouseHeld(button))button=-1;
                 if(button<0){
-                    for(int i=0;i<3;i++)if(MouseDown(i)&&!OverUI(point)){button=i;previousPointer=point;break;}
+                    for(int i=0;i<3;i++)if(MouseDown(i)&&!OverUI(point)){
+                        button=i;previousPointer=point;
+                        buttonAction=BeginPointer(i,(mask&1)!=0,(mask&2)!=0,(mask&4)!=0);break;
+                    }
                 }
                 if(button>=0){
-                    var d=point-previousPointer;d.y=-d.y;if(!tap)Drag(settings.mouse[button],d,height,modifier);
+                    var d=point-previousPointer;d.y=-d.y;
+                    if(!tap){
+                        if(settings.pointerActions?.Length==24)Drag(settings.livePointerModifiers?settings.pointerActions[mask*3+button]:buttonAction,d,height);
+                        else Drag(settings.mouse[button],d,height,modifier);
+                    }
                 }
                 var wheel=NativeSceneInput.Scroll();
                 if(wheel!=0&&!OverUI(point))Wheel(wheel,point);
                 previousPointer=point;
-                if(settings.keyPan && settings.keys!=null && settings.keys.Length==4){
+                if(!typing && settings.keyPan && settings.keys!=null && settings.keys.Length==4){
                     for(int i=0;i<4;i++)if(KeyDown(settings.keys[i])){
                         var d=i==0?Vector2.right:i==1?Vector2.up:i==2?Vector2.left:Vector2.down;
                         Drag(modifier?0:2,d*(modifier?1:settings.keyPanSpeed),height);
@@ -348,24 +616,19 @@ namespace __NAMESPACE__
             previousTouchCount=fingers;Step(Time.deltaTime,button<0 && fingers==0);
         }
 
-        static bool KeyDown(string name)
-        {
-            KeyCode key;
-            if(name=="ArrowLeft")key=KeyCode.LeftArrow;else if(name=="ArrowUp")key=KeyCode.UpArrow;
-            else if(name=="ArrowRight")key=KeyCode.RightArrow;else if(name=="ArrowDown")key=KeyCode.DownArrow;
-            else if(!Enum.TryParse(name!=null&&name.StartsWith("Key")?name.Substring(3):name,true,out key))return false;
-            return NativeSceneInput.Down(key);
-        }
+        static bool KeyDown(string name)=>NativeSceneInput.Down(NativeSceneInput.SourceKey(name));
 #if ENABLE_INPUT_SYSTEM && !ENABLE_LEGACY_INPUT_MANAGER
         static UnityEngine.InputSystem.Controls.ButtonControl Button(int i){var m=Mouse.current;return m==null?null:i==0?m.leftButton:i==1?m.middleButton:m.rightButton;}
         internal static bool MouseHeld(int i){var b=Button(i);return b!=null&&b.isPressed;}
         internal static bool MouseDown(int i){var b=Button(i);return b!=null&&b.wasPressedThisFrame;}
-        static bool Modifier(){var k=Keyboard.current;return k!=null&&(k.shiftKey.isPressed||k.ctrlKey.isPressed||k.leftMetaKey.isPressed||k.rightMetaKey.isPressed);}
+        static int Modifiers(){var k=Keyboard.current;return k==null?0:(k.shiftKey.isPressed?1:0)|(k.ctrlKey.isPressed?2:0)|(k.leftMetaKey.isPressed||k.rightMetaKey.isPressed?4:0);}
         static int ReadTouches(ref Vector2 a,ref Vector2 b){var t=Touchscreen.current;if(t==null)return 0;int n=0;foreach(var f in t.touches)if(f.press.isPressed){if(n++==0)a=f.position.ReadValue();else{b=f.position.ReadValue();break;}}return n;}
 #else
         internal static bool MouseHeld(int i){return Input.GetMouseButton(i==1?2:i==2?1:0);}
         internal static bool MouseDown(int i){return Input.GetMouseButtonDown(i==1?2:i==2?1:0);}
-        static bool Modifier(){return Input.GetKey(KeyCode.LeftShift)||Input.GetKey(KeyCode.RightShift)||Input.GetKey(KeyCode.LeftControl)||Input.GetKey(KeyCode.RightControl)||Input.GetKey(KeyCode.LeftCommand)||Input.GetKey(KeyCode.RightCommand);}
+        static int Modifiers(){return (Input.GetKey(KeyCode.LeftShift)||Input.GetKey(KeyCode.RightShift)?1:0)|
+            (Input.GetKey(KeyCode.LeftControl)||Input.GetKey(KeyCode.RightControl)?2:0)|
+            (Input.GetKey(KeyCode.LeftCommand)||Input.GetKey(KeyCode.RightCommand)?4:0);}
         static int ReadTouches(ref Vector2 a,ref Vector2 b){int n=Mathf.Min(Input.touchCount,2);if(n>0)a=Input.GetTouch(0).position;if(n>1)b=Input.GetTouch(1).position;return n;}
 #endif
     }

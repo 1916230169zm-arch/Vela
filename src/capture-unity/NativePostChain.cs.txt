@@ -1,0 +1,225 @@
+using System;
+using UnityEngine;
+#if UNITY_EDITOR
+using UnityEditor;
+#endif
+namespace __NAMESPACE__
+{
+    // Each pass has its own material. Only feedback buffers survive a frame.
+    [ExecuteAlways, DisallowMultipleComponent, RequireComponent(typeof(Camera))]
+    public sealed class NativePostChain : MonoBehaviour
+    {
+        [Serializable] public sealed class Binding {
+            public string property;
+            public int source; // -1 color, -2 previous frame, >=0 prior pass.
+        }
+        [Serializable] public sealed class Pass {
+            public Material material;
+            public Binding[] inputs;
+            public float scaleX,scaleY;
+            public int width,height;
+            public bool mipmaps,history;
+            [NonSerialized] internal RenderTexture previous,current;
+            [NonSerialized] internal Material runtime;
+            [NonSerialized] internal int lastReader;
+        }
+        public Pass[] passes;
+        [Tooltip("仅在合成链采样场景深度时请求相机深度纹理。")]
+        public bool requiresSceneDepth=true;
+        public bool sourceMips;
+        Camera eye;
+        double previousPreviewTime;
+        void OnEnable(){eye=GetComponent<Camera>();previousPreviewTime=Time.realtimeSinceStartupAsDouble;}
+        void OnPreCull(){
+            if(requiresSceneDepth&&eye&&(eye.depthTextureMode&DepthTextureMode.Depth)==0)
+                eye.depthTextureMode|=DepthTextureMode.Depth;
+        }
+        static void Drop(UnityEngine.Object x){
+            if(!x)return;
+            if(Application.isPlaying)Destroy(x);else DestroyImmediate(x);
+        }
+        void OnDisable(){
+            if(passes==null)return;
+            foreach(var p in passes)if(p!=null){
+                Drop(p.runtime);Drop(p.previous);Drop(p.current);
+                p.runtime=null;p.previous=p.current=null;
+            }
+        }
+        // A reused target must never alias a later read. Validate the editable
+        // graph before allocating anything and keep each slot to its last use.
+        static bool Prepare(Pass[] chain){
+            if(chain==null||chain.Length==0)return false;
+            for(int i=0;i<chain.Length;i++){
+                var p=chain[i];
+                if(p==null||!p.material||!p.material.shader||!p.material.shader.isSupported||p.inputs==null||
+                   p.history&&i==chain.Length-1)return false;
+                p.lastReader=i;
+                foreach(var b in p.inputs){
+                    if(b==null||string.IsNullOrEmpty(b.property)||b.source>=i||b.source< -2||
+                       b.source==-2&&!p.history)return false;
+                    if(b.source>=0)chain[b.source].lastReader=i;
+                }
+            }
+            return true;
+        }
+        static void ReturnBuffer(Pass p){
+            if(!p.history&&p.current){
+                RenderTexture.ReleaseTemporary(p.current);p.current=null;
+            }
+        }
+        static RenderTexture Buffer(Pass p,int width,int height){
+            // Scalar feedback (such as a luminance meter) accumulates tiny
+            // increments. Rounding every intermediate value to FP16 can stop
+            // convergence at high frame rates. Leave image buffers unchanged.
+            var format=width==1&&height==1&&SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.ARGBFloat)
+                ?RenderTextureFormat.ARGBFloat:RenderTextureFormat.ARGBHalf;
+            var tex=new RenderTexture(width,height,0,format,RenderTextureReadWrite.Linear){
+                name="Post process history",hideFlags=HideFlags.HideAndDontSave,
+                useMipMap=p.mipmaps,autoGenerateMips=p.mipmaps,
+                wrapMode=TextureWrapMode.Clamp,filterMode=p.mipmaps?FilterMode.Trilinear:FilterMode.Bilinear
+            };
+            tex.Create();return tex;
+        }
+        void OnRenderImage(RenderTexture source,RenderTexture dest){
+            if(!Prepare(passes)||!SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.ARGBHalf)){
+                Graphics.Blit(source,dest);return;
+            }
+            var frame=new Vector4(source.width,source.height,1f/source.width,1f/source.height);
+            var projection=eye.projectionMatrix.inverse;
+            var world=Matrix4x4.Scale(new Vector3(1,1,-1))*eye.cameraToWorldMatrix;
+            float delta=Time.deltaTime;
+            if(!Application.isPlaying){
+                // Edit-mode redraws can be sporadic and have no game clock.
+                // Advance feedback without starting gameplay or animation.
+                double now=Time.realtimeSinceStartupAsDouble;
+                delta=Mathf.Clamp((float)(now-previousPreviewTime),0,Time.maximumDeltaTime);
+                previousPreviewTime=now;
+            }
+            RenderTexture pyramid=null;
+            try{
+                if(sourceMips){
+                    var desc=new RenderTextureDescriptor(source.width,source.height,RenderTextureFormat.ARGBHalf,0){
+                        sRGB=false,useMipMap=true,autoGenerateMips=false,msaaSamples=1
+                    };
+                    pyramid=RenderTexture.GetTemporary(desc);
+                    pyramid.wrapMode=TextureWrapMode.Clamp;
+                    pyramid.filterMode=FilterMode.Trilinear;
+                    // Only the base level is initialized. Avoid a full-screen
+                    // sampling pass when the source already has the exact format.
+                    if(source.antiAliasing==1&&source.graphicsFormat==pyramid.graphicsFormat&&
+                       source.dimension==pyramid.dimension&&source.volumeDepth==1&&
+                       (SystemInfo.copyTextureSupport&UnityEngine.Rendering.CopyTextureSupport.Basic)!=0)
+                        Graphics.CopyTexture(source,0,0,pyramid,0,0);
+                    else Graphics.Blit(source,pyramid);
+                    pyramid.GenerateMips();
+                }
+                for(int i=0;i<passes.Length;i++){
+                    var p=passes[i];
+                    if(!p.runtime||p.runtime.shader!=p.material.shader){
+                        if(p.history){Drop(p.previous);Drop(p.current);p.previous=p.current=null;}
+                        Drop(p.runtime);p.runtime=new Material(p.material){hideFlags=HideFlags.HideAndDontSave};
+                    }else p.runtime.CopyPropertiesFromMaterial(p.material);
+                    var m=p.runtime;
+                    bool last=i==passes.Length-1;
+                    if(!last){
+                        int w=p.width==1?1:Mathf.Max(1,Mathf.RoundToInt(source.width*p.scaleX));
+                        int h=p.height==1?1:Mathf.Max(1,Mathf.RoundToInt(source.height*p.scaleY));
+                        if(p.history){
+                            if(!p.previous||!p.previous.IsCreated()||!p.current||!p.current.IsCreated()||p.previous.width!=w||
+                               p.previous.height!=h||p.previous.useMipMap!=p.mipmaps){
+                                Drop(p.previous);Drop(p.current);
+                                p.previous=Buffer(p,w,h);p.current=Buffer(p,w,h);
+                                var old=RenderTexture.active;
+                                try{RenderTexture.active=p.previous;GL.Clear(false,true,Color.clear);}
+                                finally{RenderTexture.active=old;}
+                            }
+                        }else{
+                            var desc=new RenderTextureDescriptor(w,h,RenderTextureFormat.ARGBHalf,0){
+                                sRGB=false,useMipMap=p.mipmaps,autoGenerateMips=p.mipmaps,msaaSamples=1
+                            };
+                            p.current=RenderTexture.GetTemporary(desc);
+                            p.current.wrapMode=TextureWrapMode.Clamp;
+                            p.current.filterMode=p.mipmaps?FilterMode.Trilinear:FilterMode.Bilinear;
+                        }
+                    }
+                    m.SetVector("_TuFrameSize",frame);
+                    m.SetMatrix("_TuInvProjection",projection);
+                    m.SetMatrix("_TuCamWorld",world);
+                    m.SetFloat("_SourceTime",Application.isPlaying?Time.time:0);
+                    m.SetFloat("_TuDeltaTime",delta);
+                    foreach(var b in p.inputs)
+                        m.SetTexture(b.property,b.source==-1?(pyramid?pyramid:source):b.source==-2?p.previous:passes[b.source].current);
+                    Graphics.Blit(source,last?dest:p.current,m,0);
+                    foreach(var b in p.inputs)if(b.source>=0&&passes[b.source].lastReader==i)
+                        ReturnBuffer(passes[b.source]);
+                    if(p.lastReader==i)ReturnBuffer(p);
+                }
+                foreach(var p in passes)if(p.history){var t=p.previous;p.previous=p.current;p.current=t;}
+            }finally{
+                if(pyramid)RenderTexture.ReleaseTemporary(pyramid);
+                foreach(var p in passes){
+                    if(p.runtime)foreach(var b in p.inputs)p.runtime.SetTexture(b.property,null);
+                    ReturnBuffer(p);
+                }
+            }
+        }
+#if UNITY_EDITOR
+        [Serializable] public sealed class Param{
+            public string property,buffer;
+            public int size;
+            public float[] value;
+        }
+        [Serializable] public sealed class Spec{
+            public string shader;
+            public int width,height;
+            public float scaleX,scaleY;
+            public bool mipmaps,history,sourceMips,beforeGrade;
+            public Param[] uniforms;
+        }
+        public static bool Install(Camera camera,Spec[] specs,string source,string directory){
+            if(specs==null||specs.Length<1||specs.Length>8||QualitySettings.activeColorSpace!=ColorSpace.Linear)return false;
+            var passes=new Pass[specs.Length];
+            bool committed=false,needsDepth=false;
+            try{
+                for(int i=0;i<specs.Length;i++){
+                    var s=specs[i];
+                    if(s?.uniforms==null||string.IsNullOrEmpty(s.shader)||s.scaleX<=0||s.scaleX>1||s.scaleY<=0||s.scaleY>1||
+                        !System.Text.RegularExpressions.Regex.IsMatch(s.shader,@"\APrograms/n[0-9]{1,10}\.shader\z"))return false;
+                    var sh=AssetDatabase.LoadAssetAtPath<Shader>(source+"/"+s.shader);
+                    if(!sh||ShaderUtil.ShaderHasError(sh))return false;
+                    var p=passes[i]=new Pass{material=new Material(sh){name="Composite "+i},
+                        width=s.width,height=s.height,scaleX=s.scaleX,scaleY=s.scaleY,history=s.history,mipmaps=s.mipmaps};
+                    var inputs=new System.Collections.Generic.List<Binding>();
+                    foreach(var u in s.uniforms){
+                        if(string.IsNullOrEmpty(u.property))return false;
+                        if(u.buffer=="depth"){needsDepth=true;continue;}
+                        if(!p.material.HasProperty(u.property))return false;
+                        if(u.size==0){
+                            int slot;
+                            if(u.buffer=="color")slot=-1;
+                            else if(u.buffer=="previous"&&s.history&&i<specs.Length-1)slot=-2;
+                            else if(!int.TryParse(u.buffer,out slot)||slot<0||slot>=i)return false;
+                            inputs.Add(new Binding{property=u.property,source=slot});
+                        }else if(u.value?.Length==u.size&&u.size>0&&u.size<=4){
+                            if(u.size==1)p.material.SetFloat(u.property,u.value[0]);
+                            else{var v=Vector4.zero;for(int j=0;j<u.size;j++)v[j]=u.value[j];p.material.SetVector(u.property,v);}
+                        }else return false;
+                    }
+                    p.inputs=inputs.ToArray();
+                }
+                for(int i=0;i<passes.Length;i++)AssetDatabase.CreateAsset(passes[i].material,directory+"/PostPass"+i+".mat");
+                camera.allowHDR=true;
+                var chain=camera.gameObject.AddComponent<NativePostChain>();
+                chain.passes=passes;chain.requiresSceneDepth=needsDepth;
+                chain.sourceMips=Array.Exists(specs,p=>p.sourceMips);
+                committed=true;return true;
+            }finally{
+                if(!committed){
+                    foreach(var p in passes)if(p!=null&&p.material&&!AssetDatabase.Contains(p.material))Drop(p.material);
+                    Debug.LogWarning("全屏合成链未能完整构建，保留基础材质与可用的调色。");
+                }
+            }
+        }
+#endif
+    }
+}

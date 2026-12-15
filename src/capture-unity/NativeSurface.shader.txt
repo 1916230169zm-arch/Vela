@@ -25,7 +25,22 @@ Properties {
  _NormalStrengthY("Normal strength Y",Float)=0
  _NormalU("Normal texture U",Vector)=(1,0,0,0)
  _NormalV("Normal texture V",Vector)=(0,1,0,0)
+ [HideInInspector]_BaseU("Base texture U",Vector)=(1,0,0,0)
+ [HideInInspector]_BaseV("Base texture V",Vector)=(0,1,0,0)
+ [HideInInspector]_RoughU("Rough texture U",Vector)=(1,0,0,0)
+ [HideInInspector]_RoughV("Rough texture V",Vector)=(0,1,0,0)
+ [HideInInspector]_MetalU("Metal texture U",Vector)=(1,0,0,0)
+ [HideInInspector]_MetalV("Metal texture V",Vector)=(0,1,0,0)
+ [HideInInspector]_EmissionU("Emission texture U",Vector)=(1,0,0,0)
+ [HideInInspector]_EmissionV("Emission texture V",Vector)=(0,1,0,0)
+ [HideInInspector]_NormalWrap("Normal texture wrap",Vector)=(1000,1000,0,0)
+ [HideInInspector]_RoughWrap("Rough texture wrap",Vector)=(1000,1000,0,0)
+ [HideInInspector]_MetalWrap("Metal texture wrap",Vector)=(1000,1000,0,0)
+ [HideInInspector]_EmissionWrap("Emission texture wrap",Vector)=(1000,1000,0,0)
  [Toggle]_FlatShading("Flat shading",Float)=0
+ _FinishBand("Height limits and surface roughness",Vector)=(0,0,0,0)
+ _DetailBand("Relief height and angular footprint",Vector)=(0,0,0,0)
+ _DetailCycles("Directional cycles per UV",Vector)=(0,0,0,0)
  [HideInInspector]_LinearData("Linear normal roughness metalness",Vector)=(0,0,0,0)
  _NormalMap("Normal RGB",2D)="bump"{} _NormalStrength("Normal strength",Float)=0
  _RoughMap("Roughness (green)",2D)="white"{} _Roughness("Roughness",Range(0,1))=.8
@@ -42,6 +57,7 @@ Properties {
  _Unlit("Unlit",Float)=0 _Flip("Flip V",Float)=0
  _ShadowFraction("Direct light in sampled surface",Range(0,1))=0
  [Toggle]_SunReceiver("Receive directional shadows",Float)=1
+ [Enum(UnityEngine.Rendering.CullMode)]_ShadowCull("Light depth culling",Float)=0
  _CapturedSun("Captured direct radiance",Vector)=(0,0,0,0)
  _EnvironmentSky("Environment upper radiance",Vector)=(0,0,0,0)
  _EnvironmentGround("Environment lower radiance",Vector)=(0,0,0,0)
@@ -74,6 +90,7 @@ SubShader {
  Cull [_Cull] ZWrite [_ZWrite] ZTest [_DepthMode] Blend [_SrcBlend] [_DstBlend], One [_DstBlend]
  CGPROGRAM
  #pragma target 3.0
+ #pragma target 4.5 THREE_NATIVE_SUN
  #pragma surface surf Standard fullforwardshadows vertex:vert finalcolor:finishColor nofog exclude_path:deferred addshadow keepalpha
  #pragma multi_compile_fog
  #pragma multi_compile_instancing
@@ -86,6 +103,7 @@ SubShader {
  sampler2D _MainTex,_NormalMap,_EmissionMap,_MetalMap,_RoughMap;
  float4 _Tint,_Emission,_OpacityU,_OpacityV,_OpacityOptions,_OpacityTex_TexelSize;
  sampler2D _OpacityTex;float _NormalStrengthY,_FlatShading;
+ float4 _FinishBand,_DetailBand,_DetailCycles;
  float4 _LinearData;
  sampler2D _SourceView;
  sampler2D _PlanarBase,_PlanarOptics,_PlanarReflectionTex;
@@ -120,30 +138,7 @@ SubShader {
  float4 _LocalLights___IMPORT_ID__Filter[2];
  #if defined(THREE_NATIVE_SUN) && !defined(THREE_SOURCE_VIEW) && !defined(THREE_LIVE_PLANAR)
  #define USE_SOURCE_SUN
- float _SunReceiver;
- float4 _SourceSun___IMPORT_ID__Color,_SourceSun___IMPORT_ID__Dir,_SourceSun___IMPORT_ID__Filter;
- float4x4 _SourceSun___IMPORT_ID__VP;
- sampler2D _SourceSun___IMPORT_ID__Map;
- float visibility(float3 world,float3 n){
-     float amount=_SunReceiver*_SourceSun___IMPORT_ID__Color.a;
-     if(amount<=0)return 1;
-     float4 f=_SourceSun___IMPORT_ID__Filter;
-     float4 p=mul(_SourceSun___IMPORT_ID__VP,float4((world+n*f.w)*float3(1,1,-1),1));
-     float3 uv=p.xyz/max(1e-6,p.w);
-     if(any(uv<0)||any(uv>1))return 1;
-     float z=uv.z+f.z;
-     float sample0=step(z,tex2Dlod(_SourceSun___IMPORT_ID__Map,float4(uv.xy,0,0)).r);
-     if(f.x<=0)return lerp(1,sample0,amount);
-     // Compare depths before filtering. Offsets are in source-light texels,
-     // independent of the scene camera and the Unity cascade distances.
-     float sum=sample0;
-     [unroll] for(int k=0;k<8;k++){
-         float a=k*2.39996323;
-         float2 delta=float2(cos(a),sin(a))*sqrt((k+.5)/8.)*f.xy;
-         sum+=step(z,tex2Dlod(_SourceSun___IMPORT_ID__Map,float4(uv.xy+delta,0,0)).r);
-     }
-     return lerp(1,sum/9.,amount);
- }
+ #include "NativeSun.cginc"
  float3 directSun(float3 world,float3 n,float3 biasNormal,float3 baseColor,float metal,float roughness){
      float3 l=_SourceSun___IMPORT_ID__Dir.xyz;
      float nl=saturate(dot(n,l));
@@ -224,7 +219,7 @@ SubShader {
  float4 _MainTex_ST;
  float4 _SpriteFrame;
  float _FixedSprite;
- struct Input {float4 dataTint;float3 worldPos;float2 sourceUV;float4 sceneNormal;};
+ struct Input {float4 dataTint;float3 worldPos;float4 sourceUV;float4 sceneNormal;};
  void vert(inout appdata_full v,out Input o){
      UNITY_INITIALIZE_OUTPUT(Input,o);UNITY_SETUP_INSTANCE_ID(v);
      if(_SpriteFrame.w>.5){
@@ -236,7 +231,7 @@ SubShader {
          float3 p=anchor+UNITY_MATRIX_V._m00_m01_m02*(cs*d.x-sn*d.y)+UNITY_MATRIX_V._m10_m11_m12*(sn*d.x+cs*d.y);
          v.vertex=mul(unity_WorldToObject,float4(p,1));
      }
-     o.sourceUV=v.texcoord.xy;
+     o.sourceUV=float4(v.texcoord.xy,v.texcoord1.xy);
      o.sceneNormal=float4(UnityObjectToWorldNormal(v.normal),-UnityObjectToViewPos(v.vertex).z);
      o.dataTint=lerp(float4(1,1,1,1),v.color,_UseColor)*UNITY_ACCESS_INSTANCED_PROP(Props,_InstanceColor);
  }
@@ -267,6 +262,25 @@ SubShader {
      if(mode==1002)return clamp(1-abs(frac(u*.5)*2-1),halfTexel,1-halfTexel);
      return u;
  }
+ float4 _BaseU,_BaseV;
+ float4 _NormalMap_ST,_NormalMap_TexelSize,_NormalWrap;
+ float4 _RoughMap_ST,_RoughMap_TexelSize,_RoughWrap,_RoughU,_RoughV;
+ float4 _MetalMap_ST,_MetalMap_TexelSize,_MetalWrap,_MetalU,_MetalV;
+ float4 _EmissionMap_ST,_EmissionMap_TexelSize,_EmissionWrap,_EmissionU,_EmissionV;
+ // U.w = 1 selects UV0, 2 selects UV1. V.w flips the uploaded image
+ // after the matrix, without changing the normal map's cotangent basis.
+ float2 transformMapUV(float4 coords,float4 rowU,float4 rowV,float4 st){
+     float3 p=float3(rowU.w>1.5?coords.zw:coords.xy,1);
+     return float2(dot(rowU.xyz,p),dot(rowV.xyz,p))*st.xy+st.zw;
+ }
+ float2 wrapMapUV(float2 p,float flip,float2 modes,float2 texel){
+     if(flip>.5)p.y=1-p.y;
+     return float2(wrapped(p.x,modes.x,.5*texel.x),wrapped(p.y,modes.y,.5*texel.y));
+ }
+ float2 textureSlotUV(float4 coords,float2 fallbackUV,float4 rowU,float4 rowV,float4 st,float2 modes,float2 texel){
+     if(rowU.w<.5)return fallbackUV;
+     return wrapMapUV(transformMapUV(coords,rowU,rowV,st),rowV.w,modes,texel);
+ }
  float4 _MainTex_TexelSize;
  float _ClipCount___IMPORT_ID__;
  float4 _ClipPlanes___IMPORT_ID__[8];
@@ -278,10 +292,19 @@ SubShader {
              if(plane<_ClipCount___IMPORT_ID__)clip(dot(_ClipPlanes___IMPORT_ID__[plane],clipWorld));
      }
      #endif
-     float2 uv=TRANSFORM_TEX(i.sourceUV,_MainTex);
+     float2 uv=transformMapUV(i.sourceUV,_BaseU,_BaseV,_MainTex_ST);
      uv.y=lerp(uv.y,1-uv.y,_Flip);
      float2 wrappedUV=float2(wrapped(uv.x,_WrapS,.5*_MainTex_TexelSize.x),wrapped(uv.y,_WrapT,.5*_MainTex_TexelSize.y));
      float4 tex=tex2D(_MainTex,wrappedUV);
+     float detailWeight=1;
+     if(_DetailBand.y>_DetailBand.x){
+         float footprint=fwidth(dot(uv,_DetailCycles.xy)*6.2831853);
+         float height=mul(unity_WorldToObject,float4(i.worldPos,1)).y;
+         detailWeight=smoothstep(_DetailBand.x,_DetailBand.y,height)*
+             (1-smoothstep(_DetailBand.z,_DetailBand.w,footprint));
+         tex.rgb=lerp(displayColor(tex.aaa),tex.rgb,detailWeight);
+         tex.a=1;
+     }
      #if defined(THREE_SOURCE_VIEW)
      float4 localPoint=mul(unity_WorldToObject,float4(i.worldPos,1));
      float clipW=dot(_SourceViewW,localPoint);
@@ -322,8 +345,7 @@ SubShader {
      #endif
      s.Alpha=tex.a*_Tint.a*i.dataTint.a;
      if(_OpacityOptions.w>.5){
-         float3 coords=float3(i.sourceUV,1);
-         float2 a=float2(dot(_OpacityU.xyz,coords),dot(_OpacityV.xyz,coords));
+         float2 a=transformMapUV(i.sourceUV,_OpacityU,_OpacityV,float4(1,1,0,0));
          if(_OpacityOptions.z>.5)a.y=1-a.y;
          a=float2(wrapped(a.x,_OpacityOptions.x,.5*_OpacityTex_TexelSize.x),wrapped(a.y,_OpacityOptions.y,.5*_OpacityTex_TexelSize.y));
          s.Alpha*=dataChannels(tex2D(_OpacityTex,a).rgb).g;
@@ -338,44 +360,55 @@ SubShader {
          if(dot(face,face)>1e-20)
              i.sceneNormal.xyz=normalize(face)*(dot(face,biasNormal)<0?-1:1);
      }
-     if(_Cull==0&&dot(i.sceneNormal.xyz,_WorldSpaceCameraPos-i.worldPos)<0)
-         i.sceneNormal.xyz=-i.sceneNormal.xyz;
+     bool reverseFace=_Cull==0&&dot(i.sceneNormal.xyz,_WorldSpaceCameraPos-i.worldPos)<0;
+     if(reverseFace)i.sceneNormal.xyz=-i.sceneNormal.xyz;
      s.Albedo=color*(1-_Unlit);
-     s.Emission=color*_Unlit+displayColor(_Emission.rgb)*tex2D(_EmissionMap,uv).rgb;
+     float2 glowUV=textureSlotUV(i.sourceUV,uv,_EmissionU,_EmissionV,_EmissionMap_ST,_EmissionWrap.xy,_EmissionMap_TexelSize.xy);
+     s.Emission=color*_Unlit+displayColor(_Emission.rgb)*tex2D(_EmissionMap,glowUV).rgb;
      bool detailedEnvironment=false;
      #if defined(UNITY_PASS_FORWARDBASE) && !defined(THREE_LIVE_PLANAR) && !defined(THREE_SOURCE_VIEW)
      detailedEnvironment=_HasEnvironmentProbe>.5&&_Unlit<.5&&_GlassTransmission<=0&&_LiveGloss<.5;
      #endif
+     // Apply the sampled metalness to diffuse environment light as well as direct light.
+     float metalChannel=1,roughChannel=1;
+     if(_HasMetalMap>.5){
+         float2 metalUV=textureSlotUV(i.sourceUV,uv,_MetalU,_MetalV,_MetalMap_ST,_MetalWrap.xy,_MetalMap_TexelSize.xy);
+         float3 m=tex2D(_MetalMap,metalUV).rgb;
+         metalChannel=_LinearData.z>.5?m.b:dataChannels(m).b;
+     }
+     if(_HasRoughMap>.5){
+         float2 roughUV=textureSlotUV(i.sourceUV,uv,_RoughU,_RoughV,_RoughMap_ST,_RoughWrap.xy,_RoughMap_TexelSize.xy);
+         float3 r=tex2D(_RoughMap,roughUV).rgb;
+         roughChannel=_LinearData.y>.5?r.g:dataChannels(r).g;
+     }
+     s.Metallic=_Metallic*metalChannel*(1-_Unlit);
      if(!detailedEnvironment && _EnvironmentSky.w>.5 && _Unlit<.5){
          float3 axis=Unity_SafeNormalize(i.sceneNormal.xyz);
          float2 h=axis.xz*rsqrt(max(1e-10,dot(axis.xz,axis.xz)));
          float3 horizon=_EnvironmentEquator.rgb+h.x*_HorizonX.rgb+h.y*_HorizonZ.rgb+(h.x*h.x-h.y*h.y)*_HorizonAxes.rgb;
          float3 hemi=lerp(max(0,horizon),axis.y<0?_EnvironmentGround.rgb:_EnvironmentSky.rgb,saturate(abs(axis.y)));
-         float3 ibl=hemi*lerp(1.,.04,_Metallic)*(1+_EnvironmentDelta___IMPORT_ID__);
+         float3 ibl=hemi*lerp(1.,.04,s.Metallic)*(1+_EnvironmentDelta___IMPORT_ID__);
          #if defined(UNITY_COLORSPACE_GAMMA)
          // Add the diffuse term in radiance space. ForwardAdd contains only direct light.
          ibl=LinearToGammaSpace(ibl+.18)-LinearToGammaSpace(float3(.18,.18,.18));
          #endif
          s.Emission+=color*max(0,ibl);
      }
-     float metalChannel=1,roughChannel=1;
-     if(_HasMetalMap>.5){
-         float3 m=tex2D(_MetalMap,uv).rgb;
-         metalChannel=_LinearData.z>.5?m.b:dataChannels(m).b;
-     }
-     if(_HasRoughMap>.5){
-         float3 r=tex2D(_RoughMap,uv).rgb;
-         roughChannel=_LinearData.y>.5?r.g:dataChannels(r).g;
-     }
-     s.Metallic=_Metallic*metalChannel*(1-_Unlit);
      s.Smoothness=(1-saturate(_Roughness*roughChannel))*(1-_Unlit);
-     float2 normalUV=_NormalU.w>.5?float2(dot(_NormalU.xyz,float3(i.sourceUV,1)),dot(_NormalV.xyz,float3(i.sourceUV,1))):uv;
+     if(_FinishBand.y>_FinishBand.x){
+         float height=mul(unity_WorldToObject,float4(i.worldPos,1)).y;
+         float film=1-smoothstep(_FinishBand.x,_FinishBand.y,height);
+         float finish=lerp(_FinishBand.z,_FinishBand.w,film);
+         s.Smoothness=lerp(s.Smoothness,1-saturate(finish),film);
+         detailWeight*=1-film;
+     }
+     float2 normalUV=_NormalU.w>.5?transformMapUV(i.sourceUV,_NormalU,_NormalV,_NormalMap_ST):uv;
+     s.Normal=float3(0,0,1);
      if(_NormalStrength!=0 || _NormalStrengthY!=0){
-         float2 sampleUV=normalUV;
-         if(_NormalV.w>.5)sampleUV.y=1-sampleUV.y;
+         float2 sampleUV=wrapMapUV(normalUV,_NormalV.w,_NormalWrap.xy,_NormalMap_TexelSize.xy);
          float3 sampleNormal=tex2D(_NormalMap,sampleUV).rgb;
          float3 n=(_LinearData.x>.5?sampleNormal:dataChannels(sampleNormal))*2-1;
-         s.Normal=normalize(float3(n.xy*float2(_NormalStrength,_NormalStrengthY),n.z));}
+         s.Normal=normalize(float3(n.xy*float2(_NormalStrength,_NormalStrengthY)*lerp(.25,1,detailWeight),n.z));}
      #if defined(UNITY_PASS_FORWARDBASE)
      if(!detailedEnvironment && _GlossSky.a>.5 && _GlassTransmission<=0 && _Unlit<.5 && _LiveGloss<.5){
          // A black dielectric probe already includes its .04 normal-incidence
@@ -485,6 +518,8 @@ SubShader {
          s.Alpha*=1-passLight;
      }
      #endif
+     // Standard consumes tangent-space normals after custom world lighting.
+     if(reverseFace)s.Normal=-s.Normal;
  }
  sampler3D _Atmosphere;
  float4 _AtmosphereGrid;
@@ -499,12 +534,14 @@ SubShader {
          float2 coord=pr.xy/max(pr.w,.00001)*.5+.5;
          float3 reflected=tex2D(_PlanarReflectionTex,saturate(coord)).rgb;
          float facing=saturate(abs(dot(normalize(i.sceneNormal.xyz),normalize(_WorldSpaceCameraPos-i.worldPos))));
-         float f=lerp(.04,1,saturate(_Metallic));
-         color.rgb=lerp(color.rgb,reflected,saturate((1-_Roughness)*lerp(f,1,pow(1-facing,2))));
+         float f=lerp(.04,1,saturate(s.Metallic));
+         color.rgb=lerp(color.rgb,reflected,saturate(s.Smoothness*lerp(f,1,pow(1-facing,2))));
      }
      if(_ShadowFraction>0){
          float shadow=1;
-         #if defined(SHADOWS_SCREEN)
+         #if defined(USE_SOURCE_SUN)
+         shadow=visibility(i.worldPos,Unity_SafeNormalize(i.sceneNormal.xyz));
+         #elif defined(SHADOWS_SCREEN)
          // A surface input only consumed by finalcolor can be zero-filled by
          // the surface compiler. Reproject the actual world-space fragment.
          float4 projectedShadow=ComputeScreenPos(UnityWorldToClipPos(i.worldPos));
@@ -515,7 +552,11 @@ SubShader {
          // Change only the direct fraction when the main light changes.
          float3 ratio=1;
          if(_CapturedSun.a>.5){
+             #if defined(USE_SOURCE_SUN)
+             float3 now=max(0,_SourceSun___IMPORT_ID__Color.rgb);
+             #else
              float3 now=max(0,_LightColor0.rgb);
+             #endif
              #if defined(UNITY_COLORSPACE_GAMMA)
              now=GammaToLinearSpace(now/max(.00001,max(now.r,max(now.g,now.b))))*max(now.r,max(now.g,now.b));
              #endif

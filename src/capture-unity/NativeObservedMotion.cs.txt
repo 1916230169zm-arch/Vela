@@ -25,8 +25,10 @@ namespace __NAMESPACE__
         public ObservedMode mode;
         public ObservedWave wave;
         public ObservedWave[] axes;
+        public bool uniformWave;
         [Tooltip("局部坐标的每秒变化，旋转使用局部轴向量（弧度/秒）。")]
         public Vector3 rate;
+        [Min(0)] public float delay;
         public bool absolute;
         public float loopStart;
         public Vector3 loopAxis;
@@ -42,6 +44,8 @@ namespace __NAMESPACE__
         [NonSerialized] internal Quaternion orientation;
         [NonSerialized] internal double phase;
         [NonSerialized] internal float speed=1;
+        [NonSerialized] internal bool controlled;
+        [NonSerialized] internal int segment;
     }
 
     public sealed class NativeObservedMotion : MonoBehaviour
@@ -53,12 +57,18 @@ namespace __NAMESPACE__
         private static readonly int TintId=Shader.PropertyToID("_Tint");
         private double elapsed;
         public double Elapsed { get { return elapsed; } }
-        private readonly HashSet<Transform> controlled=new HashSet<Transform>();
         public bool paused;
-        public void TakeControl(Transform target){
-            if(target)controlled.Add(target);
+        private void SetControl(Transform target,bool value,ObservedProperty[] properties){
+            if(!target||tracks==null)return;
+            foreach(var track in tracks){
+                if(track.target!=target)continue;
+                // Legacy callers take over the whole object except for scale.
+                if(properties==null||properties.Length==0 ? track.property!=ObservedProperty.Scale :
+                   Array.IndexOf(properties,track.property)>=0)track.controlled=value;
+            }
         }
-        public void ReleaseControl(Transform target){if(target)controlled.Remove(target);}
+        public void TakeControl(Transform target,params ObservedProperty[] properties){SetControl(target,true,properties);}
+        public void ReleaseControl(Transform target,params ObservedProperty[] properties){SetControl(target,false,properties);}
         public void SetRate(Transform target,float rate){
             foreach(var track in tracks)if(track.target==target)track.speed=rate;
         }
@@ -98,12 +108,16 @@ namespace __NAMESPACE__
             if(!started || paused || seconds<=0)return;
             this.elapsed+=seconds;
             foreach(var track in tracks) {
-                if(!track.target)continue;
-                var elapsed=track.phase+=seconds*track.speed;
-                if(track.property!=ObservedProperty.Scale&&controlled.Contains(track.target))continue;
+                if(!track.target||track.controlled)continue;
+                track.phase+=seconds*track.speed;
+                var elapsed=track.delay>0?Math.Max(0,track.phase-track.delay):track.phase;
                 if(track.mode==ObservedMode.RotationRate){
                     float angle=(float)((elapsed*track.rate.magnitude*Mathf.Rad2Deg)%360.0);
                     track.target.localRotation=track.orientation*Quaternion.AngleAxis(angle,track.rate.normalized);
+                    continue;
+                }
+                if(track.mode==ObservedMode.Harmonic&&track.property==ObservedProperty.Quaternion){
+                    track.target.localRotation=track.rotations[0]*Quaternion.AngleAxis(track.wave.Evaluate(elapsed)*Mathf.Rad2Deg,track.loopAxis);
                     continue;
                 }
                 Vector3 offset;
@@ -118,10 +132,17 @@ namespace __NAMESPACE__
                     }
                     if(track.mode==ObservedMode.PingPong)cursor=length-Math.Abs(elapsed%(2*length)-length);
                     float time=(float)cursor;
-                    int i=Array.BinarySearch(track.times,time);
-                    i=Mathf.Clamp(i>=0?i:~i-1,0,last-1);
+                    int i=track.segment;
+                    // Most frames either stay in the current interval or advance one.
+                    // Seek on wraps, large time steps and restarts.
+                    if(i+1<last&&time>=track.times[i+1])i++;
+                    if(time<track.times[i]||(i+1<last&&time>=track.times[i+1])){
+                        int index=Array.BinarySearch(track.times,time);
+                        i=Mathf.Clamp(index>=0?index:~index-1,0,last-1);
+                    }
+                    track.segment=i;
                     float blend=Mathf.InverseLerp(track.times[i],track.times[i+1],time);
-                    if(track.steps!=null && Array.BinarySearch(track.steps,i)>=0)blend=0;
+                    if(track.steps?.Length>0 && time<track.times[i+1] && Array.BinarySearch(track.steps,i)>=0)blend=0;
                     if(track.property==ObservedProperty.Visibility){
                         bool visible=track.vectors[time>=length?last:i].x>.5f;
                         if(track.target.gameObject.activeSelf!=visible)track.target.gameObject.SetActive(visible);
@@ -138,7 +159,8 @@ namespace __NAMESPACE__
                     }
                     var sampleValue=Vector3.Lerp(track.vectors[i],track.vectors[i+1],blend);
                     if(track.mode==ObservedMode.Harmonic && track.axes?.Length==3){
-                        sampleValue=new Vector3(track.axes[0].Evaluate(elapsed),track.axes[1].Evaluate(elapsed),track.axes[2].Evaluate(elapsed));
+                        float x=track.axes[0].Evaluate(elapsed);
+                        sampleValue=track.uniformWave?new Vector3(x,x,x):new Vector3(x,track.axes[1].Evaluate(elapsed),track.axes[2].Evaluate(elapsed));
                         if(track.property==ObservedProperty.Position)sampleValue.z=-sampleValue.z;
                     }
                     if(track.property==ObservedProperty.Opacity&&elapsed>length&&track.wave?.terms?.Length>0)
@@ -174,13 +196,14 @@ namespace __NAMESPACE__
 #if UNITY_EDITOR
     [Serializable] public sealed class ObservedTrackData {
         public string node,property,mode;
+        public bool uniformWave;
         public ObservedWave wave;
         public ObservedWave[] axes;
-        public float decay;
+        public float decay,delay;
         public bool absolute;
         public float loopStart;
         public int[] steps;
-        public float[] rate,times,values,baseRotation,loopTurn;
+        public float[] rate,times,values,baseRotation,loopTurn,spinAxis;
     }
     public static class NativeObservedMotionBuilder
     {
@@ -208,10 +231,14 @@ namespace __NAMESPACE__
             foreach(var data in input){
                 if(!nodes.TryGetValue(data.node,out var target)||!Enum.TryParse(data.property,true,out ObservedProperty property)||
                     !Enum.TryParse(data.mode,true,out ObservedMode mode)||controllers.Exists(c=>Driven(c,target,property)))continue;
-                var t=new ObservedTransformTrack{target=target,property=property,mode=mode,absolute=data.absolute,steps=data.steps,loopStart=data.loopStart,wave=data.wave};
-                if(mode==ObservedMode.Harmonic){
+                var t=new ObservedTransformTrack{target=target,property=property,mode=mode,absolute=data.absolute,delay=Mathf.Max(0,data.delay),steps=data.steps,loopStart=data.loopStart,wave=data.wave};
+                if(mode==ObservedMode.Harmonic&&property==ObservedProperty.Quaternion){
+                    var axis=data.spinAxis;
+                    if(axis?.Length!=3||data.wave?.terms==null||data.wave.terms.Length==0)continue;
+                    t.loopAxis=new Vector3(-axis[0],-axis[1],axis[2]).normalized;
+                }else if(mode==ObservedMode.Harmonic){
                     if(data.axes?.Length!=3||Array.Exists(data.axes,w=>w==null||w.terms==null))continue;
-                    t.axes=data.axes;
+                    t.axes=data.axes;t.uniformWave=data.uniformWave;
                 }
                 var turn=data.loopTurn;
                 if(mode==ObservedMode.Loop&&property==ObservedProperty.Quaternion&&turn?.Length==4){

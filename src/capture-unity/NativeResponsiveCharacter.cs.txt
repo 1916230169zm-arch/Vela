@@ -1,0 +1,486 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace __NAMESPACE__
+{
+    // Local, camera-relative motion measured after activation. No reference
+    // to the source page is retained. All bindings and joint clips are editable.
+    [DisallowMultipleComponent]
+    public sealed class NativeResponsiveCharacter : MonoBehaviour
+    {
+        [Serializable] public class Button {
+            public string code;
+            public KeyCode key;
+        }
+        [Serializable] public sealed class Move : Button { public int x,z; }
+        [Serializable] public sealed class Modifier : Button { public float gain; }
+        [Serializable] public sealed class SpeedRamp {
+            public int hz;
+            public float acceleration,braking,oneSecondDistance;
+        }
+        [Serializable] public sealed class CameraTrack { public float period; public float[] data; }
+        [Serializable] public sealed class Jump : Button {
+            public float height,duration,viewHeight;
+            public float[] heights;
+            public Stride clip;
+            public CameraTrack cameraTrack;
+        }
+        [Serializable] public sealed class Offset { public float x,z; }
+        [Serializable] public sealed class Joint {
+            public string node;
+            public Transform target;
+            public float[] data;
+            [NonSerialized] public Vector3 home;
+            [NonSerialized] public Quaternion orientation;
+            public Vector3 Local(int index){
+                int i=index*7;return new Vector3(data[i],data[i+1],data[i+2]);
+            }
+            public Quaternion Rotation(int index){
+                int i=index*7+3;return new Quaternion(data[i],data[i+1],data[i+2],data[i+3]).normalized;
+            }
+        }
+        [Serializable] public sealed class Stride : Button {
+            public float period;
+            public int frames;
+            public Joint[] joints;
+            public float[] root;
+        }
+        [Serializable] public sealed class Repeat {
+            public float start,end;
+            public Stride clip;
+        }
+        // clip.code is the original action. The button attached to the
+        // transition is a separately observed second input.
+        [Serializable] public sealed class Chain : Button {
+            public float start,end;
+            public Stride clip;
+        }
+        [Serializable] public sealed class JumpTransition : Button {
+            public float start,end,launch;
+        }
+        [Serializable] public sealed class Profile {
+            public string node,cameraNode;
+            public bool firstPerson,turn,normalize,follow,pointerLock;
+            public string legacyMouseX,legacyMouseY;
+            public Vector2 legacyMouseUnits;
+            public float speed,response,heading,followRate,offsetY,lookX,lookY;
+            public Offset offset;
+            public Move[] keys;
+            public Modifier[] modifiers;
+            public SpeedRamp ramp;
+            public Stride stride;
+            public Stride[] actions;
+            public Repeat[] repeats;
+            public Chain[] chains;
+            public JumpTransition[] jumpTransitions;
+            public Jump jump;
+            public NativeFreeCamera.WalkArea walkArea;
+        }
+        public Profile profile;
+        public Camera view;
+        public bool Airborne=>jumpTime>=0;
+        public float WalkPhase=>phase;
+        public string ActiveAction=>Chaining?chain.code:active?.code??"";
+        bool Continuing=>active!=null&&active==continuation;
+        public bool Repeating=>Continuing&&chain==null;
+        public bool Chaining=>Continuing&&chain!=null;
+        public bool JumpBuffered=>jumpDeadline>=0;
+        public bool useWalkArea=true;
+        Stride active,queued,continuation;
+        Chain chain;
+        float actionTime,eyeTime=-1,jumpDeadline=-1;
+        Vector3 rootDelta,groundEye;
+        Quaternion actionStart,baseLook;
+        int lookButton=2;
+        readonly HashSet<KeyCode> injected=new HashSet<KeyCode>();
+        readonly HashSet<Transform> walkingJoints=new HashSet<Transform>();
+        NativeInteractionUI ui;
+        Vector3 origin,homeEye,position,velocity;
+        Vector3 previousTarget,eyeCarry;
+        float rampTime,takeoffY,carryPitch;
+        Quaternion initial,homeLook;
+        Vector2 pointer;
+        float yaw,pitch,homePitch,jumpTime=-1,phase,weight;
+        bool poll,dragging,pending,ownsCursor;
+        int captureFrame=-1;
+        public bool HasPointerLock=>ownsCursor&&Cursor.lockState==CursorLockMode.Locked;
+
+        public static void Install(Profile p,Dictionary<string,Transform> nodes,Camera camera){
+            if(!nodes.TryGetValue(p.node,out var body)||!nodes.TryGetValue(p.cameraNode,out var eye)||
+               !camera||eye!=camera.transform||(body==eye)!=p.firstPerson||!(p.speed>0)||p.keys?.Length<4||p.keys==null)
+                throw new System.IO.InvalidDataException("角色输入参数或节点无效。");
+            foreach(var key in p.keys)key.key=NativeSceneInput.SourceKey(key.code);
+            foreach(var mod in p.modifiers??Array.Empty<Modifier>())mod.key=NativeSceneInput.SourceKey(mod.code);
+            if(p.jump!=null)p.jump.key=NativeSceneInput.SourceKey(p.jump.code);
+            void Bind(Stride clip){
+                if(clip?.joints==null)return;
+                var active=new List<Joint>();
+                foreach(var j in clip.joints){
+                    if(!nodes.TryGetValue(j.node,out var t)||!t.IsChildOf(body)||t==body||
+                       j.data==null||clip.frames<2||clip.period<=0||j.data.Length!=clip.frames*7)continue;
+                    j.target=t;active.Add(j);
+                }
+                clip.joints=active.ToArray();
+                clip.key=NativeSceneInput.SourceKey(clip.code);
+            }
+            Bind(p.stride);Bind(p.jump?.clip);
+            foreach(var a in p.actions??Array.Empty<Stride>())Bind(a);
+            foreach(var branch in p.repeats??Array.Empty<Repeat>())Bind(branch?.clip);
+            foreach(var edge in p.chains??Array.Empty<Chain>())if(edge!=null){
+                Bind(edge.clip);
+                edge.key=NativeSceneInput.SourceKey(edge.code);
+            }
+            foreach(var change in p.jumpTransitions??Array.Empty<JumpTransition>())
+                if(change!=null)change.key=NativeSceneInput.SourceKey(change.code);
+            var motor=body.gameObject.AddComponent<NativeResponsiveCharacter>();
+            motor.profile=p;motor.view=camera;
+        }
+        void Start(){
+            if(!view||profile==null){enabled=false;return;}
+            foreach(var root in gameObject.scene.GetRootGameObjects()){
+                ui=root.GetComponentInChildren<NativeInteractionUI>(true);
+                if(ui)break;
+            }
+            origin=position=transform.localPosition;initial=transform.localRotation;
+            groundEye=homeEye=view.transform.localPosition;baseLook=homeLook=view.transform.localRotation;
+            Remember(profile.stride);Remember(profile.jump?.clip);
+            foreach(var branch in profile.repeats??Array.Empty<Repeat>())Remember(branch?.clip);
+            foreach(var edge in profile.chains??Array.Empty<Chain>())Remember(edge?.clip);
+            foreach(var j in profile.stride?.joints??Array.Empty<Joint>())if(j.target)walkingJoints.Add(j.target);
+            foreach(var a in profile.actions??Array.Empty<Stride>()){
+                Remember(a);
+                if(a.key==KeyCode.Mouse1)lookButton=1;
+            }
+            ReadAngles();
+        }
+        void OnValidate(){profile?.walkArea?.surface?.Invalidate();}
+        static void Remember(Stride clip){
+            foreach(var j in clip?.joints??Array.Empty<Joint>())if(j.target){
+                j.home=j.target.localPosition;j.orientation=j.target.localRotation;
+            }
+        }
+        static void Restore(Stride clip){
+            foreach(var j in clip?.joints??Array.Empty<Joint>())
+                if(j.target)j.target.SetLocalPositionAndRotation(j.home,j.orientation);
+        }
+        void ReadAngles(){
+            var d=homeLook*Vector3.forward;
+            yaw=Mathf.Atan2(d.x,d.z);homePitch=pitch=-Mathf.Asin(Mathf.Clamp(d.y,-1,1));
+        }
+        void Unlock(){
+            if(HasPointerLock)Cursor.lockState=CursorLockMode.None;
+            ownsCursor=false;
+        }
+        void Release(){Unlock();injected.Clear();pending=dragging=false;queued=null;jumpDeadline=-1;velocity=Vector3.zero;rampTime=0;}
+        public void ResetPose(){
+            Release();ReadAngles();position=origin;jumpTime=-1;phase=weight=0;
+            eyeTime=-1;groundEye=homeEye;baseLook=homeLook;
+            Restore(active);active=null;
+            transform.SetLocalPositionAndRotation(origin,initial);
+            view.transform.SetLocalPositionAndRotation(homeEye,homeLook);
+            Restore(profile.stride);
+        }
+        void OnDisable(){
+            Release();
+            if(active!=null){
+                Restore(active);
+                if(active!=profile.jump?.clip)transform.SetLocalPositionAndRotation(position,actionStart);
+                active=null;
+            }
+            if(weight>0){Restore(profile?.stride);weight=0;}
+            if(eyeTime>=0&&view)view.transform.SetLocalPositionAndRotation(groundEye,baseLook);
+            if(jumpTime>=0)transform.localPosition=position;
+            jumpTime=eyeTime=-1;
+        }
+        void OnApplicationFocus(bool focus){if(!focus)Release();}
+        public void SetKey(KeyCode k,bool down){
+            if(k==KeyCode.None)return;
+            if(!down){injected.Remove(k);return;}
+            if(!injected.Add(k))return;
+            if(k==profile.jump?.key)pending=true;
+            else foreach(var a in profile.actions??Array.Empty<Stride>())if(k==a.key){queued=a;break;}
+        }
+        bool Held(KeyCode k)=>k!=KeyCode.None&&(injected.Contains(k)||poll&&NativeSceneInput.Held(k));
+        public void Look(Vector2 pixels){
+            if(profile==null||!view)return;
+            yaw+=profile.lookX*pixels.x;
+            pitch=Mathf.Clamp(pitch+profile.lookY*pixels.y,-1.48f,1.48f);
+            view.transform.localRotation=baseLook=Quaternion.Euler(pitch*Mathf.Rad2Deg,yaw*Mathf.Rad2Deg,0);
+        }
+        bool CanLock(){
+            if(!profile.pointerLock||Application.isBatchMode||!Application.isFocused||Cursor.lockState!=CursorLockMode.None)return false;
+#if !ENABLE_INPUT_SYSTEM || ENABLE_LEGACY_INPUT_MANAGER
+            if(string.IsNullOrEmpty(profile.legacyMouseX)||string.IsNullOrEmpty(profile.legacyMouseY))return false;
+#endif
+            return true;
+        }
+        void PollLook(){
+            if(!poll||profile.lookX==0||NativeSceneInput.Down(KeyCode.Escape)){
+                Unlock();dragging=false;return;
+            }
+            if(ownsCursor&&!profile.pointerLock)Unlock();
+            if(ownsCursor){
+                if(!HasPointerLock){Unlock();return;}
+                var delta=NativeSceneInput.MouseDelta(profile.legacyMouseX,profile.legacyMouseY,profile.legacyMouseUnits);
+                if(delta.sqrMagnitude>0)Look(new Vector2(delta.x,-delta.y));
+                return;
+            }
+            var at=NativeSceneInput.Pointer();
+            if(NativeOrbitControls.MouseDown(0)&&CanLock()&&(ui?ui.CanEnterViewport(at):view.pixelRect.Contains(at))){
+                // Only a fresh mouse press inside the scene can capture it.
+                // Never convert this acquiring press into a gameplay action.
+                Cursor.lockState=CursorLockMode.Locked;
+                ownsCursor=true;captureFrame=Time.frameCount;dragging=false;
+                return;
+            }
+            if(NativeOrbitControls.MouseDown(lookButton)&&(!ui||!ui.OverControl(at))){pointer=at;dragging=true;}
+            if(!NativeOrbitControls.MouseHeld(lookButton))dragging=false;
+            if(dragging){var d=at-pointer;pointer=at;Look(new Vector2(d.x,-d.y));}
+        }
+        void LateUpdate(){
+            if(!view||profile==null)return;
+            poll=!ui||!ui.BlocksGameplay;
+            PollLook();
+            Advance(Time.deltaTime);poll=false;
+        }
+        bool Pressed(KeyCode key){
+            if(!poll||key==KeyCode.None)return false;
+            if(key!=KeyCode.Mouse0&&key!=KeyCode.Mouse1)return NativeSceneInput.Down(key);
+            return captureFrame!=Time.frameCount&&
+                   (key==KeyCode.Mouse0?NativeSceneInput.Press():NativeOrbitControls.MouseDown(2))&&
+                   (HasPointerLock||!ui||!ui.OverControl(NativeSceneInput.Pointer()));
+        }
+        void Begin(Stride clip){
+            if(clip==null||clip.frames<2||!(clip.period>0)||clip.joints==null||clip.joints.Length==0)return;
+            continuation=null;chain=null;
+            active=clip;actionTime=0;actionStart=transform.localRotation;rootDelta=Vector3.zero;
+        }
+        bool ContinueAction(Stride c,float start,float end,Chain edge){
+            if(c==null||c.code!=active.code||c.key!=active.key||c.frames<2||!(c.period>end)||
+               c.joints==null||c.joints.Length==0||c.root?.Length!=7*c.frames||
+               !(start>0&&start<=end&&end<active.period)||
+               actionTime<start-.00001f||actionTime>end+.00001f)return false;
+            // Both clips refer to the original press. Keep its clock and
+            // orientation and apply only the remaining root displacement.
+            float at=actionTime/c.period*(c.frames-1);
+            int i=Math.Min(c.frames-2,(int)at);
+            Vector3 Pos(int k)=>new Vector3(c.root[k*7],c.root[k*7+1],c.root[k*7+2]);
+            rootDelta=actionStart*Vector3.Lerp(Pos(i),Pos(i+1),at-i);
+            Restore(active);
+            active=continuation=c;chain=edge;
+            return true;
+        }
+        void CheckContinuation(Profile p){
+            if(Continuing)return;
+            if(p.repeats?.Length>0&&(queued==active||Pressed(active.key)))
+                foreach(var r in p.repeats)
+                    if(r!=null&&ContinueAction(r.clip,r.start,r.end,null))return;
+            if(p.chains==null)return;
+            foreach(var edge in p.chains){
+                if(edge==null||edge.key==KeyCode.None||edge.key==active.key||edge.clip?.code!=active.code)continue;
+                if((queued?.key==edge.key||Pressed(edge.key))&&
+                    ContinueAction(edge.clip,edge.start,edge.end,edge))return;
+            }
+        }
+        void IntegrateTravel(Vector3 desired,float dt,SpeedRamp ramp){
+            if(ramp==null||ramp.hz<10||ramp.hz>240||!(ramp.acceleration>0&&ramp.braking>0)){
+                float blend=profile.response>0?1-Mathf.Exp(-dt/profile.response):1;
+                position+=dt*desired+(velocity-desired)*(Mathf.Max(0,profile.response)*blend);
+                velocity=Vector3.LerpUnclamped(velocity,desired,blend);
+                return;
+            }
+            // Integrate the measured fixed-step velocity law at any render
+            // rate. A partially consumed tick must not accelerate twice.
+            if(previousTarget!=desired){rampTime=0;previousTarget=desired;}
+            float interval=1f/ramp.hz;
+            for(int i=0;dt>0&&i<128;i++){
+                if(velocity==desired){position+=desired*dt;return;}
+                if(rampTime<=.0000001f){
+                    float rate=desired.sqrMagnitude<velocity.sqrMagnitude?ramp.braking:ramp.acceleration;
+                    velocity=Vector3.MoveTowards(velocity,desired,rate*interval);
+                    rampTime=interval;
+                }
+                float part=Mathf.Min(rampTime,dt);
+                position+=velocity*part;dt-=part;rampTime-=part;
+            }
+            position+=velocity*dt;
+        }
+        public void Advance(float dt){
+            if(!view||profile==null||!(dt>0)||float.IsInfinity(dt))return;
+            var p=profile;
+            if(!Airborne&&active!=null&&active!=p.jump?.clip&&!Continuing&&
+               p.jump!=null&&p.jump.duration>0&&p.jumpTransitions!=null){
+                if(!JumpBuffered&&(pending||Pressed(p.jump.key))){
+                    foreach(var change in p.jumpTransitions){
+                        if(change==null||change.code!=active.code||change.key!=active.key||
+                           !(change.start>0&&change.start<=change.end&&change.end<change.launch&&
+                             change.launch<active.period))continue;
+                        if(actionTime>=change.start-.00001f&&actionTime<=change.end+.00001f){
+                            jumpDeadline=change.launch;
+                            break;
+                        }
+                    }
+                }
+                if(JumpBuffered&&actionTime+dt>=jumpDeadline){
+                    // Consume only the pre-launch part of this step with
+                    // the current root motion. Even a long frame must not
+                    // move twice or skip the first part of the jump.
+                    float lead=Mathf.Clamp(jumpDeadline-actionTime,0,dt);
+                    if(lead>0)AdvancePose(lead);
+                    dt-=lead;
+                    Restore(active);active=null;continuation=null;
+                    transform.SetLocalPositionAndRotation(position,actionStart);
+                    jumpDeadline=-1;pending=true;
+                }
+            }
+            if(!Airborne&&(active==null||active==p.jump?.clip)){
+                if(p.jump!=null&&p.jump.duration>0&&(pending||Pressed(p.jump.key))){
+                    if(active!=null){Restore(active);active=null;}
+                    jumpTime=0;takeoffY=position.y;Begin(p.jump.clip);
+                    if(p.follow&&p.jump.cameraTrack?.period>0&&p.jump.cameraTrack.data?.Length>=8&&
+                       p.jump.cameraTrack.data.Length%4==0){
+                        eyeCarry=eyeTime>=0?view.transform.localPosition-groundEye:Vector3.zero;
+                        carryPitch=eyeTime>=0?Mathf.DeltaAngle(baseLook.eulerAngles.x,view.transform.localEulerAngles.x):0;
+                        eyeTime=0;
+                    }
+                }else{
+                    if(queued==null)foreach(var a in p.actions??Array.Empty<Stride>())if(Pressed(a.key)){queued=a;break;}
+                    if(queued!=null){Restore(active);active=null;Begin(queued);}
+                }
+            }else if(!Airborne&&active!=null&&!JumpBuffered)CheckContinuation(p);
+            pending=false;queued=null;
+            if(dt>0)AdvancePose(dt);
+        }
+        void AdvancePose(float dt){
+            var p=profile;
+            bool motion=active!=null&&active!=p.jump?.clip;
+            int x=0,z=0;
+            foreach(var k in p.keys)if(Held(k.key)){x+=k.x;z+=k.z;}
+            var local=new Vector3(Math.Sign(x),0,Math.Sign(z));
+            if(p.normalize)local.Normalize();
+            float gain=1;
+            foreach(var m in p.modifiers??Array.Empty<Modifier>())if(Held(m.key))gain=m.gain;
+            var turn=Quaternion.AngleAxis(yaw*Mathf.Rad2Deg,Vector3.up);
+            var desired=turn*local*(gain*p.speed);
+            if(motion)desired=velocity=Vector3.zero;
+            var previous=position;
+            IntegrateTravel(desired,dt,p.ramp);
+            float height=0;
+            if(Airborne&&p.jump!=null){
+                jumpTime+=dt;
+                float t=Mathf.Clamp01(jumpTime/p.jump.duration);
+                height=4*t*(1-t)*p.jump.height;
+                if(p.jump.heights?.Length>=2){
+                    float frame=t*(p.jump.heights.Length-1);
+                    int i=Math.Min(p.jump.heights.Length-2,(int)frame);
+                    height=Mathf.Lerp(p.jump.heights[i],p.jump.heights[i+1],frame-i);
+                }
+                if(t>=1)jumpTime=-1;
+            }
+            if(active!=null)actionTime+=dt;
+            if(motion&&active.root?.Length==active.frames*7){
+                float at=Mathf.Clamp01(actionTime/active.period)*(active.frames-1);
+                int i=Math.Min(active.frames-2,(int)at),j=i+1;
+                var r=active.root;
+                Vector3 Pos(int k)=>new Vector3(r[k*7],r[k*7+1],r[k*7+2]);
+                Quaternion Rot(int k)=>new Quaternion(r[k*7+3],r[k*7+4],r[k*7+5],r[k*7+6]).normalized;
+                var d=actionStart*Vector3.Lerp(Pos(i),Pos(j),at-i);
+                var diff=d-rootDelta;rootDelta=d;
+                position+=new Vector3(diff.x,0,diff.z);
+                float fade=Mathf.Clamp01((active.period-actionTime)/.08f);
+                height=d.y*fade;
+                transform.localRotation=actionStart*Quaternion.Slerp(Quaternion.identity,
+                    Quaternion.Slerp(Rot(i),Rot(j),at-i),fade);
+            }
+            if(useWalkArea&&p.walkArea!=null){
+                var target=position;
+                position=NativeFreeCamera.ResolveMotion(p.walkArea,previous,position,height);
+                // A partial support map can end above a second, lower
+                // terrain layer. Keep horizontal motion unrestricted
+                // unless a separate boundary or contact was verified.
+                if(!(p.walkArea.walls?.Length>0)&&!(p.walkArea.sections?.Length>1)){
+                    position.x=target.x;
+                    position.z=target.z;
+                }
+                // A narrow seam can consume an entire tick at low speeds.
+                // Reacquire an observed support at the destination only
+                // within one measured step of the previous height.
+                var support=p.walkArea.surface;
+                if(support!=null&&position.y==previous.y&&
+                        (position.x!=previous.x||position.z!=previous.z)&&
+                        support.TryGround(position.x,position.z,previous.y,0,out float y,out _))
+                    position.y=y;
+            }
+            // Ground height varies independently of a jump. Keep the
+            // measured launch arc through the apex, then blend to the new
+            // landing elevation in the descending half.
+            float hold=0;
+            if(Airborne&&useWalkArea&&p.walkArea?.surface!=null){
+                hold=1-Mathf.SmoothStep(0,1,jumpTime/p.jump.duration*2-1);
+                height=Mathf.Max(0,height+(takeoffY-position.y)*hold);
+            }
+            transform.localPosition=position+Vector3.up*height;
+            if(!p.firstPerson&&p.turn&&desired.sqrMagnitude>.00001f)
+                transform.localRotation=Quaternion.AngleAxis((Mathf.Atan2(desired.x,desired.z)+p.heading)*Mathf.Rad2Deg,Vector3.up);
+            if(!p.firstPerson&&p.follow&&p.offset!=null){
+                var offset=Quaternion.Euler((pitch-homePitch)*Mathf.Rad2Deg,0,0)*new Vector3(p.offset.x,p.offsetY,p.offset.z);
+                var goal=position+turn*offset;
+                if(eyeTime>=0)goal.y+=(takeoffY-position.y)*hold;
+                if(eyeTime<0&&height>0&&!motion&&p.jump!=null&&p.jump.height>0)goal.y+=height*p.jump.viewHeight/p.jump.height;
+                groundEye=Vector3.Lerp(groundEye,goal,
+                    p.followRate>0?1-Mathf.Exp(-p.followRate*dt):1);
+                var eye=groundEye;
+                if(eyeTime>=0){
+                    eyeTime+=dt;
+                    var track=p.jump.cameraTrack;
+                    int end=track.data.Length/4-1;
+                    float at=Mathf.Clamp01(eyeTime/track.period)*end;
+                    int i=Math.Min(end-1,(int)at);
+                    float Curve(int c)=>Mathf.Lerp(track.data[4*i+c],track.data[4*i+4+c],at-i);
+                    float carry=1-Mathf.SmoothStep(0,1,eyeTime/Mathf.Min(.12f,track.period));
+                    eye+=turn*new Vector3(Curve(0),Curve(1),Curve(2))+eyeCarry*carry;
+                    view.transform.localRotation=baseLook*Quaternion.AngleAxis(Curve(3)*Mathf.Rad2Deg+carryPitch*carry,Vector3.right);
+                    if(eyeTime>=track.period){eyeTime=-1;view.transform.localRotation=baseLook;}
+                }
+                view.transform.localPosition=eye;
+            }
+            if(p.stride!=null)Walk(motion?0:(position-previous).magnitude,dt);
+            if(active!=null)PlayOnce();
+        }
+        void PlayOnce(){
+            var c=active;
+            float at=Mathf.Clamp01(actionTime/c.period)*(c.frames-1);
+            int i=Math.Min(c.frames-2,(int)at),next=i+1;
+            float w=Mathf.Clamp01((c.period-actionTime)/.09f);
+            // A walk can resume as soon as the feet land. Blend into the
+            // current gait instead of forcing a frame of the bind pose.
+            if(c==profile.jump?.clip&&!Airborne)w=Mathf.Min(w,1-weight);
+            foreach(var j in c.joints){
+                if(!j.target||j.data?.Length!=c.frames*7)continue;
+                var p=Vector3.Lerp(j.Local(i),j.Local(next),at-i);
+                var q=Quaternion.Slerp(j.Rotation(i),j.Rotation(next),at-i);
+                bool walking=weight>0&&walkingJoints.Contains(j.target);
+                j.target.SetLocalPositionAndRotation(Vector3.Lerp(walking?j.target.localPosition:j.home,p,w),
+                    Quaternion.Slerp(walking?j.target.localRotation:j.orientation,q,w));
+            }
+            if(actionTime>=c.period)active=null;
+        }
+        void Walk(float distance,float dt){
+            var stride=profile.stride;
+            if(stride.joints==null||stride.frames<2||stride.period<=0||profile.speed<=0)return;
+            float target=Airborne?0:Mathf.Clamp01(distance/(profile.speed*dt));
+            if(target<=0&&weight<=0)return;
+            weight=Mathf.MoveTowards(weight,target,dt*10);
+            phase=Mathf.Repeat(phase+distance/(profile.speed*stride.period),1);
+            float at=phase*stride.frames;
+            int i=Math.Min(stride.frames-1,(int)at),j=(i+1)%stride.frames;
+            foreach(var c in stride.joints){
+                if(!c.target||c.data?.Length!=stride.frames*7)continue;
+                var p=Vector3.Lerp(c.Local(i),c.Local(j),at-i);
+                var q=Quaternion.Slerp(c.Rotation(i),c.Rotation(j),at-i);
+                c.target.SetLocalPositionAndRotation(Vector3.Lerp(c.home,p,weight),Quaternion.Slerp(c.orientation,q,weight));
+            }
+        }
+    }
+}

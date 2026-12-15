@@ -1,0 +1,512 @@
+Shader "Three to Unity/__IMPORT_ID__/Native Water" {
+ Properties {
+    _WaterTint("Water tint (linear)",Vector)=(1,1,1,1)
+    _Absorption("Absorption per metre",Vector)=(.35,.075,.034,0)
+    _Scattering("Scattering per metre",Vector)=(.008,.024,.029,0)
+    _WaterIOR("Refractive index",Range(1,3))=1.333333
+    _BackscatterRatio("Backscatter ratio",Range(0,1))=0
+    _WindSpeed("Wind speed (m/s)",Float)=0
+    [HideInInspector]_WaterSky("Sky radiance",2D)="black"{}
+    [HideInInspector]_WaterSkyGain("Sky radiance scale",Float)=0
+    _WaveLength("Peak wavelength (m)",Float)=10
+    _WaveHeight("Wave amplitude (m)",Float)=0
+    _WindDegrees("Wind direction (degrees)",Float)=0
+    _SwellLength("Swell wavelength (m)",Float)=10
+    _SwellHeight("Swell amplitude (m)",Float)=0
+    _SwellDegrees("Swell direction (degrees)",Float)=0
+    _SlopeScale("Normal slope scale",Range(0,3))=1
+    _Rate("Time scale",Float)=1
+    _Foam("Shore foam",Range(0,3))=0
+    _FoamScale("Foam repetitions per metre",Float)=.1
+    _FoamSharpness("Foam contrast",Range(0,8))=1
+    _FoamDecay("Foam dissipation per second",Range(0,16))=1
+    _ShorePeriod("Nearshore period (s)",Float)=8
+    _ShoreAmplitude("Nearshore amplitude (m)",Float)=0
+    _BreakRatio("Breaking height to depth",Float)=.78
+    _BreakSpan("Breaking front (fraction of period)",Range(0,.5))=.1
+    _Runup("Shore run-up",Range(0,3))=0
+    _Curl("Crest sharpening",Range(0,2))=0
+    _Variation("Crest variation",Range(0,1))=0
+    _Turbidity("Nearshore turbidity",Float)=0
+    _Roughness("Surface roughness",Range(0,1))=.1
+    _ReflectionStrength("Reflection strength",Range(0,2))=1
+    _RefractionStrength("Refraction strength",Range(0,1))=.02
+    _PlanarScale("Reflection resolution",Range(.1,1))=.5
+    [HideInInspector]_PlanarReflectionTex("Reflection",2D)="black"{}
+    [HideInInspector]_PlanarPlane("Local plane",Vector)=(0,1,0,0)
+    [HideInInspector]_PlanarReady("Reflection bound",Float)=0
+ }
+ SubShader {
+    Tags {"Queue"="Transparent-50" "RenderType"="Transparent" "DisableBatching"="True"}
+    GrabPass {"_NativeWaterScene"}
+    Pass {
+        Tags {"LightMode"="ForwardBase"}
+        Cull Off ZWrite On
+        CGPROGRAM
+        #pragma target 3.0
+        #pragma vertex vert
+        #pragma fragment frag
+        #pragma multi_compile_fog
+        #include "UnityCG.cginc"
+        #include "Lighting.cginc"
+        UNITY_DECLARE_DEPTH_TEXTURE(_CameraDepthTexture);
+        sampler2D _NativeWaterScene,_PlanarReflectionTex,_WaterSky;
+        float _WaterSkyGain,_WaterIOR,_BackscatterRatio,_WindSpeed;
+        float4x4 _PlanarVP;
+        float4 _WaterTint,_Absorption,_Scattering;
+        float _WaveLength,_WaveHeight,_WindDegrees,_Rate,_Foam,_Roughness;
+        float _SwellLength,_SwellHeight,_SwellDegrees,_SlopeScale;
+        float _FoamScale,_ShorePeriod,_ShoreAmplitude,_BreakRatio,_Turbidity;
+        float _FoamSharpness,_FoamDecay,_BreakSpan,_Runup,_Curl,_Variation;
+        float _ReflectionStrength,_RefractionStrength,_PlanarReady;
+        struct Vary {
+            float4 pos:SV_POSITION;
+            float3 world:TEXCOORD0;
+            float4 screen:TEXCOORD1;
+            float4 grab:TEXCOORD2;
+            UNITY_FOG_COORDS(3)
+            float4 coast:TEXCOORD4;
+            float2 envelope:TEXCOORD5;
+        };
+        float foamNoise(float2 p){
+            // Evaluate both x and y lattice endpoints once. The four
+            // corners share their axis hashes, including across LOD seams.
+            float2 a=floor(p),q=frac(p);
+            q=q*q*(3-2*q);
+            float4 seed=frac(float4(a,a+1)*float2(.1031,.0973).xyxy);
+            seed*=seed+33.33;
+            float4 x=seed.xzxz,y=seed.yyww;
+            float4 h=frac((x+y)*(x+y+x*y));
+            float2 row=lerp(h.xz,h.yw,q.x);
+            return lerp(row.x,row.y,q.y);
+        }
+        float fresnelWater(float cosine,float transmitted){
+            // Unpolarized dielectric response; the same transmitted angle
+            // is used to integrate the optical path through the water.
+            float2 a=float2(cosine*_WaterIOR,cosine);
+            float2 b=float2(transmitted,transmitted*_WaterIOR);
+            float2 r=(a-b)/max(a+b,.00001);
+            return .5*dot(r,r);
+        }
+        // Intersection of Green's law and the depth-limited breaker
+        // height, shared with the capture-side travel-time integration.
+        float breakingDepth(){
+            float base=2*max(.001,_ShoreAmplitude)/max(.01,_BreakRatio);
+            float length0=max(_WaveHeight>0?_WaveLength:0,_SwellHeight>0?_SwellLength:0);
+            return base*pow(clamp(length0/(4*base),1,16),.2);
+        }
+        // xy = water depth and signed travel time relative to the breaking
+        // contour. zw is a horizontal unit vector toward shallower water.
+        // Only the slow wave-group envelope is interpolated. Keep the
+        // signed travel time unwrapped until the pixel stage so contact
+        // foam can cross a period boundary on a coarse mesh.
+        float2 waveEnvelope(float2 world,float time,float breakDepth){
+            float period=max(.1,_ShorePeriod);
+            float2 p=world/max(.1,period*sqrt(9.81*breakDepth));
+            float t=time/period;
+            float modulation=_Variation*(1.55*(foamNoise(p*2+t*.42)-.5)
+                                        +.6*(foamNoise(p*6.7-t*.75)-.5));
+            return float2(modulation,foamNoise(p*1.35-t*.32)-.5);
+        }
+        float4 surfProfile(float4 coast,float2 world,float time,float breakDepth,float strength,float2 envelope,out float2 swash){
+            float depth=coast.x/breakDepth;
+            float h=max(.001,_ShoreAmplitude);
+            float period=max(.1,_ShorePeriod);
+            float speed=sqrt(9.81*max(h,coast.x+h));
+            // Vary the speed and local breakpoint along the coast. The
+            // same slow envelope shapes the moving crest and its whitecap.
+            float t=time/period;
+            float modulation=envelope.x;
+            // Cross-shore rays share a period but do not all break at once.
+            // Shorter fronts ride on a slowly varying group envelope.
+            float group=envelope.y;
+            float phaseSpread=group*_Variation;
+            float cycles=coast.y/period+t+modulation*.24+phaseSpread*.62;
+            float sn,cs;
+            sincos(6.2831853*cycles,sn,cs);
+            // The harmonic sharpens the crest without adding mean height.
+            float curl=.56*saturate(_Curl)*smoothstep(.22,.9,depth);
+            float crest=cs+curl*(cs*cs-.5);
+            float limit=.5*_BreakRatio*breakDepth;
+            float amp=limit*max(.25,1+modulation)*strength;
+            // A steep roller near the breaking point collapses into a
+            // diminishing bore; the leading edge carries the run-up film.
+            amp*=lerp(.4,1,smoothstep(.1,.98,depth));
+            float span=clamp(_BreakSpan,.01,.48);
+            float aboveBreak=depth-max(.25,1+modulation*.8);
+            float plunging=1-smoothstep(0,span*2,abs(aboveBreak));
+            float lip=smoothstep(.6,1,cs)*plunging;
+            amp*=1+lip*_Curl*.35;
+            float height=crest*amp;
+            // Rip the crest along its tangent while leaving the trough and
+            // shoreline continuous. Use identical phases on all LOD tiles.
+            float2 drift=world/max(.05,breakDepth)+coast.zw*(t*2);
+            UNITY_BRANCH if(lip>0)
+                height+=amp*lip*_Variation*(foamNoise(drift*1.7)-.5);
+            float slope=sn*(1+2*curl*cs)*amp*6.2831853/(period*speed);
+            // A thin advancing sheet can cover a normally dry slope. Beyond
+            // the run-up limit the surface stays below the ground.
+            float shallows=1-smoothstep(0,.38,depth);
+            // Ballistic run-up slows on the incline. Drag on the return
+            // flow lengthens the draining part of the cycle. Store signed
+            // head separately from the thickness of the visible film.
+            float age=frac(cycles+span)-span;
+            float tau=frac(cycles);
+            float turn=1/(2+saturate(_Curl)*.5);
+            float u=(tau-turn)/(tau<turn?turn:1-turn);
+            float reach=_Runup*h*strength;
+            float run=reach*sqrt(2.)*max(.25,1+modulation)*(1-u*u);
+            swash=float2(run+coast.x,age);
+            float sheet=min(swash.x,max(0,swash.x)*.18)-coast.x;
+            height=lerp(height,sheet,shallows*saturate(_Runup));
+            slope*=1-shallows*.85;
+            // A plunging lip transitions into a short aerated roller.
+            // Slower foam left in the wake is evaluated separately.
+            float front=smoothstep(-span,0,age)*exp(-max(0,age)*(period*_FoamDecay+1./span));
+            front*=1-smoothstep(1-2*span,1-span,age);
+            // Suppress breaking in weak stretches of a wave group. The
+            // threshold follows available energy (amplitude squared), so
+            // whitewater separates into fronts instead of long stripes.
+            float relativeHeight=max(0,1+modulation+1.5*phaseSpread);
+            float crestEnergy=saturate(relativeHeight*relativeHeight);
+            float breaking=strength*(1-smoothstep(-span,2*span,aboveBreak))*smoothstep(.015,.32,depth)*crestEnergy;
+            front=max(front,lip*.8);
+            return float4(height,slope,breaking*front,strength);
+        }
+        float4 surfZone(float4 coast,float2 world,float time,bool vertex,inout float2 envelope,out float2 swash){
+            float d=breakingDepth();
+            float strength=(1-smoothstep(1,2.5,coast.x/d))*saturate(dot(coast.zw,coast.zw));
+            float4 zone=0;
+            swash=0;
+            UNITY_BRANCH if(strength>0){
+                if(vertex)envelope=waveEnvelope(world,time,d);
+                zone=surfProfile(coast,world,time,d,strength,envelope,swash);
+            }
+            return zone;
+        }
+        // Analytic deep-water dispersion. Displacement and gradients share
+        // the same world phase even on adjoining meshes of different LOD.
+        float3 band(float2 p,float2 dir,float wavelength,float amp,float time){
+            float k=6.2831853/max(wavelength,.01);
+            float s,c;
+            sincos(dot(p,dir)*k-time*sqrt(9.81*k),s,c);
+            return amp*float3(dir*k*c,s);
+        }
+        // Filter by phase in each screen direction. At grazing incidence
+        // a pixel can resolve short lateral waves but not axial ones.
+        float phaseSpacing(float4 uv,float2 dir){
+            return max(abs(dot(uv.xy,dir)),abs(dot(uv.zw,dir)));
+        }
+        float2 ripple(float2 p,float2 dir,float w,float amp,float time,float4 uv){
+            float k=6.2831853/max(.01,w);
+            float vis=1-smoothstep(.19,.46,phaseSpacing(uv,dir)/w);
+            return dir*(amp*k*vis*cos(dot(p,dir)*k-time*sqrt(9.81*k)));
+        }
+        float3 waves(float2 p,float time,float4 footprint,bool surface){
+            float2 d;
+            sincos(-radians(_WindDegrees),d.y,d.x);
+            float2 r=float2(-d.y,d.x);
+            float w=max(_WaveLength,.01);
+            // Suppress unresolved normal bands, including the long waves at
+            // a grazing horizon. Keep geometry independent of pixel size.
+            float2 b=normalize(d+.6*r), c=normalize(d-.4*r);
+            float3 widths=float3(phaseSpacing(footprint,d),phaseSpacing(footprint,b),phaseSpacing(footprint,c));
+            float3 keepLong=1-smoothstep(.22,.48,widths/(w*float3(1,.47,.21)));
+            float3 v=band(p,d,w,keepLong.x,time);
+            v+=band(p,b,w*.47,.41*keepLong.y,time);
+            v+=band(p,c,w*.21,.18*keepLong.z,time);
+            // Short waves affect lighting and refraction only. Suppress
+            // a band once its wavelength approaches two pixels.
+            if(surface){
+                // Spread the short-wave energy over crossing wind ripples,
+                // with slowly varying phase so the bands do not tile.
+                float2 phase=float2(dot(p,r),dot(p,d))*(6.2831853/w);
+                float2 ripples=p+sin(phase+time*sqrt(9.81/w))*w*.038;
+                v.xy+=ripple(ripples,normalize(d+.32*r),w*.0625,.054,time,footprint);
+                v.xy+=ripple(ripples,normalize(d-.84*r),w*.022,.021,time,footprint);
+                v.xy+=ripple(ripples,normalize(d-1.5*r),w*.102,.082,time,footprint);
+                v.xy+=ripple(ripples,normalize(d+1.1*r),w*.036,.036,time,footprint);
+                v.xy+=ripple(ripples,normalize(d+.13*r),w*.015,.011,time,footprint);
+            }
+            v*=_WaveHeight;
+            if(_SwellHeight>0){
+                float2 swell;
+                sincos(-radians(_SwellDegrees),swell.y,swell.x);
+                v+=band(p,swell,_SwellLength,_SwellHeight*(1-smoothstep(.22,.48,phaseSpacing(footprint,swell)/max(.01,_SwellLength))),time);
+            }
+            return v;
+        }
+        float sceneDepth(float2 uv){
+            float raw=SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture,uv);
+            float perspective=LinearEyeDepth(raw);
+            #if defined(UNITY_REVERSED_Z)
+            raw=1-raw;
+            #endif
+            return lerp(perspective,lerp(_ProjectionParams.y,_ProjectionParams.z,raw),unity_OrthoParams.w);
+        }
+        Vary vert(appdata_full v){
+            Vary o;
+            o.world=mul(unity_ObjectToWorld,v.vertex).xyz;
+            o.coast=float4(v.texcoord.xy,v.texcoord1.xy);
+            o.envelope=0;
+            float h=waves(o.world.xz,_Time.y*_Rate,0,false).z;
+            if(_ShoreAmplitude>0){
+                float2 swash;
+                float4 zone=surfZone(o.coast,o.world.xz,_Time.y*_Rate,true,o.envelope,swash);
+                h=h*(1-zone.w*.85)+zone.x;
+                // Carry the crest forward without carrying the entire
+                // sheet. Use the original world coordinates for phase.
+                o.world.xz+=o.coast.zw*max(0,zone.x)*zone.z*min(.55,_Curl*.36);
+                // Do not allow unattenuated offshore waves to poke through
+                // terrain beyond the swash zone.
+                if(o.coast.x<0)h=min(h,max(0,_Runup*_ShoreAmplitude)+.05*_ShoreAmplitude);
+                // The receding film follows the bed instead of vanishing
+                // below it, leaving a damp strip up to the run-up limit.
+                float reach=_Runup*_ShoreAmplitude;
+                if(reach>0&&o.coast.x<0&&o.coast.x>-2*reach&&zone.w>.5)
+                    h=max(h,-o.coast.x+min(.018,.05*reach));
+            }
+            o.world.y+=h;
+            o.pos=UnityWorldToClipPos(o.world);
+            o.screen=ComputeScreenPos(o.pos);
+            o.grab=ComputeGrabScreenPos(o.pos);
+            UNITY_TRANSFER_FOG(o,o.pos);
+            return o;
+        }
+        float4 frag(Vary i):SV_Target{
+            float3 view=normalize(_WorldSpaceCameraPos.xyz-i.world);
+            float4 footprint=float4(ddx(i.world.xz),ddy(i.world.xz));
+            float spacing=max(length(footprint.xy),length(footprint.zw));
+            float projected=sqrt(max(1e-7,abs(footprint.x*footprint.w-footprint.y*footprint.z)));
+            float wetAA=max(.006,.65*fwidth(i.coast.x));
+            float time=_Time.y*_Rate;
+            float2 slope=waves(i.world.xz,time,footprint,true).xy*_SlopeScale;
+            float4 zone=0;
+            float2 swash=0;
+            if(_ShoreAmplitude>0){
+                zone=surfZone(i.coast,i.world.xz,time,false,i.envelope,swash);
+                // Wind ripples damp as the remaining water covers less
+                // than one wave amplitude. A drained beach is not a mirror.
+                float mobile=smoothstep(0,_ShoreAmplitude,max(0,i.coast.x));
+                slope=slope*(1-zone.w*(1-.35*mobile))+zone.y*i.coast.zw;
+            }
+            float3 normal=normalize(float3(-slope.x,1,-slope.y));
+            float facing=saturate(dot(normal,view));
+            float2 uv=i.screen.xy/i.screen.w;
+            float eyeDepth=-mul(UNITY_MATRIX_V,float4(i.world,1)).z;
+            float behind=max(0,sceneDepth(uv)-eyeDepth);
+            float2 distortion=mul((float3x3)UNITY_MATRIX_V,float3(normal.x,0,normal.z)).xy;
+            float column=max(0,i.coast.x+i.world.y-unity_ObjectToWorld._m13);
+            // At grazing incidence a thin film can see many metres of
+            // terrain in screen depth. Bound the offset by local depth.
+            float2 bend=distortion*_RefractionStrength*saturate(lerp(behind,min(behind,column),zone.w));
+            // Screen depth and GrabPass can have opposite Y origins. Reject
+            // displaced samples in front of the surface or beyond the image.
+            float2 target=uv+bend*float2(1,_ProjectionParams.x);
+            float displaced=sceneDepth(saturate(target))-eyeDepth;
+            float valid=all(target>=0)&&all(target<=1)&&displaced>0?1:0;
+            float rayLength=lerp(1/max(.01,abs(mul((float3x3)UNITY_MATRIX_V,view).z)),1,unity_OrthoParams.w);
+            float distanceToFloor=lerp(behind,displaced,valid)*rayLength;
+            // At a grazing angle the opaque depth texture traces a ray
+            // through air. In water the exit ray is bent toward the normal
+            // (Snell). Avoid a long false absorption path over a thin film.
+            float submergedCos=sqrt(saturate(1-(1-facing*facing)/max(1,_WaterIOR*_WaterIOR)));
+            float coastPath=column/max(.01,submergedCos);
+            distanceToFloor=lerp(distanceToFloor,min(distanceToFloor,coastPath),zone.w);
+            #if UNITY_UV_STARTS_AT_TOP
+            bend.y=-bend.y;
+            #endif
+            float2 grab=i.grab.xy/i.grab.w;
+            float3 bottom=tex2D(_NativeWaterScene,saturate(grab+bend*valid)).rgb;
+            // Integrate direct and hemispherical incident light separately.
+            // Isotropic scattering distributes direct irradiance over 4 pi,
+            // while only the upper hemisphere contributes ambient light.
+            // Suspended sediment is concentrated in the moving column.
+            // Match the dry-side limit to the bed instead of leaving a
+            // grey scattering band across an almost empty water film.
+            float stirred=zone.w*smoothstep(0,max(.001,_ShoreAmplitude),column);
+            float3 scatter=_Scattering.rgb+max(0,_Turbidity)*stirred*(.36+zone.z);
+            float3 sigma=max(_Absorption.rgb+scatter,.0001);
+            float3 transmit=exp(-distanceToFloor*sigma);
+            float3 ambient=max(0,ShadeSH9(float4(normal,1)));
+            float3 direct=_LightColor0.rgb*saturate(dot(normal,_WorldSpaceLightPos0.xyz));
+            float3 illumination=ambient+direct;
+            // Downwelling light traverses the water column as well. A deep
+            // column must not turn uniformly bright toward the horizon.
+            float sunCos=max(.05,_WorldSpaceLightPos0.y);
+            float exitCos=max(.05,abs(view.y));
+            float3 inscatter=(ambient*(.5/(1+exitCos))+direct*(.25*sunCos/(sunCos+exitCos)))*_WaterTint.rgb*scatter/sigma;
+            // Diffuse return from multiple scattering. Use the measured
+            // material coefficient, keeping absorption dominant in red
+            // water bands where only a small fraction can reach the eye.
+            float3 backscatter=scatter*_BackscatterRatio;
+            float3 albedo=.33*backscatter/max(.0001,_Absorption.rgb+backscatter);
+            inscatter+=albedo*illumination*_WaterTint.rgb;
+            // Light on the bed also crosses the column on its downward
+            // trip. Include wet diffuse loss and suspended sediment in the
+            // swash, while maintaining the original grab at intersections.
+            float wet=stirred*saturate(behind*rayLength*4);
+            float3 bed=bottom*lerp(1,.64*exp(-column*sigma/max(.5,sunCos)),wet);
+            float3 body=bed*transmit+inscatter*(1-transmit);
+            // The screen projection of a horizontal normal perturbation
+            // alone misses vertical sky motion. Reflect the incident ray
+            // across the tilted normal and project a point on that ray.
+            float3 ray=reflect(-view,normal);
+            float3 delta=ray-reflect(-view,float3(0,1,0));
+            float3 samplePosition=i.world+delta*(.42*length(_WorldSpaceCameraPos.xyz-i.world));
+            float4 proj=mul(_PlanarVP,float4(samplePosition,1));
+            float2 reflectionUV=.5+.5*proj.xy/max(proj.w,.00001);
+            float3 sky=tex2D(_PlanarReflectionTex,saturate(reflectionUV)).rgb;
+            if(_PlanarReady<.5)sky=UNITY_LIGHTMODEL_AMBIENT.rgb;
+            // Approximate unresolved wind roughness by the RMS slope of
+            // the wind sea. Smooth water keeps its planar mirror response.
+            float peakSlope=6.2831853*(_WaveHeight/max(_WaveLength,.01)+_SwellHeight/max(_SwellLength,.01))*_SlopeScale;
+            float windSlope=_WindSpeed>0&&_WaveHeight>0?sqrt(.003+.00512*_WindSpeed)*_SlopeScale:0;
+            float variance=smoothstep(.001,.13,sqrt(spacing*projected)/max(.01,_WaveLength));
+            float unresolved=max(.72*peakSlope,windSlope)*sqrt(variance)*(1-zone.w*.85);
+            float spread=saturate(unresolved+_Roughness*_Roughness);
+            // At grazing incidence some facets see the back of another
+            // wave. Integrate the visible half of the lobe instead of
+            // multiplying the Fresnel term by an angle that tends to zero.
+            float visible=saturate(.5+.5*ray.y/max(.002,spread+peakSlope));
+            float fresnel=fresnelWater(facing,submergedCos)*lerp(.4,1.,visible);
+            float skyWeight=saturate(spread*4+length(slope)*3);
+            if(_WaterSkyGain>0){
+                // The upper hemisphere can be far outside the rendered
+                // mirror. Sample it by the reflected world ray, weighted
+                // by the portion of its lobe not captured by the plane.
+                float elevation=saturate(max(0,ray.y)+spread*(1-saturate(ray.y)));
+                float2 panorama=float2(atan2(-ray.z,ray.x)*.15915494+.5,asin(elevation)*.31830989+.5);
+                float3 radiance=tex2Dlod(_WaterSky,float4(panorama,0,0)).rgb*_WaterSkyGain;
+                float safeEdge=saturate(20*min(.5-abs(reflectionUV.x-.5),.5-abs(reflectionUV.y-.5)));
+                skyWeight=1-(1-skyWeight)*safeEdge*step(.001,proj.w)*saturate(_PlanarReady);
+                sky=lerp(sky,radiance,skyWeight);
+            }else{
+                sky=lerp(sky,ambient,skyWeight*.55);
+            }
+            float3 color=lerp(body,sky,saturate(fresnel*_ReflectionStrength));
+            // Below a thinning crest the refracted path is shorter than
+            // the depth ray to the bed. Account for light entering from
+            // the back of the wave with spectral transmittance.
+            float relativeDepth=i.coast.x/max(.001,breakingDepth());
+            float shallow=zone.w*(1-smoothstep(.65,1.6,relativeDepth));
+            if(shallow>0){
+                float3 lightPath=exp(-sigma*(2*max(0,column)+_ShoreAmplitude)/max(.12,sunCos));
+                float exposed=saturate(.5+dot(i.coast.zw,view.xz)*zone.y);
+                float thickness=max(.001,_ShoreAmplitude);
+                float crest=shallow*smoothstep(.08,.5,relativeDepth)*exposed;
+                float3 glow=illumination*lightPath*(1-exp(-scatter*thickness*4));
+                color+=glow*crest*_WaterTint.rgb;
+                // A shallow film smooths the relief of the underlying bed.
+                // Approximate the return of diffuse skylight from the sand
+                // after the moving bore drains, retaining grain and shadow.
+                float sheet=zone.w*(1-smoothstep(0,.55,relativeDepth));
+                float3 filmLight=lerp(bottom,sky,fresnel*.5*saturate(_ReflectionStrength));
+                color=lerp(color,filmLight,saturate(sheet*(1-zone.z)*(1-.44*stirred)));
+            }
+            float3 halfDir=normalize(view+_WorldSpaceLightPos0.xyz);
+            float spec=pow(saturate(dot(normal,halfDir)),lerp(512,8,_Roughness));
+            color+=_LightColor0.rgb*spec*(1-_Roughness)*_ReflectionStrength;
+            // Bed contact is not a second foam source where the moving
+            // bore and film already describe the air-water interface.
+            float edge=(1-smoothstep(0,.8,behind*rayLength))*(1-zone.w);
+            float foam=edge*(.25+length(slope));
+            float waterCoverage=1;
+            float wetMark=0;
+            float reach=_Runup*_ShoreAmplitude;
+            // Analytic wetting and drainage on the dry side of the tide
+            // line. Apply only on verified bathymetry and normal run-up.
+            // The film is a continuation of the existing displaced mesh.
+            if(reach>0&&i.coast.x<=0&&zone.w>.5){
+                float inland=-i.coast.x/max(.001,reach);
+                float patch=foamNoise(i.world.xz/max(.02,4*reach))-.5;
+                float grains=foamNoise(i.world.xz/max(.04,reach)+patch)-.5;
+                grains*=1-smoothstep(.25,.65,projected/max(.04,reach));
+                float threshold=clamp(sqrt(2.)+(patch+.4*grains)*_Variation*.48,.6,1.92);
+                // Estimate time since the descending parabolic sheet last
+                // crossed this elevation. The prior wave contributes until
+                // the incoming sheet reaches this cell. Bounded infiltration
+                // prevents a dry line from popping at the cycle boundary.
+                float peak=max(.001,sqrt(2.)*max(.25,1+i.envelope.x));
+                float turn=1/(2+saturate(_Curl)*.5);
+                float recede=turn+(1-turn)*sqrt(saturate(1-inland/peak));
+                float age=frac(swash.y-recede);
+                // Blend the final approach back to saturation. A spatially
+                // filtered wave front can straddle the wrap even when the
+                // underlying point sample is just outside the active film.
+                float drainage=lerp(exp2(-age*(1+inland)),1,smoothstep(.9,1,age));
+                wetMark=(1-smoothstep(.24,threshold,inland))*(.4+.6*drainage);
+                float film=swash.x+(patch+.5*grains)*reach*.09;
+                waterCoverage=smoothstep(-wetAA,wetAA,film)*(1-smoothstep(threshold,2.,inland));
+                float rim=1-smoothstep(0,wetAA+.18*reach,abs(film));
+                foam=max(foam,rim*(.65+.36*patch+.25*grains));
+            }
+            UNITY_BRANCH if(_Foam>0&&(zone.w+edge)>0&&waterCoverage>0){
+                // Local travel and dissipation are analytic, so a stopped
+                // or scrubbed timeline does not require a simulation buffer.
+                float speed=sqrt(9.81*max(0,_ShoreAmplitude));
+                float phase=(i.coast.y+time)/max(.1,_ShorePeriod);
+                float drift=sin(phase*6.2831853)*speed*_ShorePeriod*.06;
+                float scale=max(.001,_FoamScale);
+                float2 q=(i.world.xz-i.coast.zw*drift)*scale;
+                float patches=foamNoise(q*2.5+time*.1);
+                float pixel=projected*scale;
+                float lace=.5,flecks=.5;
+                UNITY_BRANCH if(pixel<.14)
+                    lace=lerp(foamNoise(q*7+patches*1.25-time*.27),.5,smoothstep(.04,.14,pixel));
+                UNITY_BRANCH if(pixel<.06)
+                    flecks=lerp(foamNoise(q*19+lace+time*.46),.5,smoothstep(.015,.06,pixel));
+                float grain=.5;
+                UNITY_BRANCH if(pixel<.026)
+                    grain=lerp(foamNoise(q*42+flecks-time*.55),.5,smoothstep(.008,.026,pixel));
+                // Don't average the whole roller into a uniform white
+                // stripe when only its smallest bubbles are sub-pixel.
+                float pattern=.44*patches+.29*lace+.18*flecks+.09*grain;
+                float wash=smoothstep(.08,.86,pattern)*(.52+.48*saturate(zone.z+abs(zone.y)));
+                float contact=edge*lerp(.8,wash,saturate(zone.w));
+                // Track the aerated water trailing a plunging front. Its
+                // lifetime and area follow the measured foam decay and
+                // local breaking ratio. The wake narrows at rocky coasts.
+                float depth=relativeDepth;
+                float phaseLag=swash.y+_Variation*(patches-.5)*.09;
+                float broken=zone.w*smoothstep(.04,.48,depth)*(1-smoothstep(1,1.45,depth));
+                float wake=broken*exp(-max(0,phaseLag)*_ShorePeriod*_FoamDecay);
+                wake*=smoothstep(-.04,.03,phaseLag)*(1-smoothstep(.18,.48,phaseLag));
+                // Keep a broken fringe at the roller as it collapses.
+                float edgeNoise=(.48*lace+.32*flecks+.2*grain-.5)*_Variation;
+                float gaps=lerp(1,smoothstep(.2,.62,.7*patches+.3*lace),saturate(_Variation*1.6));
+                float roller=saturate(zone.z*(.3+1.4*patches)+edgeNoise*saturate(zone.z*5))*gaps;
+                // Thin residual froth travels with the leading edge of
+                // the bore even where the wave has collapsed completely.
+                float bore=zone.w*(1-smoothstep(.025,.26,abs(depth)))*saturate(_Runup);
+                float swashFoam=bore*(.5+.48*wash)*smoothstep(-.25,.3,swash.x/max(.001,reach));
+                foam=max(foam,swashFoam);
+                float cover=max(max(roller,wake*wash),contact);
+                float cells=saturate(.5+_FoamSharpness*(pattern-.5));
+                float bubbles=smoothstep(.035,.94,cover+min(cover,.5)*(cells-.5));
+                float aeration=max(roller,wake*.45);
+                foam=max(foam*lerp(1,patches,zone.w),lerp(cover,bubbles,.68)*(.42+.58*cells));
+                // Wrap direct light around bubbles instead of using the
+                // underlying wave slope, which can be facing away from sun.
+                float3 foamLight=ambient+_LightColor0.rgb*(.25+.75*saturate(dot(normal,_WorldSpaceLightPos0.xyz)));
+                illumination=lerp(illumination,foamLight,aeration)*(.63+.22*lace);
+                foam=max(foam,roller*(.21+.43*flecks+.23*grain));
+                color=lerp(color,foamLight*.52,saturate(wake*(.1+.33*patches)));
+            }
+            foam=saturate(foam*_Foam);
+            float4 result=float4(lerp(color,illumination,foam),1);
+            UNITY_APPLY_FOG(i.fogCoord,result);
+            if(waterCoverage<1){
+                // Wet grains lose diffuse light and retain a broad sky
+                // highlight. Preserve the untouched background at the
+                // upper bound of the previous uprush, including its fog.
+                float3 sand=tex2D(_NativeWaterScene,grab).rgb;
+                float3 damp=lerp(sand*.76,sky,.38*fresnel*saturate(_ReflectionStrength));
+                result.rgb=lerp(lerp(sand,damp,wetMark),result.rgb,waterCoverage);
+            }
+            return result;
+        }
+        ENDCG
+    }
+ }
+}

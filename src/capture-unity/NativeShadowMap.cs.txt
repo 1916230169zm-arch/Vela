@@ -24,8 +24,14 @@ namespace __NAMESPACE__
         Matrix4x4 lastClip;
         MeshFilter[] filters;
         Mesh[] lastMeshes;
-        public void InvalidateDepth(){lastTransforms=null;}
-        public void RequestRefresh(){nextUpdate=0;rendered=-1;}
+        Renderer[] lastCasters;
+        CaptureInstances[] lastBatches;
+        uint[] lastBatchRevision;
+        bool refreshRequested;
+        public void InvalidateDepth(){RequestRefresh();}
+        // An explicit Three needsUpdate also covers changes to mesh data,
+        // material cutouts and animation which leave every matrix unchanged.
+        public void RequestRefresh(){refreshRequested=true;nextUpdate=0;rendered=-1;}
         public Light source;
         public Shader depthShader;
         public int width,height;
@@ -42,17 +48,18 @@ namespace __NAMESPACE__
         public Matrix4x4 SourceVP {get;private set;}
         readonly Dictionary<Material,Material> materials=new Dictionary<Material,Material>();
         readonly HashSet<Material> prepared=new HashSet<Material>();
-        Material opaque;
+        readonly Material[] opaque=new Material[3];
         // A light-space opaque depth pass needs only the mesh and matrix.
         // Keep renderers independent in the scene and batch just this pass.
         sealed class Group {
             public Mesh mesh;
+            public Material depth;
             public int count;
             public Matrix4x4[] matrices;
             public Renderer first;
             public int index;
         }
-        readonly Dictionary<Mesh,Group> grouped=new Dictionary<Mesh,Group>();
+        readonly Dictionary<(Mesh,Material),Group> grouped=new Dictionary<(Mesh,Material),Group>();
         readonly List<Group> visible=new List<Group>();
         readonly Plane[] planes=new Plane[6];
         readonly List<Material> slots=new List<Material>();
@@ -81,17 +88,21 @@ namespace __NAMESPACE__
         bool ProjectionChanged(){
             int n=casters.Length+instances.Length;
             var next=projection*projectedView;
-            bool dirty=!Depth||!Depth.IsCreated()||Depth.width!=width||Depth.height!=height||next!=lastClip;
+            bool dirty=refreshRequested||!Depth||!Depth.IsCreated()||Depth.width!=width||Depth.height!=height||!next.Equals(lastClip);
             lastClip=next;
             if(lastTransforms==null||lastTransforms.Length!=n||filters==null||filters.Length!=casters.Length){
                 dirty=true;
                 lastTransforms=new Matrix4x4[n];lastMeshes=new Mesh[n];
-                filters=Array.ConvertAll(casters,r=>r?r.GetComponent<MeshFilter>():null);
+                filters=new MeshFilter[casters.Length];lastCasters=new Renderer[casters.Length];
+                lastBatches=new CaptureInstances[instances.Length];lastBatchRevision=new uint[instances.Length];
             }
             for(int i=0;i<n;i++){
                 var matrix=Matrix4x4.zero;Mesh mesh=null;
                 if(i<casters.Length){
                     var r=casters[i];
+                    if(!ReferenceEquals(r,lastCasters[i])){
+                        lastCasters[i]=r;filters[i]=r?r.GetComponent<MeshFilter>():null;dirty=true;
+                    }
                     if(r&&r.enabled&&r.gameObject.activeInHierarchy&&!r.forceRenderingOff&&
                        (projectedDepth||r.shadowCastingMode!=ShadowCastingMode.Off)){
                         matrix=r.localToWorldMatrix;
@@ -99,13 +110,16 @@ namespace __NAMESPACE__
                         if(r is SkinnedMeshRenderer)dirty=true;
                     }
                 }else{
-                    var batch=instances[i-casters.Length];
+                    int j=i-casters.Length;
+                    var batch=instances[j];
+                    if(!ReferenceEquals(batch,lastBatches[j])){lastBatches[j]=batch;dirty=true;}
                     if(batch&&batch.isActiveAndEnabled&&(projectedDepth||batch.castShadow)){
                         matrix=batch.transform.localToWorldMatrix;mesh=batch.mesh;
-                        if(batch.pivots?.Length>0||batch.data&&batch.data.animationMatrices?.Length>0)dirty=true;
+                        uint revision=batch.ReadTransformRevision();
+                        if(lastBatchRevision[j]!=revision){lastBatchRevision[j]=revision;dirty=true;}
                     }
                 }
-                if(matrix!=lastTransforms[i]||mesh!=lastMeshes[i]){
+                if(!matrix.Equals(lastTransforms[i])||mesh!=lastMeshes[i]){
                     dirty=true;lastTransforms[i]=matrix;lastMeshes[i]=mesh;
                 }
             }
@@ -120,10 +134,16 @@ namespace __NAMESPACE__
         }
         internal Material Override(Material original){
             float cutoff=original.HasProperty("_Cutoff")?original.GetFloat("_Cutoff"):0;
+            string key=projectedDepth?"_Cull":"_ShadowCull";
+            int cull=original.HasProperty(key)?Mathf.Clamp(Mathf.RoundToInt(original.GetFloat(key)),0,2):0;
             if(!projectedDepth&&cutoff<=0){
-                if(!opaque)opaque=CreateDepthMaterial();
-                if(prepared.Add(opaque))SetProjection(opaque);
-                return opaque;
+                var caster=opaque[cull];
+                if(!caster){
+                    caster=opaque[cull]=CreateDepthMaterial();
+                    caster.SetFloat("_CasterCull",cull);
+                }
+                if(prepared.Add(caster))SetProjection(caster);
+                return caster;
             }
             if(!materials.TryGetValue(original,out var m)){
                 m=CreateDepthMaterial();
@@ -132,12 +152,18 @@ namespace __NAMESPACE__
             if(!prepared.Add(m))return m;
             SetProjection(m);
             m.SetFloat("_PackedDepth",projectedDepth?1:0);
-            m.SetFloat("_CasterCull",projectedDepth&&original.HasProperty("_Cull")?original.GetFloat("_Cull"):0);
+            m.SetFloat("_CasterCull",cull);
             m.SetFloat("_Cutoff",cutoff);
             if(cutoff>0&&original.HasProperty("_MainTex")){
                 m.mainTexture=original.mainTexture;
                 m.mainTextureScale=original.mainTextureScale;
                 m.mainTextureOffset=original.mainTextureOffset;
+                if(original.HasProperty("_BaseU")){
+                    m.SetVector("_BaseU",original.GetVector("_BaseU"));
+                    m.SetVector("_BaseV",original.GetVector("_BaseV"));
+                    m.SetFloat("_WrapS",original.GetFloat("_WrapS"));
+                    m.SetFloat("_WrapT",original.GetFloat("_WrapT"));
+                }
                 m.SetFloat("_Flip",original.HasProperty("_Flip")?original.GetFloat("_Flip"):0);
                 m.SetFloat("_Opacity",original.HasProperty("_Tint")?original.GetVector("_Tint").w:1);
                 m.SetFloat("_UseColor",original.HasProperty("_UseColor")?original.GetFloat("_UseColor"):0);
@@ -151,11 +177,11 @@ namespace __NAMESPACE__
             }
             return m;
         }
-        void QueueCaster(int index,Renderer r){
+        void QueueCaster(int index,Renderer r,Material depth){
             var mesh=lastMeshes[index];
-            if(!grouped.TryGetValue(mesh,out var g)){
-                g=new Group{mesh=mesh};
-                grouped.Add(mesh,g);
+            if(!grouped.TryGetValue((mesh,depth),out var g)){
+                g=new Group{mesh=mesh,depth=depth};
+                grouped.Add((mesh,depth),g);
             }
             if(g.count==0){
                 g.first=r;g.index=index;g.count=1;visible.Add(g);return;
@@ -164,7 +190,7 @@ namespace __NAMESPACE__
             if(g.count==1)g.matrices[0]=lastTransforms[g.index];
             if(g.count==g.matrices.Length){
                 if(g.count==512){
-                    commands.DrawMeshInstanced(g.mesh,0,opaque,0,g.matrices,g.count);
+                    commands.DrawMeshInstanced(g.mesh,0,g.depth,0,g.matrices,g.count);
                     g.first=r;g.index=index;g.count=1;return;
                 }
                 Array.Resize(ref g.matrices,g.count*2);
@@ -189,9 +215,10 @@ namespace __NAMESPACE__
             if(cacheDirectional&&!projectedDepth&&casters!=null&&instances!=null){
                 projectedView=view;
                 if(!source.isActiveAndEnabled||source.shadows==LightShadows.None||source.intensity<=0){
-                    InvalidateDepth();return;
+                    if(ActiveMap!=Texture2D.whiteTexture)Bind(Texture2D.whiteTexture,bias*projection*view*flip);
+                    refreshRequested=true;nextUpdate=0;return;
                 }
-                if(Application.isPlaying&&updateInterval>0&&lastTransforms!=null&&Depth&&Depth.IsCreated()&&
+                if(!refreshRequested&&Application.isPlaying&&updateInterval>0&&lastTransforms!=null&&Depth&&Depth.IsCreated()&&
                    Depth.width==width&&Depth.height==height&&Time.timeAsDouble+1e-6<nextUpdate)return;
                 if(!ProjectionChanged()){
                     // The source schedules checks at its update cadence even if
@@ -240,21 +267,22 @@ namespace __NAMESPACE__
                 r.GetSharedMaterials(slots);
                 for(int s=0;s<slots.Count;s++)if(slots[s]&&(!projectedDepth||!slots[s].HasProperty("_ZWrite")||slots[s].GetFloat("_ZWrite")>.5f)){
                     var m=Override(slots[s]);
-                    if(batchable&&slots.Count==1&&ReferenceEquals(m,opaque)&&r is MeshRenderer&&
+                    if(batchable&&slots.Count==1&&(ReferenceEquals(m,opaque[0])||ReferenceEquals(m,opaque[1])||ReferenceEquals(m,opaque[2]))&&r is MeshRenderer&&
                        lastMeshes[i]&&!r.isPartOfStaticBatch&&!r.HasPropertyBlock())
-                        QueueCaster(i,r);
+                        QueueCaster(i,r,m);
                     else commands.DrawRenderer(r,m,s,0);
                 }
             }
             foreach(var g in visible){
-                if(g.count==1)commands.DrawRenderer(g.first,opaque,0,0);
-                else commands.DrawMeshInstanced(g.mesh,0,opaque,0,g.matrices,g.count);
+                if(g.count==1)commands.DrawRenderer(g.first,g.depth,0,0);
+                else commands.DrawMeshInstanced(g.mesh,0,g.depth,0,g.matrices,g.count);
                 g.count=0;g.first=null;
             }
             visible.Clear();
             foreach(var batch in instances??Array.Empty<CaptureInstances>())
                 if(batch&&batch.isActiveAndEnabled&&(projectedDepth||batch.castShadow))batch.DrawShadow(commands,this,planes);
             Graphics.ExecuteCommandBuffer(commands);
+            refreshRequested=false;
             if(cacheDirectional&&Application.isPlaying)nextUpdate=Time.timeAsDouble+updateInterval;
             RefreshCount++;
             if(projectedDepth&&linkedMirrors!=null)
@@ -272,7 +300,7 @@ namespace __NAMESPACE__
             ReleaseMap();
             if(commands!=null){commands.Release();commands=null;}
             foreach(var m in materials.Values)if(m)DisposeObject(m);
-            if(opaque)DisposeObject(opaque);
+            for(int i=0;i<opaque.Length;i++){if(opaque[i])DisposeObject(opaque[i]);opaque[i]=null;}
             prepared.Clear();grouped.Clear();visible.Clear();
             materials.Clear();
         }

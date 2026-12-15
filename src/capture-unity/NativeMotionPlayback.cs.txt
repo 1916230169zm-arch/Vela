@@ -1,8 +1,6 @@
 using System;
 using System.Collections.Generic;
 using UnityEngine;
-using UnityEngine.UIElements;
-using Cursor=UnityEngine.Cursor;
 
 namespace __NAMESPACE__
 {
@@ -81,7 +79,6 @@ namespace __NAMESPACE__
         private double clock;
         private NativeViewportController viewport;
         private NativeInteractionUI ui;
-        private UIDocument document;
         private int dragged=-1;
         private int heldButtons;
         private Vector2 lastPointer;
@@ -115,7 +112,7 @@ namespace __NAMESPACE__
             viewport=sourceCamera?sourceCamera.GetComponent<NativeViewportController>():null;
             foreach(var root in gameObject.scene.GetRootGameObjects()){
                 ui=root.GetComponentInChildren<NativeInteractionUI>(true);
-                if(ui){document=ui.Document;break;}
+                if(ui)break;
             }
         }
         private void Start(){Initialize();}
@@ -169,6 +166,8 @@ namespace __NAMESPACE__
                 targets.Length!=localPositions.Length || targets.Length!=localRotations.Length)return false;
             Initialize();
             var moving=Array.ConvertAll(targets,target=>Array.Find(tracks,t=>t.target && t.target==target));
+            // A control acting on an unrelated object must not rewind this timeline.
+            if(!Array.Exists(moving,t=>t!=null))return false;
             int count=0;
             foreach(var t in moving)if(t!=null && t.positions!=null)count=Math.Max(count,t.positions.Length);
             double best=double.PositiveInfinity;float first=0;
@@ -229,13 +228,6 @@ namespace __NAMESPACE__
         {
             return (ui && ui.OverControl(p)) || (viewport && viewport.isActiveAndEnabled && !viewport.TryPointer(p,out _));
         }
-        private bool EditingText()
-        {
-            var panel=document?document.rootVisualElement.panel:null;
-            var el=panel!=null?panel.focusController.focusedElement as VisualElement:null;
-            for(;el!=null;el=el.parent)if(el is TextField)return true;
-            return false;
-        }
         static bool Pressed(int button){return button==0?NativeSceneInput.Press():NativeOrbitControls.MouseDown(button);}
         static bool Held(int button){return button==0?NativeSceneInput.HeldPointer():NativeOrbitControls.MouseHeld(button);}
         private void LateUpdate()
@@ -275,7 +267,7 @@ namespace __NAMESPACE__
         {
             Initialize();
             if(paused||seconds<0)return;
-            bool typing=EditingText();double elapsed=seconds;
+            bool typing=ui&&ui.EditingText;double elapsed=seconds;
             foreach(var key in switches){
                 if(!KeyHeld(key,typing)){switchesHeld.Remove(key);continue;}
                 if(!switchesHeld.Add(key) || !Array.Exists(bindings,b=>b.toggleKey==key && GateIsOpen(b)))continue;

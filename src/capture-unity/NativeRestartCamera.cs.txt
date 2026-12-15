@@ -98,14 +98,7 @@ namespace __NAMESPACE__ {
             }
         }
 #endif
-        static KeyCode Parse(string name){
-            if(string.IsNullOrEmpty(name))return KeyCode.None;
-            if(name.Length==1&&name[0]>='0'&&name[0]<='9')return (KeyCode)((int)KeyCode.Alpha0+name[0]-'0');
-            if(string.Equals(name,"Shift",StringComparison.OrdinalIgnoreCase))return KeyCode.LeftShift;
-            if(string.Equals(name,"Enter",StringComparison.OrdinalIgnoreCase))return KeyCode.Return;
-            if(name.StartsWith("Arrow"))name=name.Substring(5)+"Arrow";
-            return Enum.TryParse<KeyCode>(name,true,out var code)?code:KeyCode.None;
-        }
+        static KeyCode Parse(string name)=>NativeSceneInput.SourceKey(name);
         void Awake(){
             home=eye.transform.position;originalFov=eye.fieldOfView;
             viewport=GetComponent<NativeViewportController>();
@@ -213,7 +206,7 @@ namespace __NAMESPACE__ {
             if(HasRules){if(Time.deltaTime>0)StepRules(Time.deltaTime,null,null);return;}
             if(grid!=null){if(Time.deltaTime>0)UpdateGrid(Time.deltaTime);return;}
             if(profile.actor?.target){StepActor(Time.deltaTime,null,null);return;}
-            if(waiting&&(NativeSceneInput.Down(Parse(StageNow.key))||NativeSceneInput.Down(KeyCode.KeypadEnter))){
+            if(waiting&&!string.IsNullOrEmpty(StageNow.key)&&NativeSceneInput.Down(Parse(StageNow.key))){
                 NextStage();return;
             }
             TickClock(Time.deltaTime);

@@ -52,6 +52,22 @@ namespace __NAMESPACE__
                 if(viewport.TryPointer(last,out var point))Submit(eye.ViewportPointToRay(point));
             }else if(eye.pixelRect.Contains(last))Submit(eye.ScreenPointToRay(last));
         }
+        // Keep the local direction unnormalised so the result remains a
+        // distance along the original world ray, even with non-uniform scale.
+        internal static bool IntersectTriangle(Vector3 start,Vector3 dir,Vector3 a,Vector3 b,Vector3 c,ref float min){
+            Vector3 ab=b-a,ac=c-a,h=Vector3.Cross(dir,ac);
+            float det=Vector3.Dot(ab,h);
+            if(Mathf.Abs(det)<1e-8f)return false;
+            var r=start-a;
+            float u=Vector3.Dot(r,h)/det;
+            if(u<0||u>1)return false;
+            var k=Vector3.Cross(r,ab);
+            float w=Vector3.Dot(dir,k)/det;
+            if(w<0||u+w>1)return false;
+            float d=Vector3.Dot(ac,k)/det;
+            if(d<0||d>=min)return false;
+            min=d;return true;
+        }
         public bool Submit(Ray ray){
             Link best=null;float min=float.MaxValue;
             foreach(var v in links){
@@ -63,20 +79,8 @@ namespace __NAMESPACE__
                 if(!mesh.bounds.IntersectRay(new Ray(start,dir))||!mesh.isReadable)continue;
                 var p=v.vertices??(v.vertices=mesh.vertices);
                 var t=v.triangles??(v.triangles=mesh.triangles);
-                for(int i=0;i+2<t.Length;i+=3){
-                    Vector3 a=p[t[i]],ab=p[t[i+1]]-a,ac=p[t[i+2]]-a;
-                    Vector3 h=Vector3.Cross(dir,ac);
-                    float det=Vector3.Dot(ab,h);
-                    if(Mathf.Abs(det)<1e-8f)continue;
-                    var r=start-a;
-                    float u=Vector3.Dot(r,h)/det;
-                    if(u<0||u>1)continue;
-                    var k=Vector3.Cross(r,ab);
-                    float w=Vector3.Dot(dir,k)/det;
-                    if(w<0||u+w>1)continue;
-                    float d=Vector3.Dot(ac,k)/det;
-                    if(d>=0&&d<min){min=d;best=v;}
-                }
+                for(int i=0;i+2<t.Length;i+=3)
+                    if(IntersectTriangle(start,dir,p[t[i]],p[t[i+1]],p[t[i+2]],ref min))best=v;
             }
             if(best==null||!ui)return false;
             var entry=Array.Find(ui.bindings,b=>b.id==best.control);

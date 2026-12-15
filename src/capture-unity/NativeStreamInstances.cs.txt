@@ -1,0 +1,123 @@
+using System;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace __NAMESPACE__
+{
+    // A single prototype plus interleaved source values. Only the dynamic
+    // material properties change while the mesh and GPU buffer are resident.
+    [ExecuteAlways,DisallowMultipleComponent,RequireComponent(typeof(MeshFilter),typeof(MeshRenderer))]
+    public sealed class NativeStreamInstances:MonoBehaviour
+    {
+        public CaptureInstanceData data;
+        public int count,stride;
+        public float boundsSize=100000;
+        [Range(.01f,1f)] public float density=1f;
+        [Tooltip("不透明的四通道实例按相邻属性合并访问。降低密度时恢复原始顺序。")]
+        public bool clustered;
+        bool loadedClustered;
+        int loadedStride;
+        MeshRenderer surface;
+        MeshFilter basis;
+        MaterialPropertyBlock block;
+        ComputeBuffer buffer;
+        CaptureInstanceData loaded;
+        public bool Resident=>buffer!=null;
+        static readonly int Attributes=Shader.PropertyToID("_TuData");
+        static readonly int ObjectMatrix=Shader.PropertyToID("_TuObjectToWorld");
+        void OnEnable(){
+            surface=GetComponent<MeshRenderer>();
+            basis=GetComponent<MeshFilter>();
+            surface.forceRenderingOff=true;
+            Camera.onPreCull+=Draw;
+        }
+        void OnDisable(){
+            Camera.onPreCull-=Draw;
+            Release();
+            if(surface)surface.forceRenderingOff=false;
+        }
+        void Release(){
+            if(buffer!=null)buffer.Release();
+            buffer=null;loaded=null;
+        }
+        // Stable counting sort over a Morton grid. The source asset is never
+        // rewritten. For already coherent streams there is no reordering.
+        static int Spread(int v){
+            v=(v|(v<<4))&0x0f0f;
+            v=(v|(v<<2))&0x3333;
+            return (v|(v<<1))&0x5555;
+        }
+        static Vector4[] Vectors(float[] f,bool spatial){
+            int n=f.Length/4;
+            var values=new Vector4[n];
+            float xmin=f[0],xmax=xmin,ymin=f[1],ymax=ymin;
+            for(int i=0,j=0;i<n;i++,j+=4){
+                float x=f[j],y=f[j+1];
+                values[i]=new Vector4(x,y,f[j+2],f[j+3]);
+                if(!spatial)continue;
+                xmin=Math.Min(xmin,x);xmax=Math.Max(xmax,x);
+                ymin=Math.Min(ymin,y);ymax=Math.Max(ymax,y);
+            }
+            float dx=xmax-xmin,dy=ymax-ymin;
+            if(!spatial||n<32768||!(dx>1e-15f&&dy>1e-15f)||float.IsInfinity(dx+dy))return values;
+            float sx=255/dx,sy=255/dy;
+            var starts=new int[65536];
+            var ids=new ushort[n];
+            int groups=0,changed=0;
+            for(int i=0;i<n;i++){
+                int x=Mathf.Clamp((int)((values[i].x-xmin)*sx),0,255);
+                int y=Mathf.Clamp((int)((values[i].y-ymin)*sy),0,255);
+                int key=Spread(x)|(Spread(y)<<1);
+                if(starts[key]++==0)groups++;
+                ids[i]=(ushort)key;
+                if(i>0&&(key>>8)!=(ids[i-1]>>8))changed++;
+            }
+            if(groups<256||changed<n/2)return values;
+            int offset=0;
+            for(int i=0;i<starts.Length;i++){int count=starts[i];starts[i]=offset;offset+=count;}
+            for(int i=0,j=0;i<n;i++,j+=4)
+                values[starts[ids[i]]++]=new Vector4(f[j],f[j+1],f[j+2],f[j+3]);
+            return values;
+        }
+        void Draw(Camera eye){
+            if(!surface||!surface.enabled||!basis||!basis.sharedMesh||!data||data.attributes==null||
+               stride<1||stride>28||count<=0||count*4L*stride!=data.attributes.Length||
+               !SystemInfo.supportsInstancing||!SystemInfo.supportsComputeShaders||
+               (eye.cullingMask & (1<<gameObject.layer))==0)return;
+            var material=surface.sharedMaterial;
+            if(!material || !material.enableInstancing)return;
+            bool spatial=clustered&&stride==4&&density>=1&&material.renderQueue<=2500;
+            if(buffer==null||loaded!=data||loadedClustered!=spatial||loadedStride!=stride){
+                Release();
+                if(stride==4){
+                    var values=new float[stride*count];
+                    Buffer.BlockCopy(data.attributes,0,values,0,data.attributes.Length);
+                    buffer=new ComputeBuffer(count,16);
+                    buffer.SetData(Vectors(values,spatial));
+                }else{
+                    // Scalar structured buffers preserve source order. Bound the
+                    // staging allocation instead of copying every attribute twice.
+                    int length=stride*count;
+                    var chunk=new float[Math.Min(length,262144)];
+                    buffer=new ComputeBuffer(length,4);
+                    for(int start=0;start<length;start+=chunk.Length){
+                        int size=Math.Min(length-start,chunk.Length);
+                        Buffer.BlockCopy(data.attributes,start*4,chunk,0,size*4);
+                        buffer.SetData(chunk,0,start,size);
+                    }
+                }
+                loadedStride=stride;
+                loadedClustered=spatial;
+                loaded=data;
+                block=new MaterialPropertyBlock();
+            }
+            surface.GetPropertyBlock(block);
+            block.SetBuffer(Attributes,buffer);
+            block.SetMatrix(ObjectMatrix,transform.localToWorldMatrix);
+            var bounds=new Bounds(transform.position,Vector3.one*Mathf.Max(1,boundsSize));
+            Graphics.DrawMeshInstancedProcedural(basis.sharedMesh,0,material,bounds,
+                Mathf.Clamp(Mathf.RoundToInt(count*density),1,count),block,surface.shadowCastingMode,
+                surface.receiveShadows,gameObject.layer,eye,LightProbeUsage.Off);
+        }
+    }
+}

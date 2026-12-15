@@ -1,0 +1,527 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.UIElements;
+
+namespace __NAMESPACE__
+{
+    // All rates and bindings come from counterfactual input trials. Position
+    // and orientation are in the Unity scene's local frame, angles in radians.
+    [RequireComponent(typeof(Camera)),DisallowMultipleComponent]
+    public sealed class NativeFreeCamera : MonoBehaviour
+    {
+        [Serializable] public class Binding {
+            public string code;
+            public KeyCode key;
+        }
+        [Serializable] public sealed class Move : Binding {
+            public float x,z,yaw,pitch;
+        }
+        [Serializable] public sealed class Modifier : Binding {public float gain;}
+        [Serializable] public sealed class Scale : Binding {public float factor;}
+        [Serializable] public sealed class View : Binding {
+            public float x,y,z,yaw,pitch,duration;
+            public Vector3 Position=>new Vector3(x,y,z);
+            public Vector2 Angles=>new Vector2(yaw,pitch);
+        }
+        [Serializable] public sealed class Route : Binding {public View[] frames;}
+        [Serializable] public sealed class Section { public float at,low,high; }
+        [Serializable] public sealed class Obstacle {
+            public float min,max,low,high;
+            public bool bounded;
+            public float bottom,top;
+            public bool Intersects(float y,float eyeHeight){
+                return !bounded||eyeHeight<=0||y>bottom&&y-eyeHeight<top;
+            }
+            // Swept point versus an already expanded obstacle. A diagonal
+            // may enter and exit the rectangle within one frame.
+            public void Sweep(float s,float x,ref float next,ref float side){
+                if(!(max>min&&high>low))return;
+                float ds=next-s,dx=side-x;
+                float ns=float.NegativeInfinity,fs=float.PositiveInfinity;
+                float nx=ns,fx=fs;
+                if(ds==0){if(s<=min||s>=max)return;}
+                else {ns=((ds>0?min:max)-s)/ds;fs=((ds>0?max:min)-s)/ds;}
+                if(dx==0){if(x<=low||x>=high)return;}
+                else {nx=((dx>0?low:high)-x)/dx;fx=((dx>0?high:low)-x)/dx;}
+                float entry=Mathf.Max(ns,nx);
+                if(entry<0||entry>1||entry>=Mathf.Min(fs,fx))return;
+                if(ns>=nx)next=ds>0?min:max;else side=dx>0?low:high;
+            }
+        }
+        [Serializable] public sealed class Wall {
+            public float x0,z0,x1,z1,nx,nz,bottom,top,radius;
+            // Plane contact plus a rounded end cap at each endpoint. Project
+            // the remaining displacement, preserving the tangential speed.
+            internal void Contact(Vector2 p,Vector2 move,ref float time,ref Vector2 normal){
+                var a=new Vector2(x0,z0);var b=new Vector2(x1,z1);
+                var axis=b-a;float extent=axis.sqrMagnitude;
+                if(!(extent>1e-12f))return;
+                var n=new Vector2(nx,nz).normalized;
+                float gap=Vector2.Dot(p-a,n),r=Mathf.Max(0,radius);
+                if(gap<-.00001f){gap=-gap;n=-n;}
+                float inward=-Vector2.Dot(move,n);
+                if(inward>1e-8f){
+                    float t=Mathf.Max(0,(gap-r)/inward);
+                    float along=Vector2.Dot(p+t*move-a,axis);
+                    if(t<time&&along>=0&&along<=extent){time=t;normal=n;}
+                }
+                if(r<=.00001f)return;
+                float speed2=move.sqrMagnitude;
+                for(int i=0;i<2;i++){
+                    var v=p-(i==0?a:b);
+                    float proj=Vector2.Dot(v,move);
+                    if(proj>=0)continue;
+                    float disc=proj*proj-speed2*(v.sqrMagnitude-r*r);
+                    if(disc<0)continue;
+                    float t=Mathf.Max(0,(-proj-Mathf.Sqrt(disc))/speed2);
+                    if(t>=time)continue;
+                    var hit=(v+move*t).normalized;
+                    if(Vector2.Dot(hit,move)>=-1e-8f)continue;
+                    time=t;normal=hit;
+                }
+            }
+        }
+        [Serializable] public sealed class GroundFace {
+            public Vector3 a,b,c;
+            internal bool TryHeight(float x,float z,out float y){
+                y=0;
+                float u=b.x-a.x,v=b.z-a.z,p=c.x-a.x,q=c.z-a.z;
+                float det=u*q-v*p;
+                if(Mathf.Abs(det)<1e-12f)return false;
+                float m=((x-a.x)*q-(z-a.z)*p)/det,n=((z-a.z)*u-(x-a.x)*v)/det;
+                if(m<-.00001f||n<-.00001f||m+n>1.00001f)return false;
+                y=a.y+(b.y-a.y)*m+(c.y-a.y)*n;
+                return true;
+            }
+        }
+        [Serializable] public sealed class WalkSurface {
+            [Tooltip("Measured distance between the eye and the supporting surface.")]
+            public float eyeHeight;
+            [Tooltip("Largest observed step, maximum grade and horizontal sweep spacing.")]
+            public float rise,grade,interval;
+            public int samples;
+            public GroundFace[] faces;
+            // Small surfaces use direct tests. For larger captures build a
+            // transient cell index once, never serialize it into the scene.
+            [NonSerialized] List<int>[] grid;
+            [NonSerialized] GroundFace[] indexed;
+            int size;
+            float originX,originZ,invX,invZ;
+            public void Invalidate(){indexed=null;grid=null;}
+            int X(float x)=>Mathf.Clamp(Mathf.FloorToInt((x-originX)*invX),0,size-1);
+            int Z(float z)=>Mathf.Clamp(Mathf.FloorToInt((z-originZ)*invZ),0,size-1);
+            void Index(){
+                grid=null;indexed=faces;
+                if(faces.Length<48)return;
+                var extents=new Bounds();bool first=true;
+                foreach(var f in faces)if(f!=null){
+                    if(first){extents=new Bounds(f.a,Vector3.zero);first=false;}
+                    extents.Encapsulate(f.a);extents.Encapsulate(f.b);extents.Encapsulate(f.c);
+                }
+                size=Mathf.Clamp(Mathf.CeilToInt(Mathf.Sqrt(faces.Length*.5f)),4,48);
+                originX=extents.min.x;originZ=extents.min.z;
+                invX=size/Mathf.Max(.00001f,extents.size.x);
+                invZ=size/Mathf.Max(.00001f,extents.size.z);
+                grid=new List<int>[size*size];
+                int entries=0;
+                for(int i=0;i<faces.Length;i++){
+                    var f=faces[i];if(f==null)continue;
+                    var box=new Bounds(f.a,Vector3.zero);box.Encapsulate(f.b);box.Encapsulate(f.c);
+                    for(int x=X(box.min.x);x<=X(box.max.x);x++)for(int z=Z(box.min.z);z<=Z(box.max.z);z++){
+                        if(++entries>250000){grid=null;return;}
+                        int k=x+z*size;
+                        if(grid[k]==null)grid[k]=new List<int>();
+                        grid[k].Add(i);
+                    }
+                }
+            }
+            public bool TryGround(float x,float z,float previous,float distance,out float eye,out bool covered){
+                eye=previous;covered=false;
+                if(faces==null||faces.Length==0||!(interval>0&&eyeHeight>=0))return false;
+                if(indexed!=faces)Index();
+                var list=grid==null?null:grid[X(x)+Z(z)*size];
+                int count=grid==null?faces.Length:(list?.Count??0);
+                float best=float.PositiveInfinity;
+                for(int i=0;i<count;i++){
+                    var f=faces[list==null?i:list[i]];
+                    if(f==null||!f.TryHeight(x,z,out float h))continue;
+                    covered=true;
+                    float error=Mathf.Abs(h+eyeHeight-previous);
+                    if(error<best&&error<=rise+grade*distance+.00001f){
+                        best=error;eye=h+eyeHeight;
+                    }
+                }
+                return best<float.PositiveInfinity;
+            }
+        }
+        [Serializable] public sealed class WalkArea {
+            [Tooltip("When enabled the cross sections run along Z. Otherwise they run along X.")]
+            public bool acrossZ;
+            public bool minStop,maxStop;
+            [Tooltip("Measured edges ordered by longitudinal position.")]
+            public Section[] sections;
+            public Obstacle[] obstacles;
+            public Wall[] walls;
+            public WalkSurface surface;
+            internal Vector2 Slide(Vector2 p,Vector2 target,float y,float body){
+                var move=target-p;
+                for(int pass=0;pass<5&&move.sqrMagnitude>1e-14f;pass++){
+                    float time=1;
+                    var normal=Vector2.zero;
+                    foreach(var wall in walls){
+                        if(wall==null||y<wall.bottom-.0001f||y-body>=wall.top)continue;
+                        wall.Contact(p,move,ref time,ref normal);
+                    }
+                    p+=move*time;
+                    if(time>=1)break;
+                    move=(move-normal*Vector2.Dot(move,normal))*(1-time);
+                }
+                return p;
+            }
+            internal bool Edges(float at,out float low,out float high){
+                low=high=0;
+                int l=0,r=sections.Length-1;
+                if(at<sections[l].at||at>sections[r].at)return false;
+                while(r-l>1){
+                    int mid=(l+r)>>1;
+                    if(sections[mid].at<at)l=mid;else r=mid;
+                }
+                var a=sections[l];var b=sections[r];
+                if(!(b.at>a.at))return false;
+                float t=(at-a.at)/(b.at-a.at);
+                low=Mathf.Lerp(a.low,b.low,t);high=Mathf.Lerp(a.high,b.high,t);
+                return high>low;
+            }
+        }
+        [Serializable] public sealed class Overlay : Binding {
+            public string target,text,template;
+            public int decimals;
+            public float x,y,w,h,opacity;
+            [NonSerialized] public bool shown;
+            [NonSerialized] public TextElement generated;
+        }
+        [Serializable] public sealed class Harmonic {
+            public float cos,sin,rate;
+            public float Sample(double seconds)=>rate>0?(float)(cos*Math.Cos(seconds*rate)+sin*Math.Sin(seconds*rate)):0;
+        }
+        [Serializable] public sealed class Idle {
+            public string home;
+            public Harmonic y,pitch,roll;
+        }
+        [Serializable] public sealed class Profile {
+            public Idle idle;
+            public string node;
+            public float step,response,lookX,lookY,minPitch,maxPitch;
+            public int[] buttons;
+            public bool normalize;
+            public Move[] keys;
+            public Modifier[] modifiers;
+            public View[] views;
+            public Overlay[] overlays;
+            public Scale[] scales;
+            public Binding[] fullscreen;
+            public WalkArea walkArea;
+            public Route route;
+            public void BindKeys(){
+                foreach(var v in keys??Array.Empty<Move>())v.key=NativeSceneInput.SourceKey(v.code);
+                foreach(var v in modifiers??Array.Empty<Modifier>())v.key=NativeSceneInput.SourceKey(v.code);
+                foreach(var v in views??Array.Empty<View>())v.key=NativeSceneInput.SourceKey(v.code);
+                foreach(var v in overlays??Array.Empty<Overlay>())v.key=NativeSceneInput.SourceKey(v.code);
+                foreach(var v in scales??Array.Empty<Scale>())v.key=NativeSceneInput.SourceKey(v.code);
+                foreach(var v in fullscreen??Array.Empty<Binding>())v.key=NativeSceneInput.SourceKey(v.code);
+                if(route!=null)route.key=NativeSceneInput.SourceKey(route.code);
+            }
+        }
+
+        public Profile profile;
+        [Tooltip("Constrain manual walking to measured stationary boundaries. Bookmarks and recorded routes retain their source poses.")]
+        public bool useWalkArea=true;
+        [Tooltip("Follow measured floor geometry while moving. Disable to retain planar walking.")]
+        public bool followGround=true;
+        public bool Touring=>routeTime>=0;
+        readonly HashSet<KeyCode> injected=new HashSet<KeyCode>();
+        NativeInteractionUI ui;
+        NativeViewportController viewport;
+        Camera view;
+        Scale activeScale;
+        float savedScale,elapsed;
+        int frames;
+        public float MeasuredFps {get;private set;}
+        Vector3 position,velocity,previousPosition,routeOffset;
+        Vector2 angles,previousAngles,routeAngleOffset,lastPointer;
+        int button=-1;
+        float routeTime=-1,transitionTime;
+        View destination;
+        bool pollInput;
+        double idleTime;
+        public bool playIdle=true;
+        Vector3 appliedPosition;
+        Quaternion appliedRotation;
+        bool displaced;
+        // Centre the editable camera on the independently measured bookmark,
+        // but preserve authored offsets if the captured pose was not at rest.
+        public void CentreBookmark(){
+            if(string.IsNullOrEmpty(profile?.idle?.home))return;
+            var v=Array.Find(profile.views,t=>t.code==profile.idle.home);
+            if(v==null)return;
+            ReadPose();
+            var turn=Delta(angles,v.Angles);
+            if((position-v.Position).magnitude>.02f||Mathf.Abs(turn.x)>.0002f||Mathf.Abs(turn.y)>.01f)return;
+            if(profile.idle.y?.rate>0)position.y=v.y;
+            if(profile.idle.pitch?.rate>0)angles.y=v.pitch;
+            transform.SetLocalPositionAndRotation(position,Quaternion.Euler(angles.y*Mathf.Rad2Deg,angles.x*Mathf.Rad2Deg,0));
+        }
+
+        void OnValidate(){profile?.walkArea?.surface?.Invalidate();}
+        void OnEnable(){ReadPose();idleTime=0;view=GetComponent<Camera>();frames=0;elapsed=MeasuredFps=0;}
+        void Start(){
+            viewport=GetComponent<NativeViewportController>();
+            if(viewport)ui=viewport.sourceUI;
+            if(!ui)foreach(var root in gameObject.scene.GetRootGameObjects()){
+                ui=root.GetComponentInChildren<NativeInteractionUI>(true);if(ui)break;
+            }
+        }
+        void ReadPose(){
+            position=transform.localPosition;
+            var d=transform.localRotation*Vector3.forward;
+            angles=new Vector2(Mathf.Atan2(d.x,d.z),-Mathf.Asin(Mathf.Clamp(d.y,-1,1)));
+        }
+        void Apply(){
+            if(profile.maxPitch>profile.minPitch)angles.y=Mathf.Clamp(angles.y,profile.minPitch,profile.maxPitch);
+            angles.x=Mathf.DeltaAngle(0,angles.x*Mathf.Rad2Deg)*Mathf.Deg2Rad;
+            var idle=profile.idle;
+            bool active=playIdle&&idle!=null&&!string.IsNullOrEmpty(idle.home)&&!Touring&&destination==null;
+            float dy=active?idle.y?.Sample(idleTime)??0:0;
+            float dp=active?idle.pitch?.Sample(idleTime)??0:0;
+            float dr=active?idle.roll?.Sample(idleTime)??0:0;
+            appliedPosition=position+Vector3.up*dy;
+            appliedRotation=Quaternion.Euler((angles.y+dp)*Mathf.Rad2Deg,angles.x*Mathf.Rad2Deg,dr*Mathf.Rad2Deg);
+            displaced=active;
+            transform.SetLocalPositionAndRotation(appliedPosition,appliedRotation);
+        }
+        static Vector2 Delta(Vector2 a,Vector2 b)=>new Vector2(
+            Mathf.DeltaAngle(a.x*Mathf.Rad2Deg,b.x*Mathf.Rad2Deg)*Mathf.Deg2Rad,b.y-a.y);
+        void Interrupt(){destination=null;routeTime=-1;}
+        public void Stop(){Interrupt();velocity=Vector3.zero;button=-1;injected.Clear();}
+        void OnDisable(){
+            if(displaced&&transform.localPosition==appliedPosition&&transform.localRotation==appliedRotation)
+                transform.SetLocalPositionAndRotation(position,Quaternion.Euler(angles.y*Mathf.Rad2Deg,angles.x*Mathf.Rad2Deg,0));
+            displaced=false;Stop();RestoreScale();
+        }
+        void OnApplicationFocus(bool focused){if(!focused)Stop();}
+        public void SetKey(KeyCode key,bool held){
+            if(key==KeyCode.None)return;
+            if(held){if(injected.Add(key))Trigger(key);}else injected.Remove(key);
+        }
+        bool Held(KeyCode key)=>key!=KeyCode.None&&(injected.Contains(key)||pollInput&&NativeSceneInput.Held(key));
+        void RestoreScale(){
+            if(activeScale!=null&&viewport)viewport.renderScale=savedScale;
+            activeScale=null;
+        }
+        bool ToggleScale(Scale item){
+            if(!viewport||!viewport.isActiveAndEnabled||!(item.factor>=.1f&&item.factor<=2))return false;
+            bool restore=activeScale==item;
+            RestoreScale();
+            if(!restore){
+                savedScale=viewport.renderScale;
+                viewport.renderScale=Mathf.Clamp(savedScale*item.factor,.1f,2f);
+                activeScale=item;
+            }
+            return true;
+        }
+        void Refresh(Overlay item){
+            if(!item.shown||item.generated==null||string.IsNullOrEmpty(item.template))return;
+            var rate=MeasuredFps>0?MeasuredFps.ToString("F"+Mathf.Clamp(item.decimals,0,4),System.Globalization.CultureInfo.InvariantCulture):"—";
+            item.generated.text=item.template.Replace("{fps}",rate)
+                .Replace("{width}",view.pixelWidth.ToString()).Replace("{height}",view.pixelHeight.ToString());
+        }
+        void MeasureFrames(){
+            // Only real Unity callbacks count. Advancing a simulated camera
+            // or rendering several offscreen passes is not a displayed frame.
+            if(Time.unscaledDeltaTime<=0)return;
+            frames++;elapsed+=Time.unscaledDeltaTime;
+            if(elapsed<.5f&&MeasuredFps>0)return;
+            MeasuredFps=frames/elapsed;
+            if(elapsed>=.5f){frames=0;elapsed=0;}
+            foreach(var item in profile.overlays??Array.Empty<Overlay>())Refresh(item);
+        }
+        void Toggle(Overlay item){
+            if(!ui)return;
+            var element=ui.FindControl(item.target);if(element==null)return;
+            item.shown=!item.shown;
+            element.style.display=item.shown?DisplayStyle.Flex:DisplayStyle.None;
+            if(!item.shown)return;
+            element.style.position=Position.Absolute;
+            element.style.left=Length.Percent(item.x*100);element.style.top=Length.Percent(item.y*100);
+            element.style.width=Length.Percent(item.w*100);element.style.height=Length.Percent(item.h*100);
+            element.style.opacity=item.opacity;
+            if(element is TextElement label)item.generated=label;
+            else{
+                if(item.generated==null||item.generated.parent!=element){
+                    item.generated=new Label{pickingMode=PickingMode.Ignore};element.Add(item.generated);
+                    item.generated.style.flexGrow=1;item.generated.style.unityTextAlign=TextAnchor.MiddleCenter;
+                }
+            }
+            if(string.IsNullOrEmpty(item.template))item.generated.text=item.text;
+            else Refresh(item);
+        }
+        public bool Trigger(KeyCode key){
+            if(profile==null||key==KeyCode.None)return false;
+            bool toggled=false;
+            foreach(var item in profile.overlays??Array.Empty<Overlay>())if(item.key==key){Toggle(item);toggled=true;}
+            foreach(var item in profile.scales??Array.Empty<Scale>())if(item.key==key)toggled|=ToggleScale(item);
+            foreach(var item in profile.fullscreen??Array.Empty<Binding>())if(item.key==key){
+                Screen.fullScreen=!Screen.fullScreen;toggled=true;
+            }
+            if(toggled)return true;
+            foreach(var v in profile.views??Array.Empty<View>())if(v.key==key){
+                Interrupt();velocity=Vector3.zero;
+                if(v.duration<=0){position=v.Position;angles=v.Angles;Apply();}
+                else {previousPosition=position;previousAngles=angles;transitionTime=0;destination=v;}
+                return true;
+            }
+            var route=profile.route;
+            if(route!=null&&route.key==key&&route.frames?.Length>=2){
+                bool stop=Touring;Interrupt();velocity=Vector3.zero;
+                if(stop)return true;
+                // Start on the nearest sampled segment. Decay the difference
+                // instead of snapping a freely edited camera to the path.
+                var path=route.frames;int first=0;float best=float.PositiveInfinity;
+                for(int i=0;i<path.Length;i++){
+                    float err=(path[i].Position-position).sqrMagnitude;
+                    if(err<best){best=err;first=i;}
+                }
+                if(first==path.Length-1){first=0;position=path[0].Position;angles=path[0].Angles;}
+                routeTime=first*profile.step;
+                routeOffset=position-path[first].Position;routeAngleOffset=Delta(path[first].Angles,angles);
+                return true;
+            }
+            return false;
+        }
+        public void Drag(int mouseButton,Vector2 cssPixels){
+            if(profile?.buttons==null||Array.IndexOf(profile.buttons,mouseButton)<0||cssPixels==Vector2.zero)return;
+            Interrupt();
+            angles+=Vector2.Scale(cssPixels,new Vector2(profile.lookX,profile.lookY));Apply();
+        }
+        void LateUpdate(){
+            if(profile==null)return;
+            MeasureFrames();
+            bool typing=ui&&ui.EditingText;
+            if(!typing){
+                foreach(var item in profile.overlays??Array.Empty<Overlay>())if(NativeSceneInput.Down(item.key))Toggle(item);
+                foreach(var item in profile.scales??Array.Empty<Scale>())if(NativeSceneInput.Down(item.key))ToggleScale(item);
+                foreach(var item in profile.fullscreen??Array.Empty<Binding>())if(NativeSceneInput.Down(item.key))Screen.fullScreen=!Screen.fullScreen;
+                foreach(var v in profile.views??Array.Empty<View>())if(NativeSceneInput.Down(v.key))Trigger(v.key);
+                if(profile.route!=null&&NativeSceneInput.Down(profile.route.key))Trigger(profile.route.key);
+            }
+            var mouse=NativeSceneInput.Pointer();
+            if(button>=0&&!NativeOrbitControls.MouseHeld(button))button=-1;
+            foreach(int i in profile.buttons??Array.Empty<int>())if(button<0&&NativeOrbitControls.MouseDown(i)){
+                if(ui&&ui.OverControl(mouse)||viewport&&viewport.isActiveAndEnabled&&!viewport.TryPointer(mouse,out _))break;
+                button=i;lastPointer=mouse;Interrupt();break;
+            }
+            if(button>=0){
+                var d=mouse-lastPointer;lastPointer=mouse;Drag(button,new Vector2(d.x,-d.y));
+            }
+            pollInput=!typing;Advance(Time.unscaledDeltaTime);pollInput=false;
+        }
+        // Resolve only the movement into a measured surface. The tangential
+        // component keeps sliding and rejected steps cannot tunnel through
+        // a thin island even during a long frame. Do not relocate edited poses.
+        public Vector3 ConstrainPosition(Vector3 from,Vector3 to){
+            return useWalkArea?ResolveMotion(profile?.walkArea,from,to,0,followGround):to;
+        }
+        public static Vector3 ResolveMotion(WalkArea area,Vector3 from,Vector3 to,float lift=0,bool followGround=true){
+            if(area==null||from.x==to.x&&from.z==to.z)return to;
+            var rows=area.sections;
+            bool band=rows?.Length>=2;
+            float min=band?rows[0].at:0,max=band?rows[rows.Length-1].at:0;
+            float left=0,right=0;
+            float s=area.acrossZ?from.x:from.z,x=area.acrossZ?from.z:from.x;
+            if(band&&(!(min<max)||!area.Edges(s,out left,out right)||x<left||x>right))return to;
+            float ds=(area.acrossZ?to.x:to.z)-s,dx=(area.acrossZ?to.z:to.x)-x;
+            int parts=band?Mathf.Clamp(Mathf.CeilToInt(Mathf.Abs(ds)*(rows.Length-1)*2/(max-min)),1,256):1;
+            var ground=followGround?area.surface:null;
+            float y=to.y,body=0;
+            bool terrain=ground?.faces?.Length>0&&ground.interval>0&&
+                ground.TryGround(from.x,from.z,from.y,0,out y,out _);
+            if(terrain){
+                body=ground.eyeHeight;
+                parts=Mathf.Max(parts,Mathf.Clamp(Mathf.CeilToInt(Mathf.Sqrt(ds*ds+dx*dx)/ground.interval),1,512));
+            }
+            if(!terrain&&!band&&!(area.walls?.Length>0))return to;
+            ds/=parts;dx/=parts;
+            var blocks=area.obstacles??Array.Empty<Obstacle>();
+            for(int i=0;i<parts;i++){
+                float next=s+ds,side=x+dx;
+                if(band&&area.minStop)next=Mathf.Max(next,min);
+                if(band&&area.maxStop)next=Mathf.Min(next,max);
+                if(area.walls?.Length>0){
+                    var p=area.acrossZ?new Vector2(s,x):new Vector2(x,s);
+                    var q=area.acrossZ?new Vector2(next,side):new Vector2(side,next);
+                    var hit=area.Slide(p,q,y+lift,body);
+                    next=area.acrossZ?hit.x:hit.y;side=area.acrossZ?hit.y:hit.x;
+                }
+                if(band&&area.Edges(next,out left,out right))side=Mathf.Clamp(side,left,right);
+                foreach(var b in blocks)if(b!=null&&b.Intersects(y+lift,body))b.Sweep(s,x,ref next,ref side);
+                if(terrain){
+                    float d=Mathf.Sqrt((next-s)*(next-s)+(side-x)*(side-x));
+                    if(ground.TryGround(area.acrossZ?next:side,area.acrossZ?side:next,y,d,out float h,out bool covered))y=h;
+                    else if(covered){
+                        // A rise above the observed step height blocks the
+                        // normal component only. Preserve travel along the ledge.
+                        if(ground.TryGround(area.acrossZ?s:side,area.acrossZ?side:s,y,Mathf.Abs(side-x),out h,out _)){
+                            next=s;y=h;
+                        }else if(ground.TryGround(area.acrossZ?next:x,area.acrossZ?x:next,y,Mathf.Abs(next-s),out h,out _)){
+                            side=x;y=h;
+                        }else break;
+                    }
+                }
+                s=next;x=side;
+            }
+            return area.acrossZ?new Vector3(s,y,x):new Vector3(x,y,s);
+        }
+        public void Advance(float seconds){
+            if(profile==null||seconds<0||float.IsNaN(seconds)||float.IsInfinity(seconds))return;
+            idleTime+=seconds;
+            Vector2 move=Vector2.zero,turn=Vector2.zero;float cap=0,gain=1;
+            foreach(var input in profile.keys??Array.Empty<Move>())if(Held(input.key)){
+                var v=new Vector2(input.x,input.z);
+                move+=v;cap=Mathf.Max(cap,v.magnitude);turn+=new Vector2(input.yaw,input.pitch);
+            }
+            if(move!=Vector2.zero||turn!=Vector2.zero)Interrupt();
+            if(destination!=null){
+                transitionTime+=seconds;
+                float t=Mathf.SmoothStep(0,1,transitionTime/destination.duration);
+                position=Vector3.Lerp(previousPosition,destination.Position,t);
+                angles=previousAngles+Delta(previousAngles,destination.Angles)*t;
+                if(transitionTime>=destination.duration)destination=null;
+                Apply();return;
+            }
+            if(Touring){
+                var path=profile.route.frames;routeTime+=seconds;
+                float at=Mathf.Min(path.Length-1,routeTime/profile.step);
+                int i=Math.Min(path.Length-2,(int)at);
+                float decay=Mathf.Exp(-seconds/Mathf.Max(.15f,profile.response));
+                routeOffset*=decay;routeAngleOffset*=decay;
+                position=Vector3.Lerp(path[i].Position,path[i+1].Position,at-i)+routeOffset;
+                angles=path[i].Angles+Delta(path[i].Angles,path[i+1].Angles)*(at-i)+routeAngleOffset;
+                if(at>=path.Length-1)routeTime=-1;
+                Apply();return;
+            }
+            if(profile.normalize)move=Vector2.ClampMagnitude(move,cap);
+            foreach(var m in profile.modifiers??Array.Empty<Modifier>())if(Held(m.key)){gain=m.gain;break;}
+            angles+=turn*seconds;
+            Vector3 desired=Quaternion.AngleAxis(angles.x*Mathf.Rad2Deg,Vector3.up)*new Vector3(move.x,0,move.y)*gain;
+            // Integrate the exponential velocity analytically across uneven frames.
+            float tau=profile.response;
+            float amount=tau>0?1-Mathf.Exp(-seconds/tau):1;
+            var delta=desired*seconds+(velocity-desired)*(Mathf.Max(0,tau)*amount);
+            position=ConstrainPosition(position,position+delta);
+            velocity=Vector3.LerpUnclamped(velocity,desired,amount);
+            if(velocity.sqrMagnitude<1e-10f)velocity=Vector3.zero;
+            Apply();
+        }
+    }
+}

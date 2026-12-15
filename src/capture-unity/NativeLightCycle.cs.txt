@@ -147,6 +147,7 @@ namespace __NAMESPACE__
                 if(!light||light.type!=LightType.Spot||sh?.projection?.Length!=16||light.shadows==LightShadows.None||count>=2)continue;
                 var depth=light.GetComponent<NativeShadowMap>()??light.gameObject.AddComponent<NativeShadowMap>();
                 depth.depthShader=shader;depth.source=light;depth.forLocalLight=true;
+                depth.cacheDirectional=true;
                 depth.casters=casters.ToArray();depth.instances=instances.ToArray();
                 depth.width=Mathf.Clamp(sh.width,32,2048);depth.height=Mathf.Clamp(sh.height,32,2048);
                 for(int j=0;j<16;j++)depth.projection[j]=sh.projection[j];

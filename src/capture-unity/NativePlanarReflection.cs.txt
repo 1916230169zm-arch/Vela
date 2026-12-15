@@ -9,21 +9,89 @@ namespace __NAMESPACE__
         [Range(.1f,1)] public float resolution=.5f;
         [Tooltip("固定尺寸的反射贴图。设置为零后按相机比例缩放。")]
         public Vector2Int sourceSize;
-        [Tooltip("固定尺寸反射在视点静止时的最短刷新间隔。零为每帧刷新。")]
+        [Tooltip("相机、物体与灯光都静止时的最长复用时间。零为每帧刷新。")]
         [Range(0,.25f)] public float stationaryInterval;
+        public int RefreshCount {get;private set;}
+        MirrorInputs inputs;
         Matrix4x4 lastSurface;
         Vector4 lastPlane;
         public bool requiresSceneDepth;
+        [HideInInspector] public bool bindWaterSky;
         public bool glossOnly;
         float nextGlossUpdate;
         Matrix4x4 lastView;
         public Transform anchor;
-        public bool rawProjection,flipVertical,localProjection;
+        public bool rawProjection,flipVertical,localProjection,useMipMaps;
         public Transform reflectionRoot;
         public NativePlanarReflection sharedWith;
-        internal void InvalidateMirror()
+        public void InvalidateMirror()
         {
             lastFrame=-1;nextGlossUpdate=0;
+            if(sharedWith&&sharedWith!=this){sharedWith.lastFrame=-1;sharedWith.nextGlossUpdate=0;}
+        }
+        // Only throttled stationary views need this check. Retain references
+        // across frames; never clear Transform.hasChanged or instantiate a
+        // shared material. The interval still bounds unobserved shader edits.
+        sealed class MirrorInputs
+        {
+            readonly Transform root;
+            readonly Renderer[] renderers;
+            readonly NativeInstanceClock[] clocks;
+            readonly CaptureInstances[] batches;
+            readonly Light[] lights;
+            readonly Matrix4x4[] matrices;
+            readonly uint[] revisions;
+            readonly float[] times;
+            readonly Color[] colors;
+            readonly Vector4[] parameters;
+            Color ambient,ground,equator,fog;
+            bool initialized;
+            public MirrorInputs(Transform root){
+                this.root=root;
+                renderers=root.GetComponentsInChildren<Renderer>(true);
+                clocks=root.GetComponentsInChildren<NativeInstanceClock>(true);
+                batches=root.GetComponentsInChildren<CaptureInstances>(true);
+                lights=root.GetComponentsInChildren<Light>(true);
+                matrices=new Matrix4x4[renderers.Length+lights.Length];
+                revisions=new uint[batches.Length];times=new float[clocks.Length];
+                colors=new Color[lights.Length];parameters=new Vector4[lights.Length];
+            }
+            public bool Matches(Transform target)=>root==target;
+            public bool Changed(Renderer self){
+                bool dirty=!initialized;
+                initialized=true;
+                for(int i=0;i<renderers.Length;i++){
+                    var r=renderers[i];
+                    bool active=r&&r!=self&&r.enabled&&!r.forceRenderingOff&&r.gameObject.activeInHierarchy;
+                    var matrix=active?r.localToWorldMatrix:Matrix4x4.zero;
+                    if(!matrices[i].Equals(matrix)){dirty=true;matrices[i]=matrix;}
+                    if(active&&(r is SkinnedMeshRenderer||r is ParticleSystemRenderer))dirty=true;
+                }
+                for(int i=0;i<clocks.Length;i++){
+                    var c=clocks[i];
+                    float t=c&&c.transform!=self.transform?c.Elapsed:0;
+                    if(t!=times[i]){dirty=true;times[i]=t;}
+                }
+                for(int i=0;i<batches.Length;i++){
+                    var b=batches[i];
+                    uint v=b&&b.isActiveAndEnabled?b.ReadTransformRevision():0;
+                    if(v!=revisions[i]){dirty=true;revisions[i]=v;}
+                }
+                for(int i=0;i<lights.Length;i++){
+                    var l=lights[i];int j=i+renderers.Length;
+                    bool active=l&&l.isActiveAndEnabled;
+                    var m=active?l.transform.localToWorldMatrix:Matrix4x4.zero;
+                    var c=active?l.color:Color.clear;
+                    var v=active?new Vector4(l.intensity,l.range,l.spotAngle,l.shadows==LightShadows.None?0:l.shadowStrength):Vector4.zero;
+                    if(matrices[j].Equals(m)&&colors[i].Equals(c)&&parameters[i].Equals(v))continue;
+                    matrices[j]=m;colors[i]=c;parameters[i]=v;dirty=true;
+                }
+                var a=RenderSettings.ambientSkyColor;var g=RenderSettings.ambientGroundColor;
+                var e=RenderSettings.ambientEquatorColor;var f=RenderSettings.fogColor;
+                if(!ambient.Equals(a)||!ground.Equals(g)||!equator.Equals(e)||!fog.Equals(f))dirty=true;
+                ambient=a;ground=g;equator=e;fog=f;
+                return dirty;
+            }
         }
         Renderer[] excluded;
         readonly System.Collections.Generic.List<Renderer> hiddenDuringPass=new System.Collections.Generic.List<Renderer>();
@@ -55,9 +123,14 @@ namespace __NAMESPACE__
         public static void Attach(Renderer surface)
         {
             foreach(var material in surface.sharedMaterials){
-                if(!material || (!material.HasProperty("_Transmission") && !material.IsKeywordEnabled("THREE_LIVE_PLANAR") &&
+                if(!material || (!material.HasProperty("_Transmission") && !material.HasProperty("_WaterTint") && !material.IsKeywordEnabled("THREE_LIVE_PLANAR") &&
                     !(material.HasProperty("_SourceTime")&&material.HasProperty("_PlanarPlane"))))continue;
                 var component=surface.gameObject.AddComponent<NativePlanarReflection>();
+                component.bindWaterSky=material.HasProperty("_WaterSky");
+                // Only the reflected scene is reused while the view, captured
+                // transforms and lighting stay still. Water motion and the
+                // Fresnel/refraction pass continue to run on every frame.
+                if(component.bindWaterSky)component.stationaryInterval=1f/30f;
                 component.localPlane=material.GetVector("_PlanarPlane");
                 component.resolution=material.GetFloat("_PlanarScale");
                 if(material.HasProperty("_SourceMirrorSize")){
@@ -65,7 +138,7 @@ namespace __NAMESPACE__
                     component.sourceSize=new Vector2Int(Mathf.RoundToInt(size.x),Mathf.RoundToInt(size.y));
                     component.stationaryInterval=1f/30f;
                 }
-                component.requiresSceneDepth=material.HasProperty("_Transmission")||material.HasProperty("_SourceTime");break;
+                component.requiresSceneDepth=material.HasProperty("_Transmission")||material.HasProperty("_SourceTime")||material.HasProperty("_WaterTint");break;
             }
         }
         void OnEnable(){Camera.onPreCull+=RequestSceneDepth;}
@@ -94,11 +167,15 @@ namespace __NAMESPACE__
             bool fixedSize=sourceSize.x>0&&sourceSize.y>0;
             int w=Mathf.Clamp(fixedSize?sourceSize.x:Mathf.RoundToInt(eye.pixelWidth*resolution),16,2048);
             int h=Mathf.Clamp(fixedSize?sourceSize.y:Mathf.RoundToInt(eye.pixelHeight*resolution),16,2048);
-            if(image&&image.IsCreated()&&image.width==w&&image.height==h&&lastEye==eye&&
+            bool stationary=image&&image.IsCreated()&&image.width==w&&image.height==h&&image.useMipMap==useMipMaps&&lastEye==eye&&
                 eye.worldToCameraMatrix==lastView&&eye.projectionMatrix==lastProjection&&
-                transform.localToWorldMatrix==lastSurface&&localPlane==lastPlane&&
-                (lastFrame==Time.frameCount||(glossOnly||Application.isPlaying&&stationaryInterval>0)&&
-                 Time.realtimeSinceStartup<nextGlossUpdate))return;
+                transform.localToWorldMatrix==lastSurface&&localPlane==lastPlane;
+            if(stationary&&lastFrame==Time.frameCount)return;
+            if(stationary&&(glossOnly||Application.isPlaying&&stationaryInterval>0)){
+                var root=reflectionRoot?reflectionRoot:transform.root;
+                if(inputs==null||!inputs.Matches(root))inputs=new MirrorInputs(root);
+                if(!inputs.Changed(surface)&&Time.realtimeSinceStartup<nextGlossUpdate)return;
+            }
             Vector3 localNormal=new Vector3(localPlane.x,localPlane.y,localPlane.z).normalized;
             var normal=transform.worldToLocalMatrix.transpose.MultiplyVector(localNormal).normalized;
             var point=transform.TransformPoint(-localPlane.w*localNormal);
@@ -113,10 +190,13 @@ namespace __NAMESPACE__
                 var holder=new GameObject("Planar reflection camera",typeof(Camera));
                 holder.hideFlags=HideFlags.HideAndDontSave;reflection=holder.GetComponent<Camera>();reflection.enabled=false;
             }
-            if(image && (image.width!=w || image.height!=h)){reflection.targetTexture=null;Release(image);image=null;}
+            if(image && (image.width!=w || image.height!=h || image.useMipMap!=useMipMaps)){reflection.targetTexture=null;Release(image);image=null;}
             if(!image){
                 var format=eye.allowHDR&&SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.ARGBHalf)?RenderTextureFormat.ARGBHalf:RenderTextureFormat.Default;
                 image=new RenderTexture(w,h,24,format){name="Planar reflection",hideFlags=HideFlags.HideAndDontSave};
+                image.useMipMap=useMipMaps;
+                image.autoGenerateMips=useMipMaps;
+                image.filterMode=useMipMaps?FilterMode.Trilinear:FilterMode.Bilinear;
                 image.Create();
             }
             reflection.CopyFrom(eye);reflection.enabled=false;reflection.useOcclusionCulling=false;reflection.targetTexture=image;
@@ -145,6 +225,7 @@ namespace __NAMESPACE__
                     foreach(var r in excluded)if(r&&!r.forceRenderingOff){hiddenDuringPass.Add(r);r.forceRenderingOff=true;}
                 }
                 reflection.Render();
+                RefreshCount++;
                 lastView=eye.worldToCameraMatrix;lastProjection=eye.projectionMatrix;
                 lastFrame=Time.frameCount;lastEye=eye;
                 lastSurface=transform.localToWorldMatrix;lastPlane=localPlane;
@@ -162,6 +243,15 @@ namespace __NAMESPACE__
             if(glossOnly)properties.SetFloat("_LiveGloss",1);
             var vp=owner.reflection.projectionMatrix*owner.reflection.worldToCameraMatrix;
             properties.SetTexture("_PlanarReflectionTex",owner.image);
+            if(bindWaterSky){
+                // A planar reflection covers only a portion of the hemisphere.
+                // Reuse the current sky for rough facets and out-of-frame rays.
+                var sky=RenderSettings.skybox;
+                Texture panorama=sky && sky.HasProperty("_Panorama") && sky.HasProperty("_RadianceScale")
+                    ?sky.GetTexture("_Panorama"):null;
+                properties.SetTexture("_WaterSky",panorama?panorama:Texture2D.blackTexture);
+                properties.SetFloat("_WaterSkyGain",panorama?Mathf.Max(0,sky.GetFloat("_RadianceScale")):0);
+            }
             properties.SetMatrix("_PlanarVP",vp);
             var bias=rawProjection?Matrix4x4.identity:Matrix4x4.TRS(Vector3.one*.5f,Quaternion.identity,Vector3.one*.5f);
             var flip=Matrix4x4.Scale(new Vector3(1,1,-1));
@@ -185,10 +275,11 @@ namespace __NAMESPACE__
         }
         void OnDisable()
         {
-            excluded=null;
+            excluded=null;inputs=null;InvalidateMirror();
             Camera.onPreCull-=RequestSceneDepth;
             if(surface && properties!=null){
                 surface.GetPropertyBlock(properties);properties.SetFloat("_PlanarReady",0);
+                if(bindWaterSky){properties.SetFloat("_WaterSkyGain",0);properties.SetTexture("_WaterSky",Texture2D.blackTexture);}
                 properties.SetTexture("_PlanarReflectionTex",Texture2D.blackTexture);
                 surface.SetPropertyBlock(properties);
             }

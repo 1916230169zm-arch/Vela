@@ -1,6 +1,10 @@
 Shader "Three to Unity/__IMPORT_ID__/Light Depth" {
  Properties {
     _MainTex ("Albedo",2D)="white"{}
+    _BaseU ("Albedo U",Vector)=(1,0,0,0)
+    _BaseV ("Albedo V",Vector)=(0,1,0,0)
+    _WrapS ("Albedo wrap S",Float)=1000
+    _WrapT ("Albedo wrap T",Float)=1000
     _Cutoff ("Alpha test",Float)=0
     _Flip ("Flip V",Float)=0
     _Opacity ("Opacity",Float)=1
@@ -24,9 +28,10 @@ Shader "Three to Unity/__IMPORT_ID__/Light Depth" {
      float4x4 _ShadowGpuVP, _ShadowClip;
      sampler2D _MainTex,_OpacityTex;
      float4 _OpacityU,_OpacityV,_OpacityOptions,_OpacityTex_TexelSize;
-     float4 _MainTex_ST;
+     float4 _MainTex_ST,_MainTex_TexelSize,_BaseU,_BaseV;
+     float _WrapS,_WrapT;
      float _Flip,_Cutoff,_Opacity,_PackedDepth,_UseColor;
-     struct V { float4 position:POSITION; float2 uv:TEXCOORD0; float4 color:COLOR; UNITY_VERTEX_INPUT_INSTANCE_ID };
+     struct V { float4 position:POSITION; float2 uv:TEXCOORD0; float2 uv1:TEXCOORD1; float4 color:COLOR; UNITY_VERTEX_INPUT_INSTANCE_ID };
      struct F { float4 position:SV_POSITION; float2 zw:TEXCOORD0; float2 uv:TEXCOORD1;float3 mask:TEXCOORD2; };
      float wrapMask(float u,float mode,float h){
         if(mode==1002)u=1-abs(frac(u*.5)*2-1);
@@ -38,16 +43,19 @@ Shader "Three to Unity/__IMPORT_ID__/Light Depth" {
         float4 world = mul(unity_ObjectToWorld,v.position);
         f.position = mul(_ShadowGpuVP,world);
         f.zw = mul(_ShadowClip,world).zw;
-        f.uv = TRANSFORM_TEX(v.uv,_MainTex);
+        float3 p=float3(_BaseU.w>1.5?v.uv1:v.uv,1);
+        f.uv=float2(dot(_BaseU.xyz,p),dot(_BaseV.xyz,p))*_MainTex_ST.xy+_MainTex_ST.zw;
         f.uv.y = lerp(f.uv.y,1-f.uv.y,_Flip);
-        float3 p=float3(v.uv,1);
+        p=float3(_OpacityU.w>1.5?v.uv1:v.uv,1);
         f.mask=float3(dot(_OpacityU.xyz,p),dot(_OpacityV.xyz,p),_Opacity*lerp(1,v.color.a,_UseColor));
         if(_OpacityOptions.z>.5)f.mask.y=1-f.mask.y;
         return f;
      }
      float4 shadowDepth(F f):SV_Target {
         if(_Cutoff>0){
-            float alpha=tex2D(_MainTex,f.uv).a*f.mask.z;
+            float2 uv=float2(wrapMask(f.uv.x,_WrapS,.5*_MainTex_TexelSize.x),
+                             wrapMask(f.uv.y,_WrapT,.5*_MainTex_TexelSize.y));
+            float alpha=tex2D(_MainTex,uv).a*f.mask.z;
             if(_OpacityOptions.w>.5){
                 float2 a=float2(wrapMask(f.mask.x,_OpacityOptions.x,.5*_OpacityTex_TexelSize.x),
                                 wrapMask(f.mask.y,_OpacityOptions.y,.5*_OpacityTex_TexelSize.y));

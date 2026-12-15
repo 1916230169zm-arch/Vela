@@ -1,0 +1,33 @@
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace __NAMESPACE__
+{
+    // Match the source's unprojected rays on screen, in RenderTextures and
+    // in Scene view. A per-renderer block keeps other imported scenes isolated.
+    [ExecuteAlways, DisallowMultipleComponent, RequireComponent(typeof(MeshRenderer))]
+    public sealed class NativeCameraRays : MonoBehaviour
+    {
+        static readonly int InverseVP=Shader.PropertyToID("_TuSourceInverseVP");
+        static readonly Matrix4x4 Flip=Matrix4x4.Scale(new Vector3(1,1,-1));
+        MeshRenderer surface;
+        MaterialPropertyBlock block;
+        void OnEnable(){
+            surface=GetComponent<MeshRenderer>();
+            block=new MaterialPropertyBlock();
+            Camera.onPreCull+=Bind;
+            RenderPipelineManager.beginCameraRendering+=BindPipeline;
+        }
+        void OnDisable(){
+            Camera.onPreCull-=Bind;
+            RenderPipelineManager.beginCameraRendering-=BindPipeline;
+        }
+        void BindPipeline(ScriptableRenderContext context,Camera eye){Bind(eye);}
+        void Bind(Camera eye){
+            if(!eye||!surface||!surface.enabled||(eye.cullingMask&(1<<gameObject.layer))==0)return;
+            surface.GetPropertyBlock(block);
+            block.SetMatrix(InverseVP,Flip*eye.cameraToWorldMatrix*eye.projectionMatrix.inverse);
+            surface.SetPropertyBlock(block);
+        }
+    }
+}

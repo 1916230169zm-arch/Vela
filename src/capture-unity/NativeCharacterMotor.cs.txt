@@ -1,0 +1,157 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace __NAMESPACE__
+{
+    // Motion is measured in local Unity coordinates. Both transforms must
+    // share an unscaled frame, as verified during capture.
+    [DisallowMultipleComponent]
+    public sealed class NativeCharacterMotor : MonoBehaviour
+    {
+        [Serializable] public class Binding {
+            public string code;
+            public KeyCode key;
+            public int x,z;
+            public bool jump;
+        }
+        [Serializable] public sealed class Profile {
+            public string node,cameraNode;
+            public NativeResponsiveCharacter.Profile responsive;
+            [Min(.001f)] public float step;
+            public Binding[] keys;
+            [Min(0)] public float speed,acceleration,braking;
+            [Range(0,1)] public float driveBlend,stopBlend;
+            public bool perAxis,normalize,clearEdge;
+            public float minX,maxX,minZ,maxZ;
+            public bool turn,faceVelocity;
+            public float heading,ground;
+            [Min(0)] public float gravity,lift;
+            [Range(0,1)] public float follow;
+            public bool followY,lookAt,focusY;
+            public float offsetX,offsetY,offsetZ,focusHeight;
+        }
+        public Profile profile;
+        public Camera followCamera;
+        NativeInteractionUI ui;
+        readonly HashSet<KeyCode> injected=new HashSet<KeyCode>();
+        struct State {
+            public Vector3 position,eye;
+            public Vector2 velocity;
+            public Quaternion rotation,view;
+            public float vertical;
+        }
+        State initial,current;
+        double remaining;
+        bool jump,poll;
+
+        public static void Install(Profile p,Dictionary<string,Transform> nodes,Camera mainCamera){
+            if(p?.responsive?.keys?.Length>0){NativeResponsiveCharacter.Install(p.responsive,nodes,mainCamera);return;}
+            if(p==null||p.keys==null||p.keys.Length<4||!(p.step>=.001f&&p.step<=.1f&&p.speed>0&&
+                p.maxX>p.minX&&p.maxZ>p.minZ)||!nodes.TryGetValue(p.node,out var body)||
+                !nodes.TryGetValue(p.cameraNode,out var eye)||!mainCamera||eye!=mainCamera.transform||
+                body==eye)throw new System.IO.InvalidDataException("角色运动的节点或参数无效。");
+            foreach(var k in p.keys){
+                k.key=NativeSceneInput.SourceKey(k.code);
+                if(k.key==KeyCode.None)throw new System.IO.InvalidDataException("角色操作键映射失败。");
+            }
+            var motor=body.gameObject.AddComponent<NativeCharacterMotor>();
+            motor.followCamera=mainCamera;
+            motor.profile=p;
+        }
+
+        void Start(){
+            foreach(var root in gameObject.scene.GetRootGameObjects()){
+                ui=root.GetComponentInChildren<NativeInteractionUI>(true);
+                if(ui)break;
+            }
+            initial=current=new State {
+                position=transform.localPosition,rotation=transform.localRotation,
+                eye=followCamera?followCamera.transform.localPosition:Vector3.zero,
+                view=followCamera?followCamera.transform.localRotation:Quaternion.identity
+            };
+        }
+        void Clear(){
+            injected.Clear();jump=false;remaining=0;
+        }
+        void OnDisable(){Clear();}
+        void OnApplicationFocus(bool focused){if(!focused)Clear();}
+        public void ResetPose(){
+            Clear();current=initial;Apply(current,current,0);
+        }
+        public void SetKey(KeyCode key,bool down){
+            if(!down){injected.Remove(key);return;}
+            if(key==KeyCode.None||!injected.Add(key))return;
+            foreach(var binding in profile.keys)if(binding.key==key&&binding.jump)jump=true;
+        }
+        void LateUpdate(){
+            if(profile==null)return;
+            poll=!ui||!ui.EditingText;
+            Advance(Time.deltaTime);
+            poll=false;
+        }
+        public void Advance(float seconds){
+            if(profile==null||seconds<=0||float.IsNaN(seconds)||float.IsInfinity(seconds))return;
+            var axis=Vector2.zero;
+            foreach(var k in profile.keys){
+                if(k.jump){
+                    if(poll&&NativeSceneInput.Down(k.key))jump=true;
+                }else if(injected.Contains(k.key)||poll&&NativeSceneInput.Held(k.key))
+                    axis+=new Vector2(k.x,k.z);
+            }
+            axis.x=Math.Sign(axis.x);axis.y=Math.Sign(axis.y);
+            float step=Mathf.Clamp(profile.step,.001f,.1f);
+            remaining+=seconds;
+            while(remaining+1e-7>=step){
+                Simulate(ref current,axis,jump,step);
+                remaining=Math.Max(0,remaining-step);
+                jump=false;
+            }
+            // Fractional frames interpolate towards a temporary next state.
+            // Simulation state and pending taps only advance on whole ticks.
+            State next=current;
+            if(remaining>1e-7)Simulate(ref next,axis,jump,step);
+            Apply(current,next,(float)(remaining/step));
+        }
+        void Apply(State a,State b,float alpha){
+            transform.localPosition=Vector3.Lerp(a.position,b.position,alpha);
+            if(profile.turn)transform.localRotation=Quaternion.Slerp(a.rotation,b.rotation,alpha);
+            if(profile.follow>0&&followCamera){
+                followCamera.transform.localPosition=Vector3.Lerp(a.eye,b.eye,alpha);
+                if(profile.lookAt)followCamera.transform.localRotation=Quaternion.Slerp(a.view,b.view,alpha);
+            }
+        }
+        void Simulate(ref State s,Vector2 axis,bool pulse,float step){
+            var p=profile;
+            bool moving=axis.sqrMagnitude>0;
+            Vector2 target=p.speed*(p.normalize?axis.normalized:axis);
+            float d=(moving?p.acceleration:p.braking)*step;
+            float k=moving?p.driveBlend:p.stopBlend;
+            if(k>0)s.velocity=Vector2.Lerp(s.velocity,target,k);
+            else if(p.perAxis){
+                s.velocity.x=Mathf.MoveTowards(s.velocity.x,target.x,d);
+                s.velocity.y=Mathf.MoveTowards(s.velocity.y,target.y,d);
+            }else s.velocity=Vector2.MoveTowards(s.velocity,target,d);
+            var facing=p.faceVelocity?s.velocity:axis;
+            if(p.turn&&facing.sqrMagnitude>1e-10f)
+                s.rotation=Quaternion.AngleAxis((Mathf.Atan2(facing.x,facing.y)+p.heading)*Mathf.Rad2Deg,Vector3.up);
+            float x=s.position.x+s.velocity.x*step,z=s.position.z+s.velocity.y*step;
+            s.position.x=Mathf.Clamp(x,p.minX,p.maxX);
+            s.position.z=Mathf.Clamp(z,p.minZ,p.maxZ);
+            if(p.clearEdge&&s.position.x!=x)s.velocity.x=0;
+            if(p.clearEdge&&s.position.z!=z)s.velocity.y=0;
+            if(pulse&&s.position.y<=p.ground+.000001f)s.vertical=p.lift;
+            s.vertical-=p.gravity*step;s.position.y+=s.vertical*step;
+            if(s.position.y<=p.ground){s.position.y=p.ground;s.vertical=0;}
+            if(p.follow>0){
+                var goal=new Vector3(s.position.x+p.offsetX,(p.followY?s.position.y:p.ground)+p.offsetY,s.position.z+p.offsetZ);
+                s.eye=Vector3.Lerp(s.eye,goal,p.follow);
+                if(p.lookAt){
+                    var aim=s.position;
+                    aim.y=(p.focusY?aim.y:p.ground)+p.focusHeight;
+                    if((aim-s.eye).sqrMagnitude>1e-8f)s.view=Quaternion.LookRotation(aim-s.eye,Vector3.up);
+                }
+            }
+        }
+    }
+}

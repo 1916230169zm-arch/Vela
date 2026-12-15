@@ -17,9 +17,10 @@ namespace __NAMESPACE__
         [Serializable] public class Widget {public string target,text;public bool setText,setVisible,visible,setOpacity,setValue;public float value,opacity;}
         [Serializable] public class Lighting {
             public string node,type; public float[] color,ground,direction,position; public float intensity,decay;
+            public bool setPosition,setDirection,setIntensity,setColor;
             public Light target;
         }
-        [Serializable] public class Pose {public string node;public float[] p,q;public Transform target;}
+        [Serializable] public class Pose {public string node;public float[] p,q;public bool setPosition,setRotation;public Transform target;}
         [Serializable] public class NodeVisibility { public string node; public bool visible; public Transform target; }
         [Serializable] public class Parameter { public string node,property; public float[] value; public Renderer surface; public CaptureInstances batch; }
         [Serializable] public class Wire {public string node; public bool enabled;public NativeMeshView target;}
@@ -52,6 +53,24 @@ namespace __NAMESPACE__
         public State[] states;
         readonly Dictionary<string,int> presses=new Dictionary<string,int>();
         Material skyCopy,originalSky;
+        readonly List<NativeObservedMotion> motionPlayers=new List<NativeObservedMotion>();
+        NativeMotionPlayback motion;
+
+        void BindMotion(){
+            // All generated players share the imported scene. Resolve once on
+            // enable, not for every emitter, pose and slider event.
+            motionPlayers.Clear();motion=null;
+            foreach(var owner in gameObject.scene.GetRootGameObjects()){
+                motionPlayers.AddRange(owner.GetComponentsInChildren<NativeObservedMotion>(true));
+                if(!motion)motion=owner.GetComponentInChildren<NativeMotionPlayback>();
+            }
+        }
+        void Own(Transform target,ObservedProperty property,bool restore=false){
+            foreach(var player in motionPlayers)if(player){
+                if(restore)player.ReleaseControl(target,property);
+                else player.TakeControl(target,property);
+            }
+        }
 
 #if UNITY_EDITOR
         public static void Install(string source,Dictionary<string,Transform> nodes,NativeInteractionUI ui,Camera cam){
@@ -114,6 +133,7 @@ namespace __NAMESPACE__
         }
 #endif
         void OnEnable(){
+            if(Application.isPlaying)BindMotion();
             presses.Clear();NativeInteractionUI.ControlInvoked+=Click;NativeInteractionUI.SelectionInvoked+=Select;
         }
         void Start(){
@@ -264,17 +284,11 @@ namespace __NAMESPACE__
                 return;
             }
             if(daylight&&s.lights?.Length>0)daylight.SwitchLighting(s.control,s.restoreLighting);
-            List<NativeObservedMotion> motionPlayers=null;
             foreach(var rate in s.speeds??Array.Empty<Speed>()){
                 if(rate.instances)rate.instances.playbackSpeed=rate.factor;
                 if(rate.clock)rate.clock.speed=rate.factor;
                 if(rate.kind=="transform"&&rate.target){
-                    if(motionPlayers==null){
-                        motionPlayers=new List<NativeObservedMotion>();
-                        foreach(var rootObject in gameObject.scene.GetRootGameObjects())
-                            motionPlayers.AddRange(rootObject.GetComponentsInChildren<NativeObservedMotion>(true));
-                    }
-                    foreach(var motionTrack in motionPlayers)motionTrack.SetRate(rate.target,rate.factor);
+                    foreach(var motionTrack in motionPlayers)if(motionTrack)motionTrack.SetRate(rate.target,rate.factor);
                 }
             }
             if(s.setPreview&&previews)previews.Show(s.preview);
@@ -312,7 +326,10 @@ namespace __NAMESPACE__
                 if(c.setText&&el is TextElement text){if(text.childCount>0)text.Clear();text.text=c.text;}
             }
             if(s.random?.outputs!=null)ApplyRandom(s.random,root);
-            foreach(var v in s.visibility??Array.Empty<NodeVisibility>())if(v.target)v.target.gameObject.SetActive(v.visible);
+            foreach(var v in s.visibility??Array.Empty<NodeVisibility>())if(v.target){
+                Own(v.target,ObservedProperty.Visibility);
+                v.target.gameObject.SetActive(v.visible);
+            }
             if(!String.IsNullOrEmpty(s.download)&&sourceCamera)SaveFrame(s);
             Color sky=Color.black,ground=Color.black;bool ambient=false;
             foreach(var l in s.lights??Array.Empty<Lighting>()){
@@ -320,18 +337,26 @@ namespace __NAMESPACE__
                     ambient=true;sky+=Linear(l.color)*l.intensity/Mathf.PI;
                     ground+=Linear(l.type=="AmbientLight"?l.color:l.ground)*l.intensity/Mathf.PI;
                 }else if(l.target){
-                    if(l.position!=null&&l.position.Length==3){
-                        foreach(var rootObject in gameObject.scene.GetRootGameObjects())
-                            foreach(var recorded in rootObject.GetComponentsInChildren<NativeObservedMotion>(true)){
-                                if(s.restoreLighting)recorded.ReleaseControl(l.target.transform);
-                                else recorded.TakeControl(l.target.transform);
-                            }
+                    // Old manifests stored complete light snapshots without flags.
+                    bool all=!l.setPosition&&!l.setDirection&&!l.setIntensity&&!l.setColor;
+                    if((all||l.setPosition)&&l.position!=null&&l.position.Length==3){
+                        Own(l.target.transform,ObservedProperty.Position,s.restoreLighting);
                         l.target.transform.localPosition=new Vector3(l.position[0],l.position[1],-l.position[2]);
                     }
-                    l.target.intensity=LightIntensity(l.target,l.intensity,l.decay);l.target.color=Linear(l.color).gamma;
-                    if(l.direction!=null&&l.direction.Length==3&&l.target.type!=LightType.Point){
+                    if(all||l.setIntensity){
+                        Own(l.target.transform,ObservedProperty.Power,s.restoreLighting);
+                        l.target.intensity=LightIntensity(l.target,l.intensity,l.decay);
+                    }
+                    if(all||l.setColor){
+                        Own(l.target.transform,ObservedProperty.Radiance,s.restoreLighting);
+                        l.target.color=Linear(l.color).gamma;
+                    }
+                    if((all||l.setDirection)&&l.direction!=null&&l.direction.Length==3&&l.target.type!=LightType.Point){
                         var v=new Vector3(l.direction[0],l.direction[1],l.direction[2]);
-                        if(v.sqrMagnitude>.0001f)l.target.transform.rotation=Quaternion.LookRotation(v,Mathf.Abs(v.y)>.99f?Vector3.forward:Vector3.up);
+                        if(v.sqrMagnitude>.0001f){
+                            Own(l.target.transform,ObservedProperty.Aim,s.restoreLighting);
+                            l.target.transform.rotation=Quaternion.LookRotation(v,Mathf.Abs(v.y)>.99f?Vector3.forward:Vector3.up);
+                        }
                     }
                 }
             }
@@ -358,27 +383,26 @@ namespace __NAMESPACE__
                 }
             }
             if(s.pause==0&&(s.jumps==null||s.jumps.Length==0))return;
-            NativeMotionPlayback motion=null;
-            foreach(var rootObject in gameObject.scene.GetRootGameObjects())
-                foreach(var recorded in rootObject.GetComponentsInChildren<NativeObservedMotion>(true)){
-                    if(s.pause!=0)recorded.paused=s.pause>0;
-                    foreach(var p in s.jumps??Array.Empty<Pose>())if(p.target)recorded.TakeControl(p.target);
-                }
-            foreach(var obj in gameObject.scene.GetRootGameObjects()){motion=obj.GetComponentInChildren<NativeMotionPlayback>();if(motion)break;}
+            if(s.pause!=0)foreach(var player in motionPlayers)if(player)player.paused=s.pause>0;
             if(motion&&s.pause!=0)motion.SetPaused(s.pause>0);
             if(s.pause!=0)foreach(var clock in s.clocks??Array.Empty<NativeInstanceClock>()){
                 if(!clock)continue;
                 clock.paused=s.pause>0;
                 if(!string.IsNullOrEmpty(s.resetControl))clock.Apply(clock.startTime);
             }
+            if(s.jumps==null||s.jumps.Length==0)return;
             var targets=new List<Transform>();
             var positions=new List<Vector3>();
             var rotations=new List<Quaternion>();
             foreach(var pose in s.jumps??Array.Empty<Pose>()){
                 if(!pose.target||pose.p==null||pose.p.Length!=3||pose.q==null||pose.q.Length!=4)continue;
+                // A legacy pose (neither flag set) is a complete snapshot.
+                bool position=pose.setPosition||!pose.setRotation,rotation=pose.setRotation||!pose.setPosition;
+                if(position)Own(pose.target,ObservedProperty.Position);
+                if(rotation)Own(pose.target,ObservedProperty.Quaternion);
                 targets.Add(pose.target);
-                positions.Add(new Vector3(pose.p[0],pose.p[1],pose.p[2]));
-                rotations.Add(new Quaternion(pose.q[0],pose.q[1],pose.q[2],pose.q[3]));
+                positions.Add(position?new Vector3(pose.p[0],pose.p[1],pose.p[2]):pose.target.localPosition);
+                rotations.Add(rotation?new Quaternion(pose.q[0],pose.q[1],pose.q[2],pose.q[3]):pose.target.localRotation);
             }
             if(targets.Count==0)return;
             if(motion&&motion.ApplyDestination(targets.ToArray(),positions.ToArray(),rotations.ToArray()))return;

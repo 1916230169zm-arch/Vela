@@ -6,6 +6,7 @@ Shader "Three to Unity/__IMPORT_ID__/Baked instances" {
   _Cutoff("Alpha cutoff",Range(0,1))=0
   _Emission("Linear emission",Vector)=(0,0,0,1)
   _ShadowFraction("Direct fraction",Range(0,1))=0
+  [Toggle]_VertexShadowResponse("Measured vertex lighting",Float)=0
   _CapturedSun("Captured radiance",Vector)=(0,0,0,0)
   _Atmosphere("Atmosphere",3D)=""{}
   [HideInInspector]_AtmosphereGrid("Grid",Vector)=(0,0,0,0)
@@ -22,7 +23,7 @@ Shader "Three to Unity/__IMPORT_ID__/Baked instances" {
   UNITY_INSTANCING_BUFFER_START(Props)
     UNITY_DEFINE_INSTANCED_PROP(float4,_InstanceColor)
   UNITY_INSTANCING_BUFFER_END(Props)
-  struct Vertex {float4 vertex:POSITION;float3 normal:NORMAL;float2 uv:TEXCOORD0;float4 color:COLOR;UNITY_VERTEX_INPUT_INSTANCE_ID};
+  struct Vertex {float4 vertex:POSITION;float3 normal:NORMAL;float2 uv:TEXCOORD0;float3 shadowColor:TEXCOORD2;float4 color:COLOR;UNITY_VERTEX_INPUT_INSTANCE_ID};
   float2 atlas(float2 uv){uv=TRANSFORM_TEX(uv,_MainTex);uv.y=lerp(uv.y,1-uv.y,_Flip);return uv;}
   ENDCG
   Pass {
@@ -37,15 +38,17 @@ Shader "Three to Unity/__IMPORT_ID__/Baked instances" {
    #include "AutoLight.cginc"
    sampler3D _Atmosphere;
    float4 _AtmosphereGrid,_CapturedSun,_Emission;
-   float _ShadowFraction,_ClipCount___IMPORT_ID__;
+   float _ShadowFraction,_VertexShadowResponse,_ClipCount___IMPORT_ID__;
    float4 _ClipPlanes___IMPORT_ID__[8];
-   struct Vary { float4 pos:SV_POSITION;float2 uv:TEXCOORD0;half4 tint:TEXCOORD1;half4 fog:TEXCOORD2;float3 world:TEXCOORD3;SHADOW_COORDS(4) };
+   struct Vary { float4 pos:SV_POSITION;float2 uv:TEXCOORD0;half4 tint:TEXCOORD1;half4 fog:TEXCOORD2;float3 world:TEXCOORD3;SHADOW_COORDS(4) half3 shadowColor:TEXCOORD5; };
    Vary vert(Vertex v){
       UNITY_SETUP_INSTANCE_ID(v);
       Vary o;UNITY_INITIALIZE_OUTPUT(Vary,o);
       o.pos=UnityObjectToClipPos(v.vertex);
       o.world=mul(unity_ObjectToWorld,v.vertex).xyz;
-      o.tint=lerp(1,v.color,_UseColor)*UNITY_ACCESS_INSTANCED_PROP(Props,_InstanceColor)*_Tint;
+      float4 tint=UNITY_ACCESS_INSTANCED_PROP(Props,_InstanceColor)*_Tint;
+      o.tint=lerp(1,v.color,_UseColor)*tint;
+      o.shadowColor=v.shadowColor*tint.rgb;
       o.uv=atlas(v.uv);
       o.fog=half4(0,0,0,1);
       if(_AtmosphereGrid.w>.5){
@@ -74,7 +77,12 @@ Shader "Three to Unity/__IMPORT_ID__/Baked instances" {
       half3 color=albedo.rgb*i.tint.rgb+_Emission.rgb;
       if(_ShadowFraction>0){
         half3 ratio=_CapturedSun.a>.5?lerp(1,min(8,light/max(_CapturedSun.rgb,.0001)),step(.0001,_CapturedSun.rgb)):half3(1,1,1);
-        color*=lerp(1,ratio*SHADOW_ATTENUATION(i),_ShadowFraction);
+        half3 direct=ratio*SHADOW_ATTENUATION(i);
+        if(_VertexShadowResponse>.5&&_UseColor>.5){
+          // Interpolate measured endpoints in linear space. Occlusion only
+          // affects the portion contributed by the shadow-casting light.
+          color=max(0,albedo.rgb*lerp(i.shadowColor,i.tint.rgb,direct))+_Emission.rgb;
+        }else color*=lerp(1,direct,_ShadowFraction);
       }
       color=color*i.fog.a+i.fog.rgb;
       #if defined(UNITY_COLORSPACE_GAMMA)

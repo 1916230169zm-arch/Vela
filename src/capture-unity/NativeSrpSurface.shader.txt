@@ -13,6 +13,18 @@ Properties {
  _NormalStrengthY("Normal strength Y",Float)=0
  _NormalU("Normal texture U",Vector)=(1,0,0,0)
  _NormalV("Normal texture V",Vector)=(0,1,0,0)
+ [HideInInspector]_BaseU("Base texture U",Vector)=(1,0,0,0)
+ [HideInInspector]_BaseV("Base texture V",Vector)=(0,1,0,0)
+ [HideInInspector]_RoughU("Rough texture U",Vector)=(1,0,0,0)
+ [HideInInspector]_RoughV("Rough texture V",Vector)=(0,1,0,0)
+ [HideInInspector]_MetalU("Metal texture U",Vector)=(1,0,0,0)
+ [HideInInspector]_MetalV("Metal texture V",Vector)=(0,1,0,0)
+ [HideInInspector]_EmissionU("Emission texture U",Vector)=(1,0,0,0)
+ [HideInInspector]_EmissionV("Emission texture V",Vector)=(0,1,0,0)
+ [HideInInspector]_NormalWrap("Normal texture wrap",Vector)=(1000,1000,0,0)
+ [HideInInspector]_RoughWrap("Rough texture wrap",Vector)=(1000,1000,0,0)
+ [HideInInspector]_MetalWrap("Metal texture wrap",Vector)=(1000,1000,0,0)
+ [HideInInspector]_EmissionWrap("Emission texture wrap",Vector)=(1000,1000,0,0)
  [Toggle]_FlatShading("Flat shading",Float)=0
  [HideInInspector]_LinearData("Linear normal roughness metalness",Vector)=(0,0,0,0)
  _NormalMap("Normal RGB",2D)="bump"{} _NormalStrength("Normal strength",Float)=0
@@ -22,11 +34,15 @@ Properties {
  _Cutoff("Alpha cutoff",Range(0,1))=0 _UseColor("Use vertex colors",Float)=0
  _Unlit("Unlit",Float)=0 _Flip("Flip V",Float)=0
  _ShadowFraction("Direct light in sampled surface",Range(0,1))=0
+ [Toggle]_VertexShadowResponse("Measured vertex lighting",Float)=0
  [Toggle]_SunReceiver("Receive directional shadows",Float)=1
+ [Enum(UnityEngine.Rendering.CullMode)]_ShadowCull("Light depth culling",Float)=0
  _CapturedSun("Captured direct radiance",Vector)=(0,0,0,0)
  _EnvironmentSky("Environment upper radiance",Vector)=(0,0,0,0)
  _EnvironmentGround("Environment lower radiance",Vector)=(0,0,0,0)
  _EnvironmentEquator("Environment horizon radiance",Vector)=(0,0,0,0)
+ _EnvironmentProbe("Environment by direction and roughness",3D)=""{}
+ [HideInInspector]_HasEnvironmentProbe("Environment probe available",Float)=0
  _HorizonX("Horizon X gradient",Vector)=(0,0,0,0)
  _HorizonZ("Horizon Z gradient",Vector)=(0,0,0,0)
  _HorizonAxes("Horizon axis contrast",Vector)=(0,0,0,0)
@@ -60,10 +76,12 @@ SubShader {
  float4 _NormalU,_NormalV,_LinearData,_CapturedSun,_EnvironmentSky,_EnvironmentGround,_EnvironmentEquator;
  float4 _HorizonX,_HorizonZ,_HorizonAxes;
  float4 _GlossSky,_GlossGround,_GlossEquator,_AtmosphereGrid;
+ sampler3D _EnvironmentProbe;
+ float _HasEnvironmentProbe;
  sampler3D _Atmosphere;
  float _FixedSprite,_Flip,_WrapS,_WrapT,_UseFog,_Cutoff,_UseColor,_Unlit,_FlatShading,_Cull;
  float _Roughness,_Metallic,_NormalStrength,_NormalStrengthY,_HasMetalMap,_HasRoughMap;
- float _TransmissionWeight,_Ior,_SunReceiver,_ShadowFraction,_EnvironmentDelta___IMPORT_ID__;
+ float _TransmissionWeight,_Ior,_SunReceiver,_ShadowFraction,_VertexShadowResponse,_EnvironmentDelta___IMPORT_ID__;
  float _ClipCount___IMPORT_ID__;
  float4 _ClipPlanes___IMPORT_ID__[8];
  int _NativeSrp___IMPORT_ID__Count;
@@ -79,12 +97,14 @@ SubShader {
    UNITY_DEFINE_INSTANCED_PROP(float4,_InstanceColor)
  UNITY_INSTANCING_BUFFER_END(Props)
  struct Vertex {
-    float4 pos:POSITION; float3 normal:NORMAL; float2 uv:TEXCOORD0; float4 tint:COLOR;
+    float4 pos:POSITION; float3 normal:NORMAL; float2 uv:TEXCOORD0; float2 uv1:TEXCOORD1; float4 tint:COLOR;
+    float3 shadowColor:TEXCOORD2;
     UNITY_VERTEX_INPUT_INSTANCE_ID
  };
  struct Vary {
-    float4 pos:SV_POSITION;float2 uv:TEXCOORD0;float4 tint:TEXCOORD1;
+    float4 pos:SV_POSITION;float4 uv:TEXCOORD0;float4 tint:TEXCOORD1;
     float3 world:TEXCOORD2;float3 normal:TEXCOORD3;
+    float3 shadowColor:TEXCOORD6;
     #ifdef THREE_SOURCE_VIEW
     float3 projected:TEXCOORD4;float3 sourceEye:TEXCOORD5;
     #endif
@@ -103,8 +123,10 @@ SubShader {
     }
     o.pos=UnityWorldToClipPos(o.world);
     o.normal=UnityObjectToWorldNormal(v.normal);
-    o.tint=_Tint*lerp(1,v.tint,_UseColor)*UNITY_ACCESS_INSTANCED_PROP(Props,_InstanceColor);
-    o.uv=v.uv;
+    float4 tint=_Tint*UNITY_ACCESS_INSTANCED_PROP(Props,_InstanceColor);
+    o.tint=tint*lerp(1,v.tint,_UseColor);
+    o.shadowColor=tint.rgb*v.shadowColor;
+    o.uv=float4(v.uv,v.uv1);
     #ifdef THREE_SOURCE_VIEW
     o.projected=float3(dot(_SourceViewX,v.pos),dot(_SourceViewY,v.pos),dot(_SourceViewW,v.pos));
     o.sourceEye=mul(unity_ObjectToWorld,_SourceEye).xyz;
@@ -128,15 +150,33 @@ SubShader {
     if(mode==1002)u=1-abs(frac(u*.5)*2-1);
     return mode==1001||mode==1002?clamp(u,h,1-h):u;
  }
+ float4 _BaseU,_BaseV;
+ float4 _NormalMap_ST,_NormalMap_TexelSize,_NormalWrap;
+ float4 _RoughMap_ST,_RoughMap_TexelSize,_RoughWrap,_RoughU,_RoughV;
+ float4 _MetalMap_ST,_MetalMap_TexelSize,_MetalWrap,_MetalU,_MetalV;
+ float4 _EmissionMap_ST,_EmissionMap_TexelSize,_EmissionWrap,_EmissionU,_EmissionV;
+ // U.w = 1 selects UV0, 2 selects UV1. V.w flips the uploaded image
+ // after the matrix, without changing the normal map's cotangent basis.
+ float2 transformMapUV(float4 coords,float4 rowU,float4 rowV,float4 st){
+     float3 p=float3(rowU.w>1.5?coords.zw:coords.xy,1);
+     return float2(dot(rowU.xyz,p),dot(rowV.xyz,p))*st.xy+st.zw;
+ }
+ float2 wrapMapUV(float2 p,float flip,float2 modes,float2 texel){
+     if(flip>.5)p.y=1-p.y;
+     return float2(wrapCoord(p.x,modes.x,.5*texel.x),wrapCoord(p.y,modes.y,.5*texel.y));
+ }
+ float2 textureSlotUV(float4 coords,float2 fallbackUV,float4 rowU,float4 rowV,float4 st,float2 modes,float2 texel){
+     if(rowU.w<.5)return fallbackUV;
+     return wrapMapUV(transformMapUV(coords,rowU,rowV,st),rowV.w,modes,texel);
+ }
  float4 sampleBase(Vary i,out float2 uv){
     [unroll]for(int j=0;j<8;j++)if(j<_ClipCount___IMPORT_ID__)clip(dot(_ClipPlanes___IMPORT_ID__[j],float4(i.world,1)));
-    uv=TRANSFORM_TEX(i.uv,_MainTex);
+    uv=transformMapUV(i.uv,_BaseU,_BaseV,_MainTex_ST);
     if(_Flip>.5)uv.y=1-uv.y;
     float2 tc=float2(wrapCoord(uv.x,_WrapS,.5*_MainTex_TexelSize.x),wrapCoord(uv.y,_WrapT,.5*_MainTex_TexelSize.y));
     float4 tex=tex2D(_MainTex,tc);
     if(_OpacityOptions.w>.5){
-       float3 baseUV=float3(i.uv,1);
-       float2 a=float2(dot(_OpacityU.xyz,baseUV),dot(_OpacityV.xyz,baseUV));
+       float2 a=transformMapUV(i.uv,_OpacityU,_OpacityV,float4(1,1,0,0));
        if(_OpacityOptions.z>.5)a.y=1-a.y;
        a=float2(wrapCoord(a.x,_OpacityOptions.x,.5*_OpacityTex_TexelSize.x),wrapCoord(a.y,_OpacityOptions.y,.5*_OpacityTex_TexelSize.y));
        tex.a*=channels(tex2D(_OpacityTex,a).rgb,0).g;
@@ -169,6 +209,11 @@ SubShader {
  float3 bands(float y,float3 upper,float3 middle,float3 lower){
     return lerp(middle,y<0?lower:upper,saturate(abs(y)));
  }
+ // The probe stores nine slices from Three's PMREM in the source basis.
+ float3 probeRadiance(float3 d,float roughness){
+    float2 coord=float2(atan2(-d.z,d.x)*.1591549431+.5,asin(clamp(d.y,-1.,1.))*.3183098862+.5);
+    return tex3Dlod(_EnvironmentProbe,float4(coord,(8*roughness+.5)/9.,0)).rgb;
+ }
  float3 lightSurface(Vary i,float3 baseColor,float2 uv,float3 eye,float3 normal){
     float3 n=normal;
     if(_FlatShading>.5){
@@ -177,8 +222,8 @@ SubShader {
     }
     if(_Cull==0&&dot(n,eye)<0)n=-n;
     if(_NormalStrength!=0||_NormalStrengthY!=0){
-       float2 st=_NormalU.w>.5?float2(dot(_NormalU.xyz,float3(i.uv,1)),dot(_NormalV.xyz,float3(i.uv,1))):uv;
-       float2 tc=st;if(_NormalV.w>.5)tc.y=1-tc.y;
+       float2 st=_NormalU.w>.5?transformMapUV(i.uv,_NormalU,_NormalV,_NormalMap_ST):uv;
+       float2 tc=wrapMapUV(st,_NormalV.w,_NormalWrap.xy,_NormalMap_TexelSize.xy);
        float3 map=channels(tex2D(_NormalMap,tc).rgb,_LinearData.x)*2-1;
        float3 tx=cross(ddy(i.world),n),ty=cross(n,ddx(i.world));
        float2 u=ddx(st),v=ddy(st);
@@ -188,12 +233,35 @@ SubShader {
        n=normalize(n*map.z+(t*map.x*_NormalStrength+b*map.y*_NormalStrengthY)*scale);
     }
     float rough=_Roughness,metal=_Metallic;
-    if(_HasMetalMap>.5)metal*=channels(tex2D(_MetalMap,uv).rgb,_LinearData.z).b;
-    if(_HasRoughMap>.5)rough*=channels(tex2D(_RoughMap,uv).rgb,_LinearData.y).g;
+    if(_HasMetalMap>.5){
+       float2 metalUV=textureSlotUV(i.uv,uv,_MetalU,_MetalV,_MetalMap_ST,_MetalWrap.xy,_MetalMap_TexelSize.xy);
+       metal*=channels(tex2D(_MetalMap,metalUV).rgb,_LinearData.z).b;
+    }
+    if(_HasRoughMap>.5){
+       float2 roughUV=textureSlotUV(i.uv,uv,_RoughU,_RoughV,_RoughMap_ST,_RoughWrap.xy,_RoughMap_TexelSize.xy);
+       rough*=channels(tex2D(_RoughMap,roughUV).rgb,_LinearData.y).g;
+    }
     float3 ambient=bands(n.y,_NativeSrp___IMPORT_ID__Sky.rgb,_NativeSrp___IMPORT_ID__Middle.rgb,_NativeSrp___IMPORT_ID__Ground.rgb);
     float3 diffuse=baseColor*(1-metal);
     float3 sum=diffuse*ambient;
-    if(_EnvironmentSky.w>.5){
+    float3 f0=lerp(.04,baseColor,metal);
+    float nv=saturate(dot(n,eye));
+    if(_HasEnvironmentProbe>.5&&_TransmissionWeight<=0){
+       float level=clamp(rough,.0525,1.);
+       float3 ray=normalize(lerp(reflect(-eye,n),n,level*level));
+       float3 irradiance=probeRadiance(n,1),specular=probeRadiance(ray,level);
+       // Use the same split-sum and multiple scattering terms as Built-in.
+       float4 r=level*float4(-1,-.0275,-.572,.022)+float4(1,.0425,1.04,-.04);
+       float curve=min(r.x*r.x,exp2(-9.28*nv))*r.x+r.y;
+       float2 ab=float2(-1.04,1.04)*curve+r.zw;
+       float3 single=f0*ab.x+ab.y;
+       float loss=1-ab.x-ab.y;
+       float3 average=f0+(1-f0)/21;
+       float3 multi=single*average*loss/max(.001,1-loss*average);
+       float3 energy=single+multi;
+       float3 indirect=diffuse*(1-saturate(max(max(energy.r,energy.g),energy.b)));
+       sum+=(specular*single+irradiance*(indirect+multi))*(1+_EnvironmentDelta___IMPORT_ID__);
+    }else if(_EnvironmentSky.w>.5){
        float2 h=n.xz*rsqrt(max(1e-10,dot(n.xz,n.xz)));
        float3 horizon=_EnvironmentEquator.rgb+h.x*_HorizonX.rgb+h.y*_HorizonZ.rgb+(h.x*h.x-h.y*h.y)*_HorizonAxes.rgb;
        float3 env=bands(n.y,_EnvironmentSky.rgb,max(0,horizon),_EnvironmentGround.rgb);
@@ -201,8 +269,6 @@ SubShader {
        float3 gloss=bands(y,_GlossSky.rgb,_GlossEquator.rgb,_GlossGround.rgb);
        sum+=(env*diffuse+lerp(gloss,min(25*gloss,env+gloss)*baseColor,metal))*(1+_EnvironmentDelta___IMPORT_ID__);
     }
-    float3 f0=lerp(.04,baseColor,metal);
-    float nv=saturate(dot(n,eye));
     float a=max(.0525,rough);float a2=a*a*a*a;
     [loop]for(int k=0;k<min(32,_NativeSrp___IMPORT_ID__Count);k++){
        float4 p=_NativeSrp___IMPORT_ID__Positions[k],dir=_NativeSrp___IMPORT_ID__Directions[k];
@@ -238,9 +304,11 @@ SubShader {
        float4 q=_NativeSrp___IMPORT_ID__Params[0];
        float3 ratio=_CapturedSun.w>.5?lerp(1,min(8,_NativeSrp___IMPORT_ID__Colors[0].rgb/max(.0001,_CapturedSun.rgb)),step(.0001,_CapturedSun.rgb)):1;
        if(q.z>0&&_SunReceiver>.5)ratio*=lerp(1,visibility(i.world,normal,q.w),q.z);
-       c*=lerp(1,ratio,_ShadowFraction);
-    }
-    c+=_Emission.rgb*radiance(tex2D(_EmissionMap,uv).rgb);
+       if(_VertexShadowResponse>.5&&_UseColor>.5)c=max(0,lerp(i.shadowColor,c,ratio));
+       else c*=lerp(1,ratio,_ShadowFraction);
+    }else if(_VertexShadowResponse>.5&&_UseColor>.5)c=i.shadowColor;
+    float2 glowUV=textureSlotUV(i.uv,uv,_EmissionU,_EmissionV,_EmissionMap_ST,_EmissionWrap.xy,_EmissionMap_TexelSize.xy);
+    c+=_Emission.rgb*radiance(tex2D(_EmissionMap,glowUV).rgb);
     if(_TransmissionWeight>0){
        float f=(_Ior-1)/(_Ior+1);
        float reflection=lerp(f*f,1,pow(1-saturate(abs(dot(normal,eye))),5));

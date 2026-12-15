@@ -6,6 +6,121 @@ namespace __NAMESPACE__
     {
         public Material grade;
         public Material display;
+        [System.Serializable]
+        public sealed class Ambient {
+            [Min(0)] public float radius,thickness;
+            [Range(0,3)] public float strength;
+            public bool Valid=>radius>0&&radius<=1000&&strength>0&&strength<=8&&thickness>0&&thickness<=4*radius;
+        }
+        [System.Serializable]
+        public sealed class Spatial {
+            [Range(0,2)] public float sharpen,dither;
+            [Range(0,.25f)] public float grain;
+            [Range(0,6)] public float fringe;
+            [Range(0,512)] public int levels;
+            public bool Active=>sharpen>0||grain>0||levels>=4||fringe>0;
+        }
+        public Ambient ambient=new Ambient();
+        public Spatial spatial=new Spatial();
+        [Tooltip("在半分辨率下按真实深度计算近接遮蔽，零强度即关闭。")]
+        public bool enableOcclusion=true;
+        public bool enableDetail=true;
+        [System.Serializable]
+        public sealed class ExposureMeter
+        {
+            public float initial,reference,low,high,rise,fall,power;
+            public float[] weight;
+            public bool Valid=>low>=.001f&&high<=1000&&initial>=low&&initial<=high&&high>low&&
+                reference>0&&reference<=1000&&rise>0&&rise<=100&&fall>0&&fall<=100&&power>0&&power<=1&&
+                weight?.Length==4&&weight[0]>0&&weight[0]<=10&&weight[1]>0&&weight[1]<=10&&
+                weight[2]>0&&weight[2]<=10&&weight[3]>0&&weight[3]<=1;
+        }
+        public bool adaptiveExposure;
+        [HideInInspector] public byte[] toneProfile;
+        [Tooltip("原画面色阶校准强度。只在首次有效渲染估算一次，随后固定曲线。设为零使用原始调色。")]
+        [Range(0,1)] public float toneStrength;
+        Texture2D channelMap;
+        int attempts;
+        // Fit smooth monotone curves to corresponding display quantiles.
+        // No camera pose, pixel coordinates or source texture is retained.
+        internal static byte[] FitChannels(int[,] bins,int samples,byte[] profile)
+        {
+            if(profile==null||profile.Length!=195||samples<256)return null;
+            int[,] value=new int[3,65];
+            int span=0,totalDelta=0;
+            for(int c=0;c<3;c++){
+                int i=0,count=bins[c,0];
+                for(int q=0;q<65;q++){
+                    int rank=(2*q+1)*samples/130;
+                    while(count<=rank&&i<255)count+=bins[c,++i];
+                    if(q>0&&profile[65*c+q]<profile[65*c+q-1])return null;
+                    totalDelta+=System.Math.Abs(profile[65*c+q]-i);
+                    value[c,q]=i;
+                }
+                span+=value[c,61]-value[c,3];
+            }
+            // Avoid black loading frames, mismatched views and sub-code-value noise.
+            if(span<144||totalDelta>195*55||totalDelta<195*2)return null;
+            var table=new byte[256*3];
+            for(int c=0;c<3;c++){
+                double previous=0;
+                for(int x=0;x<256;x++){
+                    double sum=0,weight=.35;
+                    for(int q=0;q<65;q++){
+                        double delta=(value[c,q]-x)/16.0;
+                        double k=1/(1+delta*delta);
+                        k*=k;
+                        sum+=k*(profile[65*c+q]-value[c,q]);
+                        weight+=k;
+                    }
+                    // Protect the endpoints. Bound both contrast and color shifts.
+                    double limit=System.Math.Min(40,.65*System.Math.Min(x,255-x));
+                    double target=x+System.Math.Max(-limit,System.Math.Min(limit,sum/weight));
+                    double corrected=x==0?0:System.Math.Max(previous+.35,System.Math.Min(previous+1.65,target));
+                    previous=corrected;
+                    table[3*x+c]=(byte)System.Math.Round(corrected);
+                }
+            }
+            return table;
+        }
+        void MatchChannels(RenderTexture source,Material m)
+        {
+            m.SetFloat("_MappingAmount",0);
+            if(toneStrength<=0||toneProfile?.Length!=195||display)return;
+            if(!channelMap&&attempts<2&&source.width>=160&&source.height>=90){
+                attempts++;
+                var active=RenderTexture.active;
+                var target=RenderTexture.GetTemporary(160,90,0,RenderTextureFormat.ARGB32,RenderTextureReadWrite.sRGB);
+                Texture2D probe=null;
+                try{
+                    Graphics.Blit(source,target,m,0);
+                    RenderTexture.active=target;
+                    probe=new Texture2D(160,90,TextureFormat.RGBA32,false);
+                    probe.ReadPixels(new Rect(0,0,160,90),0,0,false);
+                    int[,] bins=new int[3,256];
+                    foreach(var c in probe.GetPixels32()){bins[0,c.r]++;bins[1,c.g]++;bins[2,c.b]++;}
+                    var bytes=FitChannels(bins,14400,toneProfile);
+                    if(bytes!=null){
+                        channelMap=new Texture2D(256,1,TextureFormat.RGB24,false,true){
+                            name="Display channel curves",filterMode=FilterMode.Bilinear,
+                            wrapMode=TextureWrapMode.Clamp,hideFlags=HideFlags.HideAndDontSave
+                        };
+                        channelMap.LoadRawTextureData(bytes);channelMap.Apply(false,true);
+                    }
+                }finally{
+                    RenderTexture.active=active;
+                    RenderTexture.ReleaseTemporary(target);
+                    if(probe){if(Application.isPlaying)Destroy(probe);else DestroyImmediate(probe);}
+                }
+            }
+            if(channelMap){
+                m.SetTexture("_ChannelMap",channelMap);
+                m.SetFloat("_MappingAmount",Mathf.Clamp01(toneStrength));
+            }
+        }
+        public ExposureMeter meter;
+        RenderTexture previousGain,nextGain;
+        bool history;
         [HideInInspector] public string colorSampler,haloSampler;
         Material liveDisplay;
         public Texture2D highlightCurve,highlightBlend;
@@ -27,7 +142,8 @@ namespace __NAMESPACE__
         static readonly Matrix4x4 flip=Matrix4x4.Scale(new Vector3(1,1,-1));
         void OnPreCull()
         {
-            if(display||volume&&volumeGain>0)GetComponent<Camera>().depthTextureMode|=DepthTextureMode.Depth;
+            if(display||volume&&volumeGain>0||enableOcclusion&&ambient!=null&&ambient.Valid)
+                GetComponent<Camera>().depthTextureMode|=DepthTextureMode.Depth;
         }
 
         RenderTexture Integrate(RenderTexture source)
@@ -65,8 +181,49 @@ namespace __NAMESPACE__
         Material runtime,original;
         readonly RenderTexture[] levels=new RenderTexture[8];
         static void Release(Material m){if(Application.isPlaying)Destroy(m);else DestroyImmediate(m);}
+        static void FreeGain(ref RenderTexture rt)
+        {
+            if(rt){
+                rt.Release();
+                if(Application.isPlaying)Destroy(rt);else DestroyImmediate(rt);
+            }
+            rt=null;
+        }
+        static RenderTexture GainBuffer()
+        {
+            return new RenderTexture(1,1,0,RenderTextureFormat.ARGBHalf,RenderTextureReadWrite.Linear){
+                hideFlags=HideFlags.HideAndDontSave,filterMode=FilterMode.Point,wrapMode=TextureWrapMode.Clamp
+            };
+        }
+        void MeterImage(RenderTexture source)
+        {
+            // All luminance samples and both history buffers stay on the GPU.
+            // The 3D grade already includes the initial measured exposure.
+            if(!previousGain||!nextGain){
+                FreeGain(ref previousGain);FreeGain(ref nextGain);
+                previousGain=GainBuffer();nextGain=GainBuffer();history=false;
+            }
+            history&=previousGain.IsCreated();
+            var weights=meter.weight;
+            runtime.SetVector("_MeterWeights",new Vector4(weights[0],weights[1],weights[2],weights[3]));
+            runtime.SetVector("_MeterRange",new Vector4(meter.reference,meter.initial,meter.low,meter.high));
+            runtime.SetVector("_MeterSpeed",new Vector4(meter.rise,meter.fall,meter.power,Mathf.Clamp(Time.unscaledDeltaTime,0,.25f)));
+            runtime.SetFloat("_GainPrimed",history?1:0);
+            runtime.SetTexture("_Gain",history?(Texture)previousGain:Texture2D.whiteTexture);
+            var luminance=Layer(16,12);
+            try{
+                Graphics.Blit(source,luminance,runtime,6);
+                Graphics.Blit(luminance,nextGain,runtime,7);
+                var swap=previousGain;previousGain=nextGain;nextGain=swap;
+                runtime.SetTexture("_Gain",previousGain);
+                history=true;
+            }finally{RenderTexture.ReleaseTemporary(luminance);}
+        }
         void OnDisable()
         {
+            if(channelMap){if(Application.isPlaying)Destroy(channelMap);else DestroyImmediate(channelMap);}
+            channelMap=null;attempts=0;
+            FreeGain(ref previousGain);FreeGain(ref nextGain);history=false;
             if(liveDisplay)Release(liveDisplay);
             liveDisplay=null;
             if(runtime)Release(runtime);
@@ -85,6 +242,7 @@ namespace __NAMESPACE__
             var eye=GetComponent<Camera>();
             if(!display||!display.shader.isSupported||!eye.orthographic||QualitySettings.activeColorSpace!=ColorSpace.Linear||
                 string.IsNullOrEmpty(colorSampler)){
+                if(fallback==runtime)MatchChannels(source,fallback);
                 Graphics.Blit(source,destination,fallback,0);return;
             }
             if(!liveDisplay||liveDisplay.shader!=display.shader){
@@ -113,7 +271,13 @@ namespace __NAMESPACE__
             bool bloom=!bypassBloom&&highlightCurve&&intensity>0&&scales>0&&grade.passCount>=4;
             bool rays=volume&&volumeGain>0&&volume.shader.isSupported&&volumeLight&&volumeLight.isActiveAndEnabled&&
                 volumeShadows&&volumeShadows.isActiveAndEnabled&&volumeShadows.ActiveMap&&grade.passCount>=5;
-            if((!bloom&&!rays)||
+            bool autoGain=adaptiveExposure&&Application.isPlaying&&meter!=null&&meter.Valid&&grade.passCount>=8&&!display;
+            if(!autoGain)history=false;
+            bool match=toneProfile?.Length==195&&toneStrength>0&&!display;
+            bool detail=enableDetail&&!display&&spatial!=null&&spatial.Active;
+            bool ao=enableOcclusion&&ambient!=null&&ambient.Valid&&!display&&grade.passCount>=9&&
+                !GetComponent<Camera>().orthographic&&SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.RGHalf);
+            if((!bloom&&!rays&&!autoGain&&!match&&!detail&&!ao)||
                !SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.ARGBHalf)){
                 Present(source,destination,grade,null);return;
             }
@@ -122,9 +286,26 @@ namespace __NAMESPACE__
                 OnDisable();
                 original=grade;runtime=new Material(grade){hideFlags=HideFlags.HideAndDontSave};
             }else runtime.CopyPropertiesFromMaterial(grade);
+            if(autoGain)MeterImage(source);
+            else runtime.SetVector("_MeterRange",Vector4.zero);
             int w=source.width,h=source.height,count=0;
-            RenderTexture combined=null,layer=null;
+            RenderTexture combined=null,layer=null,contact=null;
             try{
+                runtime.SetVector("_DetailSettings",detail?new Vector4(Mathf.Clamp(spatial.sharpen,0,2),
+                    Mathf.Clamp(spatial.grain,0,.25f),Mathf.Clamp(spatial.levels,0,512),Mathf.Clamp(spatial.dither,0,2)):Vector4.zero);
+                runtime.SetFloat("_Fringe",detail?Mathf.Clamp(spatial.fringe,0,6):0);
+                if(ao){
+                    var proj=GetComponent<Camera>().projectionMatrix;
+                    int cw=(w+1)/2,ch=(h+1)/2;
+                    contact=RenderTexture.GetTemporary(cw,ch,0,RenderTextureFormat.RGHalf,RenderTextureReadWrite.Linear);
+                    contact.filterMode=FilterMode.Point;
+                    contact.wrapMode=TextureWrapMode.Clamp;
+                    runtime.SetVector("_ContactGrid",new Vector4(1f/cw,1f/ch,cw,ch));
+                    runtime.SetVector("_ContactProjection",new Vector4(1/proj.m00,1/proj.m11,proj.m02,proj.m12));
+                    runtime.SetVector("_ContactSettings",new Vector4(ambient.radius,Mathf.Min(3,ambient.strength),ambient.thickness,0));
+                    Graphics.Blit(source,contact,runtime,8);
+                    runtime.SetTexture("_ContactBuffer",contact);
+                }else runtime.SetVector("_ContactSettings",Vector4.zero);
                 runtime.SetFloat("_VolumeGain",rays?volumeGain:0);
                 if(rays){
                     layer=Integrate(source);
@@ -132,6 +313,7 @@ namespace __NAMESPACE__
                 }
                 if(!bloom){
                     runtime.SetFloat("_Intensity",0);
+                    MatchChannels(source,runtime);
                     Graphics.Blit(source,destination,runtime,0);return;
                 }
                 runtime.SetTexture("_Response",highlightCurve);
@@ -179,6 +361,8 @@ namespace __NAMESPACE__
                 runtime.SetTexture("_Halo",combined);runtime.SetFloat("_Intensity",intensity);
                 Present(source,destination,runtime,combined);
             }finally{
+                runtime.SetTexture("_ContactBuffer",null);
+                if(contact)RenderTexture.ReleaseTemporary(contact);
                 runtime.SetTexture("_Halo",null);runtime.SetTexture("_Lower",null);
                 runtime.SetTexture("_Volume",null);
                 if(layer)RenderTexture.ReleaseTemporary(layer);

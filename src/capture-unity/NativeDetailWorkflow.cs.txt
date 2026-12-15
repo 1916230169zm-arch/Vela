@@ -850,8 +850,8 @@ namespace __NAMESPACE__
                 if(!keys.Contains(a.category))keys.Add(a.category);
                 if(!keys.Contains(a.code))keys.Add(a.code);
             }
-            var header=new List<string>{"批次","代次","类型","组合","已成熟","库存","生长中"};
-            foreach(var key in keys){header.Add(key+" 实测");header.Add(key+" 理论概率");header.Add(key+" 期望数");}
+            var header=new List<string>{"index","group","type","pair",CountLabel(2),CountLabel(0),CountLabel(1)};
+            foreach(var key in keys){header.Add(key+" "+Metric(1));header.Add(key+" "+Metric(3));header.Add(key+" "+Metric(4));}
             lines.AppendLine(String.Join(",",header.ConvertAll(Escape)));
             int n=0;
             foreach(var t in trials){
@@ -877,9 +877,17 @@ namespace __NAMESPACE__
                 Debug.Log("CSV: "+path,this);
             }catch(Exception ex){button.text="导出失败";button.tooltip=ex.Message;}
         }
+        // Keep source captions when the corresponding columns were observed.
+        // Machine-readable fallbacks do not assume a particular simulation.
+        static string Captured(string[] values,int i,string fallback)=>
+            values!=null&&i>=0&&i<values.Length&&!String.IsNullOrWhiteSpace(values[i])?values[i]:fallback;
+        string CountLabel(int i)=>Captured(flow.pairTable?.layout?.counts,i,i==0?"available":i==1?"pending":"completed");
+        string Metric(int i)=>Captured(flow.pairTable?.layout?.headings,i,i==1?"observed":i==3?"probability":"expected");
+        string Totals(int available,int pending,int completed)=>
+            CountLabel(0)+" "+available+"    "+CountLabel(1)+" "+pending+"    "+CountLabel(2)+" "+completed;
         string Status(Trial t){
             if(t.product==null)return t.item.step<0?"":flow.timeline[t.item.step].status;
-            return "库存 "+t.product.count+"    生长中 "+t.growing+"    已成熟 "+t.measured.Count;
+            return Totals(t.product.count,t.growing,t.measured.Count);
         }
         void RefreshTotals(){
             if(trials.Count==0)return;
@@ -1171,16 +1179,16 @@ namespace __NAMESPACE__
                         string status=child.step<0?child.startLabel:stages[child.step].status;
                         Action(actions,(++ordinal)+" · "+status,()=>OpenChild(child));
                     }
-                }else Line(scroll,"生长中  "+Mathf.FloorToInt(focus.age/flow.placement.duration*100)+"%");
+                }else Line(scroll,CountLabel(1)+"  "+Mathf.FloorToInt(focus.age/flow.placement.duration*100)+"%");
             }
             if(trials.Count==0){Line(scroll,(Get(table.status) as Label)?.text??"暂无记录");return;}
             int total=0,growing=0,available=0;
             foreach(var trial in trials){total+=trial.measured.Count;growing+=trial.growing;available+=trial.product?.count??0;}
-            Line(scroll,"共 "+trials.Count+" 组     库存 "+available+"     生长中 "+growing+"     已成熟 "+total+"     仅统计已成熟的样本");
+            Line(scroll,Captured(table.layout?.overview,0,"N")+" "+trials.Count+"    "+Totals(available,growing,total));
             if(focus==null){
                 var toolbar=new VisualElement();toolbar.style.flexDirection=FlexDirection.Row;scroll.Add(toolbar);
-                Action(toolbar,showCodes?"隐藏编码":"显示编码",()=>{showCodes=!showCodes;Report();});
-                Action(toolbar,showCells?"隐藏组合表":"显示组合表",()=>{showCells=!showCells;Report();});
+                Action(toolbar,(showCodes?"■ ":"□ ")+Captured(table.layout?.flags,0,"ID"),()=>{showCodes=!showCodes;Report();});
+                Action(toolbar,(showCells?"■ ":"□ ")+Captured(table.layout?.flags,1,"×"),()=>{showCells=!showCells;Report();});
                 Button export=null;export=Action(toolbar,"导出结果 CSV",()=>ExportReport(export));
             }
             for(int i=trials.Count-1;i>=0;i--){
@@ -1190,7 +1198,7 @@ namespace __NAMESPACE__
                 box.style.paddingLeft=box.style.paddingRight=18;box.style.paddingTop=box.style.paddingBottom=14;
                 box.style.flexShrink=0;scroll.Add(box);
                 Line(box,"#"+(i+1)+"    "+t.generation+"   "+t.kind+"    "+(showCodes?t.name:t.plainName),20,true);
-                Line(box,Status(t)+"    理论比例  "+t.pair.ratio);
+                Line(box,Status(t)+(String.IsNullOrWhiteSpace(t.pair.ratio)?"":"    "+t.pair.ratio));
                 void Row(Func<Outcome,string> field){
                     var weights=new Dictionary<string,float>();
                     foreach(var actor in table.actors){
@@ -1205,7 +1213,7 @@ namespace __NAMESPACE__
                     }
                     Line(box,String.Join("         ",parts));
                 }
-                Line(box,"理论概率  /  期望数  /  观察数",15,true);
+                Line(box,Metric(3)+"  /  "+Metric(4)+"  /  "+Metric(1),15,true);
                 if(showCodes)Row(c=>c.code);
                 Row(c=>c.category);
                 if(showCells){
@@ -1213,10 +1221,10 @@ namespace __NAMESPACE__
                     foreach(var cell in t.pair.cells)cells.Add((++index)+". "+(showCodes?cell.code+"  ":"")+cell.category+"  "+cell.weight.ToString("0.##%",CultureInfo.InvariantCulture));
                     Line(box,String.Join("      ",cells));
                 }
-                if(t.product?.count>0)Action(box,"选择此批次",()=>{SelectProduct(t.product);DismissReport();Close();});
+                if(t.product?.count>0)Action(box,t.product.title??t.product.caption??CountLabel(0),()=>{SelectProduct(t.product);DismissReport();Close();});
                 if(focus==null){
                     var slot=Array.Find(flow.placement.slots,s=>s.trial==t&&s.children!=null);
-                    if(slot!=null)Action(box,"查看成熟样本  ·  "+slot.key,()=>Report(slot));
+                    if(slot!=null)Action(box,CountLabel(2)+"  ·  "+slot.key,()=>Report(slot));
                 }
             }
         }

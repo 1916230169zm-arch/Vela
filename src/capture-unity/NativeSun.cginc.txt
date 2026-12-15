@@ -1,0 +1,67 @@
+ float _SunReceiver;
+ float4 _SourceSun___IMPORT_ID__Color,_SourceSun___IMPORT_ID__Dir,_SourceSun___IMPORT_ID__Filter;
+ float4x4 _SourceSun___IMPORT_ID__VP;
+ float4 _SourceSun___IMPORT_ID__Disk;
+ #if defined(SHADER_API_D3D11) && SHADER_TARGET >= 45
+ #define TU_SUN_GATHER 1
+ #endif
+ #if defined(TU_PATCH_DEPTH) || defined(TU_SUN_GATHER)
+ Texture2D _SourceSun___IMPORT_ID__Map;
+ SamplerState sampler_SourceSun___IMPORT_ID__Map;
+ #define TU_Z_READ(st) _SourceSun___IMPORT_ID__Map.SampleLevel(sampler_SourceSun___IMPORT_ID__Map, (st), 0).r
+ #else
+ sampler2D _SourceSun___IMPORT_ID__Map;
+ #define TU_Z_READ(st) tex2Dlod(_SourceSun___IMPORT_ID__Map,float4((st),0,0)).r
+ #endif
+ // Reproduce a comparison sampler over the captured point-filtered RFloat
+ // map. Compare first, then interpolate visibility instead of averaging Z.
+ float sunCompareLinear(float2 uv,float z,float2 size){
+     float2 at=uv*size-.5;
+     float2 t=frac(at);
+     #if defined(TU_SUN_GATHER)
+     // D3D gather returns (01,11,10,00). A single fetch supplies all four
+     // unfiltered depths. Keep the comparison and bilinear weights explicit.
+     float4 taps=step(z,_SourceSun___IMPORT_ID__Map.GatherRed(sampler_SourceSun___IMPORT_ID__Map,uv).wzxy);
+     #else
+     float2 inv=rcp(size),b=(floor(at)+.5)*inv;
+     float4 taps=step(z,float4(TU_Z_READ(b),TU_Z_READ(b+float2(inv.x,0)),
+                              TU_Z_READ(b+float2(0,inv.y)),TU_Z_READ(b+inv)));
+     #endif
+     return lerp(lerp(taps.x,taps.y,t.x),lerp(taps.z,taps.w,t.x),t.y);
+ }
+ float visibility(float3 world,float3 n){
+     float amount=_SunReceiver*_SourceSun___IMPORT_ID__Color.a;
+     if(amount<=0)return 1;
+     float4 f=_SourceSun___IMPORT_ID__Filter;
+     float4 p=mul(_SourceSun___IMPORT_ID__VP,float4((world+n*f.w)*float3(1,1,-1),1));
+     float3 uv=p.xyz/max(1e-6,p.w);
+     if(any(uv<0)||any(uv>1))return 1;
+     float z=uv.z+f.z;
+     float3 disk=_SourceSun___IMPORT_ID__Disk.xyz;
+     if(disk.z>=3&&f.x>0){
+         float4 screenClip=UnityWorldToClipPos(world);
+         float2 pixel=floor((screenClip.xy*float2(1,_ProjectionParams.x)/max(1e-6,screenClip.w)*.5+.5)*_ScreenParams.xy)+.5;
+         float angle=6.2831853*frac(52.9829189*frac(dot(pixel,float2(.06711056,.00583715))));
+         float2 direction=float2(cos(angle),sin(angle));
+         float sumDisk=0;
+         [loop] for(int j=0;j<(int)disk.z;j++){
+             float2 delta=direction*sqrt((j+.5)/disk.z)*f.xy;
+             sumDisk+=sunCompareLinear(uv.xy+delta,z,disk.xy);
+             direction=direction*-.73736888+float2(-direction.y,direction.x)*.67549029;
+         }
+         return lerp(1,sumDisk/disk.z,amount);
+     }
+     float sample0=step(z,TU_Z_READ(uv.xy));
+     if(f.x<=0)return lerp(1,sample0,amount);
+     // Compare depths before filtering. Offsets are in source-light texels,
+     // independent of the scene camera and the Unity cascade distances.
+     float sum=sample0;
+     [unroll] for(int k=0;k<8;k++){
+         float a=k*2.39996323;
+         float2 delta=float2(cos(a),sin(a))*sqrt((k+.5)/8.)*f.xy;
+         sum+=step(z,TU_Z_READ(uv.xy+delta));
+     }
+     return lerp(1,sum/9.,amount);
+ }
+ #undef TU_Z_READ
+ #undef TU_SUN_GATHER

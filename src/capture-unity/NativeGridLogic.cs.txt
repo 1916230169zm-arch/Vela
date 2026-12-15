@@ -7,8 +7,10 @@ namespace __NAMESPACE__ {
     public sealed partial class NativeRestartCamera {
         void UpdateGrid(float dt){
             if(!gridWalking){
-                if(gridClear&&(NativeSceneInput.Down(KeyCode.Return)||NativeSceneInput.Down(KeyCode.KeypadEnter)))
-                    GridKey(KeyCode.Return);
+                if(gridClear){
+                    var next = Parse(board.next?.code);
+                    if(next!=KeyCode.None&&NativeSceneInput.Down(next))GridKey(next);
+                }
                 else foreach(var a in grid.actions)
                     if(a.shortcut!=KeyCode.None&&NativeSceneInput.Down(a.shortcut))GridKey(a.shortcut);
                 int button=NativeOrbitControls.MouseDown(0)?0:NativeOrbitControls.MouseDown(2)?2:-1;
@@ -26,8 +28,7 @@ namespace __NAMESPACE__ {
         public void GridKey(KeyCode key){
             if(!running||grid==null||gridWalking||key==KeyCode.None)return;
             if(gridClear){
-                if(gridStage+1<grid.stages.Length&&(key==KeyCode.Return||key==KeyCode.KeypadEnter||
-                    key==KeyCode.Space||key==Parse(board.next?.code)))StartGrid(gridStage+1);
+                if(gridStage+1<grid.stages.Length&&key==Parse(board.next?.code))StartGrid(gridStage+1);
                 return;
             }
             foreach(var a in grid.actions)if(a.shortcut==key){GridCommand(a);return;}

@@ -10,6 +10,10 @@ namespace __NAMESPACE__
         public Mesh mesh;
         public Material[] materials;
         public bool castShadow, receiveShadow;
+        [Tooltip("仅向灯光深度通道提交实例，不参与相机颜色绘制。")]
+        public bool shadowsOnly;
+        [Tooltip("停用时暂停实例矩阵轨迹。可继续在场景中编辑独立实例。")]
+        public bool playInstanceMotion=true;
         [Tooltip("实例运动的播放速度，0 为暂停，负值为倒放。")]
         public float playbackSpeed=1;
         [Tooltip("实例轨迹的起始偏移（秒）。")]
@@ -25,12 +29,24 @@ namespace __NAMESPACE__
         private Transform[] drivers;
         private Matrix4x4[] driverMatrices;
         private double elapsed;
+        private byte[] packedSamples;
         private float[] samples;
+        private int windowStart=-1;
+        public int SampleBufferBytes => (samples?.Length??0)*sizeof(float);
         private int stride;
         private double lastSample=double.NaN;
         private double[] lastCycles;
         private bool lastLoop,matricesDirty;
         public double Elapsed {get{return elapsed;}}
+        // Shadow maps and reflections share this read-only invalidation signal.
+        // A paused clip or a stationary pivot must not force another depth draw.
+        public uint TransformRevision {get;private set;}
+        public int DirectSampleReads {get;private set;}
+        internal uint ReadTransformRevision(){
+            if(batches==null)Prepare();
+            if(batches!=null&&mesh&&(!Application.isPlaying||submittedFrame!=Time.frameCount))UpdateMatrices();
+            return TransformRevision;
+        }
         [Serializable] public class InstanceEdit
         {
             public int index;
@@ -94,8 +110,8 @@ namespace __NAMESPACE__
         private void Prepare()
         {
             if(!mesh||!data||materials==null)return;
-            samples=null;drivers=null;driverMatrices=null;
-            lastSample=double.NaN;lastCycles=null;matricesDirty=true;
+            packedSamples=null;samples=null;windowStart=-1;drivers=null;driverMatrices=null;
+            lastSample=double.NaN;lastCycles=null;matricesDirty=true;DirectSampleReads=0;
             var matrices=data.matrices;
             var tintBytes=data.colors;
             if(matrices==null || matrices.Length==0 || matrices.Length%64!=0 ||
@@ -112,8 +128,8 @@ namespace __NAMESPACE__
             var indices=new Dictionary<Transform,int>();
             stride=matrices.Length/64*12;
             var clip=data.animationMatrices;
-            samples=Application.isPlaying&&clip!=null&&clip.Length>=stride*8L&&clip.Length%(stride*4L)==0?
-                Floats(clip):null;
+            packedSamples=Application.isPlaying&&clip!=null&&clip.Length>=stride*8L&&clip.Length%(stride*4L)==0?
+                clip:null;
             var colors=Floats(tintBytes);
             var edits=new Dictionary<int,Matrix4x4>();
             if(instanceEdits!=null)foreach(var e in instanceEdits)if(e!=null)edits[e.index]=e.Matrix();
@@ -121,7 +137,7 @@ namespace __NAMESPACE__
             // Target spatially coherent groups rather than one draw per small
             // fixed-size grid cell in worlds whose authored units are large.
             float cell=28;
-            if(raw.Length>=128*16&&samples==null&&offsets==null&&mesh.vertexCount<=1024){
+            if(raw.Length>=128*16&&packedSamples==null&&offsets==null&&mesh.vertexCount<=1024){
                 float xmin=raw[12],xmax=xmin,zmin=raw[14],zmax=zmin;
                 for(int j=0;j<raw.Length;j+=16){
                     xmin=Mathf.Min(xmin,raw[j+12]); xmax=Mathf.Max(xmax,raw[j+12]);
@@ -134,7 +150,7 @@ namespace __NAMESPACE__
             {
                 int p=i*16;
                 Matrix4x4 edit;bool changed=edits.TryGetValue(i,out edit);
-                if(offsets==null&&samples==null&&!changed&&raw[p]==0&&raw[p+1]==0&&raw[p+2]==0)continue;
+                if(offsets==null&&packedSamples==null&&!changed&&raw[p]==0&&raw[p+1]==0&&raw[p+2]==0)continue;
                 long key=changed?CellKey(edit.m03,-edit.m23,cell):CellKey(raw[p+12],raw[p+14],cell);
                 List<int> list;
                 if(!cells.TryGetValue(key,out list))cells.Add(key,list=new List<int>());
@@ -147,14 +163,14 @@ namespace __NAMESPACE__
                 {
                     int count=Mathf.Min(BatchSize,list.Count-start);
                     var batch=new Batch{local=new Matrix4x4[count],world=new Matrix4x4[count]};
-                    if(samples!=null)batch.animationOffsets=new int[count];
+                    if(packedSamples!=null)batch.animationOffsets=new int[count];
                     if(offsets!=null)batch.driverIndices=new int[count];
                     Vector4[] tint=colors==null?null:new Vector4[count];
                     for(int i=0;i<count;i++)
                     {
                         int id=list[start+i];
                         Matrix4x4 edit;batch.local[i]=edits.TryGetValue(id,out edit)?edit:ConvertMatrix(raw,id*16);
-                        if(samples!=null)batch.animationOffsets[i]=edits.ContainsKey(id)?-1:id*12;
+                        if(packedSamples!=null)batch.animationOffsets[i]=edits.ContainsKey(id)?-1:id*12;
                         if(offsets!=null){
                             var pivot=pivots[id];int index=-1;
                             if(pivot&&!edits.ContainsKey(id)){
@@ -187,9 +203,9 @@ namespace __NAMESPACE__
         // transform. Blend the samples directly, also preserving shear and zero scale.
         private void Animate()
         {
-            if(samples==null)return;
+            if(packedSamples==null)return;
             double time=elapsed+timeOffset;
-            int last=samples.Length/stride-1;
+            int last=packedSamples.Length/sizeof(float)/stride-1;
             double frame=loop?(time*sampleRate)%last:Math.Max(0,Math.Min(last,time*sampleRate));
             if(frame<0)frame+=last;
             if(stepFrames)frame=Math.Min(last,Math.Floor(frame+1e-5));
@@ -199,8 +215,28 @@ namespace __NAMESPACE__
             double sample=activeCycles==null?frame:time;
             if(sample==lastSample&&activeCycles==lastCycles&&loop==lastLoop)return;
             lastSample=sample;lastCycles=activeCycles;lastLoop=loop;matricesDirty=true;
+            DirectSampleReads=0;
             int index=Math.Min((int)frame,last-1);
             float blend=(float)(frame-index);
+            // Synchronous playback only reads one frame (stepped) or two
+            // adjacent frames. Reuse this window when the camera draws again
+            // or time advances within the same interpolation interval.
+            if(activeCycles==null){
+                int first=stepFrames?(int)frame:index;
+                int count=stepFrames?stride:stride*2;
+                if(samples==null||samples.Length!=count){
+                    samples=new float[count];windowStart=-1;
+                }
+                if(first!=windowStart){
+                    Buffer.BlockCopy(packedSamples,first*stride*sizeof(float),samples,0,count*sizeof(float));
+                    windowStart=first;
+                }
+                index=0;
+                if(stepFrames)blend=0;
+            }else if(samples==null||windowStart>=0){
+                // Per-instance cycles can request any pair of frames.
+                samples=Floats(packedSamples);windowStart=-1;
+            }
             foreach(var batch in batches)for(int i=0;i<batch.local.Length;i++)
             {
                 int offset=batch.animationOffsets[i];if(offset<0)continue;
@@ -223,6 +259,18 @@ namespace __NAMESPACE__
                 int a=key*stride+offset,b=a+stride;
                 // Direct fields avoid Matrix4x4's checked row/column indexer.
                 var m=Matrix4x4.identity;
+                if(weight==0||weight==1){
+                    // Stepped motion and final hold poses use just one sample.
+                    // Keep the original affine transform including shear.
+                    if(weight==1)a=b;
+                    m.m00=samples[a];   m.m10=samples[a+1]; m.m20=-samples[a+2];
+                    m.m01=samples[a+3]; m.m11=samples[a+4]; m.m21=-samples[a+5];
+                    m.m02=-samples[a+6];m.m12=-samples[a+7];m.m22=samples[a+8];
+                    m.m03=samples[a+9]; m.m13=samples[a+10];m.m23=-samples[a+11];
+                    batch.local[i]=m;
+                    DirectSampleReads++;
+                    continue;
+                }
                 m.m00= Mathf.LerpUnclamped(samples[a],samples[b],weight);
                 m.m10= Mathf.LerpUnclamped(samples[a+1],samples[b+1],weight);
                 m.m20=-Mathf.LerpUnclamped(samples[a+2],samples[b+2],weight);
@@ -251,14 +299,16 @@ namespace __NAMESPACE__
                 }
             }
             if(!matricesDirty&&lastWorld.Equals(parent)&&lastMeshBounds.Equals(bounds))return;
+            unchecked { TransformRevision++; }
             lastWorld=parent;lastMeshBounds=bounds;matricesDirty=false;
             Vector3 origin=bounds.center,e=bounds.extents;
+            bool identity=parent.Equals(Matrix4x4.identity);
             foreach(var batch in batches){
                 Vector3 min=Vector3.positiveInfinity,max=Vector3.negativeInfinity;
                 for(int i=0;i<batch.local.Length;i++)
                 {
                     int driver=batch.driverIndices!=null?batch.driverIndices[i]:-1;
-                    Matrix4x4 m=(driver>=0?driverMatrices[driver]:parent)*batch.local[i];
+                    Matrix4x4 m=driver<0&&identity?batch.local[i]:(driver>=0?driverMatrices[driver]:parent)*batch.local[i];
                     batch.world[i]=m;
                     Vector3 center=m.MultiplyPoint3x4(origin);
                     var extents=new Vector3(Mathf.Abs(m.m00)*e.x+Mathf.Abs(m.m01)*e.y+Mathf.Abs(m.m02)*e.z,
@@ -278,14 +328,14 @@ namespace __NAMESPACE__
         private void OnDisable(){
             Camera.onPreCull-=BeforeCamera;
             RenderPipelineManager.beginCameraRendering-=BeforePipelineCamera;
-            batches=null;samples=null;
+            batches=null;packedSamples=null;samples=null;windowStart=-1;
         }
         private void BeforePipelineCamera(ScriptableRenderContext context,Camera camera)=>BeforeCamera(camera);
         private void OnValidate(){batches=null;}
         private void LateUpdate()
         {
             if(!Application.isPlaying)return;
-            if(data&&data.animationMatrices!=null&&data.animationMatrices.Length>0)
+            if(playInstanceMotion&&data&&data.animationMatrices!=null&&data.animationMatrices.Length>0)
             {
                 if(batches==null)Prepare();
                 elapsed+=playbackSpeed*Time.deltaTime;
@@ -330,7 +380,8 @@ namespace __NAMESPACE__
                 if(!materials[0])return;
                 instancing=instancing&&materials[0].enableInstancing;
             }
-            var shadows=castShadow?ShadowCastingMode.On:ShadowCastingMode.Off;
+            if(shadowsOnly&&!castShadow)return;
+            var shadows=shadowsOnly?ShadowCastingMode.ShadowsOnly:castShadow?ShadowCastingMode.On:ShadowCastingMode.Off;
             if(viewpoint)
             {
                 Matrix4x4 matrix=viewpoint.cullingMatrix;

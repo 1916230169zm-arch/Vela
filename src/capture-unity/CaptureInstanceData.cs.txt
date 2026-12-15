@@ -7,5 +7,6 @@ namespace __NAMESPACE__
         public byte[] matrices, colors, variants;
         [HideInInspector] public byte[] animationMatrices;
         [HideInInspector] public byte[] pivotOffsets;
+        [HideInInspector] public byte[] attributes;
     }
 }

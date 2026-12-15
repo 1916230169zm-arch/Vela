@@ -1,9 +1,6 @@
 using System;
 using System.Collections.Generic;
 using UnityEngine;
-#if ENABLE_INPUT_SYSTEM && !ENABLE_LEGACY_INPUT_MANAGER
-using UnityEngine.InputSystem;
-#endif
 
 namespace __NAMESPACE__
 {
@@ -80,24 +77,8 @@ namespace __NAMESPACE__
         }
         private static bool KeyActive(KeyCode code,NativeTrigger trigger)
         {
-            if(code==KeyCode.None)return false;
-#if ENABLE_INPUT_SYSTEM && !ENABLE_LEGACY_INPUT_MANAGER
-            var keyboard=Keyboard.current;
-            if(keyboard==null)return false;
-            string name=code.ToString();
-            if(name.StartsWith("Alpha",StringComparison.Ordinal))name="Digit"+name.Substring(5);
-            if(name=="Return")name="Enter";
-            if(name=="LeftControl")name="LeftCtrl";
-            if(name=="RightControl")name="RightCtrl";
-            if(name=="KeypadEnter")name="NumpadEnter";
-            if(name.StartsWith("Keypad",StringComparison.Ordinal))name="Numpad"+name.Substring(6);
-            Key key;
-            if(!Enum.TryParse(name,true,out key) || key==Key.None)return false;
-            var control=keyboard[key];
-            return trigger==NativeTrigger.KeyHeld?control.isPressed:trigger==NativeTrigger.KeyDown?control.wasPressedThisFrame:control.wasReleasedThisFrame;
-#else
-            return trigger==NativeTrigger.KeyHeld?Input.GetKey(code):trigger==NativeTrigger.KeyDown?Input.GetKeyDown(code):Input.GetKeyUp(code);
-#endif
+            return trigger==NativeTrigger.KeyHeld?NativeSceneInput.Held(code):
+                   trigger==NativeTrigger.KeyDown?NativeSceneInput.Down(code):NativeSceneInput.Up(code);
         }
         private static Quaternion Rotation(Vector3 radians,string order)
         {

@@ -1,0 +1,32 @@
+using System;
+using UnityEngine;
+
+namespace __NAMESPACE__
+{
+    [Serializable] public class NativeMorphInput
+    {
+        public string control,node;
+        public int index;
+        public float scale,offset;
+        [NonSerialized] public float value;
+        [NonSerialized] public bool active;
+    }
+    [RequireComponent(typeof(SkinnedMeshRenderer))]
+    public sealed class NativeMorphControls : MonoBehaviour
+    {
+        public NativeMorphInput[] inputs;
+        SkinnedMeshRenderer target;
+        void OnEnable(){target=GetComponent<SkinnedMeshRenderer>();NativeInteractionUI.NumericInvoked+=Set;}
+        void OnDisable(){NativeInteractionUI.NumericInvoked-=Set;}
+        void Set(NativeInteractionUI ui,string id,string kind,float value){
+            if(ui.gameObject.scene!=gameObject.scene||float.IsNaN(value)||float.IsInfinity(value))return;
+            foreach(var input in inputs)if(input.control==id){
+                input.value=input.scale*value+input.offset;
+                input.active=true;
+            }
+        }
+        void LateUpdate(){
+            foreach(var item in inputs)if(item.active)target.SetBlendShapeWeight(item.index,item.value);
+        }
+    }
+}

@@ -10,6 +10,7 @@ namespace __NAMESPACE__
         public NativeShadowMap depth;
         public float receiverBias,normalBias;
         [Range(0,16)] public float radius=1;
+        [Range(0,12)] public int diskSamples;
         public Renderer[] nonReceivers;
         const string Prefix="_SourceSun___IMPORT_ID__";
         int mask;
@@ -57,6 +58,7 @@ namespace __NAMESPACE__
             Shader.SetGlobalTexture(Prefix+"Map",depth.Depth);
             float size=sun.shadows==LightShadows.Soft?radius:0;
             Shader.SetGlobalVector(Prefix+"Filter",new Vector4(size/depth.width,size/depth.height,receiverBias,normalBias));
+            Shader.SetGlobalVector(Prefix+"Disk",new Vector4(depth.width,depth.height,Mathf.Clamp(diskSamples,0,12),0));
         }
         void OnDisable(){
             Camera.onPreRender-=Bind;

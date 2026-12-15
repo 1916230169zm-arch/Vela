@@ -28,7 +28,7 @@ namespace __NAMESPACE__
         public string id,elementName,page,targetPage,audioKey,disclosureParent;
         public string[] labels,values;
         public string radioGroup,labelFor,placeholder,controlValue;
-        public bool hidden,cssHidden,disabled,disclosure,overlay,closed,nativeRange,modal;
+        public bool hidden,cssHidden,disabled,disclosure,overlay,closed,nativeRange,modal,passThrough;
         public Color accent;
         public bool hasInitialSliderValue;
         public float initialSliderValue;
@@ -92,6 +92,7 @@ namespace __NAMESPACE__
             hidden[elementName]=isHidden;cssHidden[elementName]=cssIsHidden;Display(elementName);
         }
         public string initialPage,mainCanvasElementName,sceneRoute;
+        internal NativeOrbitControls canvasOrbit;
         public NativeSceneLink[] sceneLinks;
         public NativeSceneChoice[] sceneChoices;
         static string nextScene,nextAnchor;
@@ -102,8 +103,43 @@ namespace __NAMESPACE__
         public NativeAnchorBinding[] anchors;
         public NativeScrollBinding[] scrollAreas;
         public string currentPage {get;private set;}
-        public UIDocument Document {get{return GetComponent<UIDocument>();}}
-        public VisualElement MainCanvas {get{return !string.IsNullOrEmpty(mainCanvasElementName)?Document.rootVisualElement?.Q<VisualElement>(mainCanvasElementName):null;}}
+        UIDocument document;
+        public UIDocument Document {get{if(!document)document=GetComponent<UIDocument>();return document;}}
+        public VisualElement MainCanvas {get{
+            if(string.IsNullOrEmpty(mainCanvasElementName))return null;
+            var tree=Document.rootVisualElement;
+            return tree==root?FindControl(mainCanvasElementName):tree?.Q<VisualElement>(mainCanvasElementName);
+        }}
+        public bool EditingText {
+            get {
+                var focused=root?.panel?.focusController?.focusedElement as VisualElement;
+                for(var el=focused;el!=null;el=el.parent)if(el is TextField)return true;
+                return false;
+            }
+        }
+        // Only verified entry sheets, instructional overlays and native
+        // modal dialogs own game input. Decorative HUDs never intercept it.
+        readonly HashSet<string> inputSheets=new HashSet<string>();
+        public bool BlocksGameplay {
+            get {
+                if(!isActiveAndEnabled||root?.panel==null)return false;
+                if(tutorialKeyFrame==Time.frameCount||EditingText)return true;
+                foreach(string id in inputSheets){
+                    if(!metadata.TryGetValue(id,out var row)||row.page!=activeBasePage||
+                       hidden[id]||cssHidden[id]||IsFolded(id))continue;
+                    if(elements[id].resolvedStyle.visibility!=Visibility.Hidden)return true;
+                }
+                return false;
+            }
+        }
+        public bool CanEnterViewport(Vector2 screenPoint){
+            if(BlocksGameplay||OverControl(screenPoint))return false;
+            var canvas=MainCanvas;
+            if(canvas==null)return string.IsNullOrEmpty(mainCanvasElementName);
+            if(canvas.panel==null||canvas.resolvedStyle.visibility==Visibility.Hidden)return false;
+            var point=RuntimePanelUtils.ScreenToPanel(canvas.panel,new Vector2(screenPoint.x,Screen.height-screenPoint.y));
+            return canvas.worldBound.Contains(point);
+        }
         public static string ButtonLabel(Button button)
         {
             if(button==null)return "";
@@ -143,9 +179,12 @@ namespace __NAMESPACE__
         }
         readonly List<KeyRoute> pageKeys=new List<KeyRoute>();
         void RegisterKeys(NativeControlBinding entry){
+            if(entry.modal)inputSheets.Add(entry.elementName);
             if(entry.rules==null)return;
             for(int i=0;i<entry.rules.Length;i++){
                 var rule=entry.rules[i];
+                if(!string.IsNullOrEmpty(rule.target)&&(rule.source=="visible entry overlay"||
+                   rule.kind=="tutorialOpen"||rule.kind=="tutorialClose"))inputSheets.Add(rule.target);
                 var name=rule.@event;if(String.IsNullOrEmpty(name))continue;
                 int separator=name.IndexOf(':');if(separator<0)continue;
                 var kind=name.Substring(0,separator);
@@ -176,10 +215,31 @@ namespace __NAMESPACE__
             });
             foreach(var sound in audioBindings??new NativeAudioBinding[0])if(sound.source)audioByKey[sound.key]=sound;
             root.pickingMode=PickingMode.Ignore;
+            // A canvas inside a scrollable page still owns hits within its visible bounds.
+            // Making it pickable lets the panel resolve clipping and overlaid panels for us.
+            var canvas=MainCanvas;
+            if(canvas!=null){
+                canvas.pickingMode=PickingMode.Position;
+                // Do not let the surrounding page also scroll while zooming.
+                EventCallback<WheelEvent> wheel=ev=>{
+                    if(canvasOrbit&&canvasOrbit.ConsumesWheel)ev.StopPropagation();
+                };
+                canvas.RegisterCallback(wheel);cleanup.Add(()=>canvas.UnregisterCallback(wheel));
+            }
             foreach(var slot in scrollAreas??new NativeScrollBinding[0])BindScroll(slot);
             foreach(var entry in bindings??new NativeControlBinding[0]){
                 var el=FindControl(entry.elementName);if(el==null)continue;
                 metadata[entry.elementName]=entry;elements[entry.elementName]=el;hidden[entry.elementName]=entry.hidden;cssHidden[entry.elementName]=entry.cssHidden;
+                if(entry.passThrough){
+                    el.pickingMode=PickingMode.Ignore;
+                    // Internal parts of sliders, buttons and dropdowns can
+                    // still pick pointers even if the control ignores hits.
+                    // Preserve authored descendants with their own CSS.
+                    if(el is Button||el is DropdownField||el is Slider||el is TextField||el is Toggle)
+                        el.Query<VisualElement>().ForEach(child=>{
+                            if(!child.ClassListContains("native-control"))child.pickingMode=PickingMode.Ignore;
+                        });
+                }
                 RegisterKeys(entry);
                 if(entry.disclosure||entry.overlay)folded[entry.elementName]=entry.closed;
                 if(entry.disabled)el.SetEnabled(false);
@@ -350,7 +410,7 @@ namespace __NAMESPACE__
         }
         void BindSlider(NativeControlBinding item,Slider slider)
         {
-            bool dragging=false,changed=false;var panelRoot=root;
+            int pointer=-1;bool changed=false;var panelRoot=root;
             object initialized;
             if(item.hasInitialSliderValue&&!initializedSliders.TryGetValue(slider,out initialized)){
                 slider.SetValueWithoutNotify(item.initialSliderValue);initializedSliders.Add(slider,new object());
@@ -367,10 +427,15 @@ namespace __NAMESPACE__
                     cleanup.Add(()=>progress.RemoveFromHierarchy());
                 }
             }
-            EventCallback<PointerDownEvent> down=ev=>{dragging=true;changed=false;};
-            Action commit=()=>{if(dragging&&changed)Dispatch(item,"change",slider.value.ToString("R",Format));dragging=false;changed=false;};
-            EventCallback<PointerUpEvent> up=ev=>{if(dragging)slider.schedule.Execute(commit);};
-            EventCallback<PointerCancelEvent> cancel=ev=>commit();
+            EventCallback<PointerDownEvent> down=ev=>{
+                if(pointer<0&&ev.button==0){pointer=ev.pointerId;changed=false;}
+            };
+            Action commit=()=>{
+                bool notify=changed;pointer=-1;changed=false;
+                if(notify)Dispatch(item,"change",slider.value.ToString("R",Format));
+            };
+            EventCallback<PointerUpEvent> up=ev=>{if(pointer==ev.pointerId&&ev.button==0)slider.schedule.Execute(commit);};
+            EventCallback<PointerCancelEvent> cancel=ev=>{if(pointer==ev.pointerId)commit();};
             EventCallback<ChangeEvent<float>> change=ev=>{
                 float v=ev.newValue;
                 if(item.step>0){
@@ -380,11 +445,11 @@ namespace __NAMESPACE__
                 if(progress!=null)progress.style.width=Length.Percent(100*Mathf.InverseLerp(slider.lowValue,slider.highValue,v));
                 if(Mathf.Approximately(v,ev.previousValue))return;
                 string value=v.ToString("R",Format);Dispatch(item,"input",value);item.onSelection.Invoke(value);
-                if(dragging)changed=true;else Dispatch(item,"change",value);
+                if(pointer>=0)changed=true;else Dispatch(item,"change",value);
             };
             slider.RegisterCallback(down,TrickleDown.TrickleDown);panelRoot.RegisterCallback(up,TrickleDown.TrickleDown);
             panelRoot.RegisterCallback(cancel,TrickleDown.TrickleDown);slider.RegisterValueChangedCallback(change);
-            cleanup.Add(()=>{slider.UnregisterCallback(down,TrickleDown.TrickleDown);panelRoot.UnregisterCallback(up,TrickleDown.TrickleDown);
+            cleanup.Add(()=>{pointer=-1;changed=false;slider.UnregisterCallback(down,TrickleDown.TrickleDown);panelRoot.UnregisterCallback(up,TrickleDown.TrickleDown);
                 panelRoot.UnregisterCallback(cancel,TrickleDown.TrickleDown);slider.UnregisterValueChangedCallback(change);});
         }
         public void NotifyWorkerResult(string url){
@@ -423,13 +488,14 @@ namespace __NAMESPACE__
         }
         void Dispatch(NativeControlBinding item,string eventName,string value)
         { DispatchRules(item,eventName,value,-1); }
+        int tutorialKeyFrame=-1;
         void DispatchRules(NativeControlBinding item,string eventName,string value,int ruleIndex)
         {
             bool isChecked=elements[item.elementName] is Toggle source&&source.value;
             int press=item.alternatePress?2:1;
             if(eventName=="click")item.alternatePress=!item.alternatePress;
-            if(item.rules==null)return;
-            int endRule=ruleIndex<0?item.rules.Length:Math.Min(ruleIndex+1,item.rules.Length);
+            int count=item.rules?.Length??0;
+            int endRule=ruleIndex<0?count:Math.Min(ruleIndex+1,count);
             for(int ri=ruleIndex<0?0:ruleIndex;ri<endRule;ri++){
                 var rule=item.rules[ri];
                 if(rule.@event!=eventName||!Allows(rule.guards,value,isChecked)||(rule.press>0&&rule.press!=press))continue;
@@ -455,11 +521,35 @@ namespace __NAMESPACE__
                     continue;
                 }
                 VisualElement el;if(rule.target==null||!elements.TryGetValue(rule.target,out el))continue;
+                if(rule.kind=="tutorialOpen"){
+                    // The same Return or Space key can also advance a card.
+                    // Consume it once, even if another route runs later this frame.
+                    if(!hidden.TryGetValue(rule.target,out bool dismissed)||dismissed)continue;
+                    hidden[rule.target]=true;Display(rule.target);
+                    if(!string.IsNullOrEmpty(rule.value)&&hidden.ContainsKey(rule.value)){
+                        hidden[rule.value]=false;Display(rule.value);
+                        tutorialKeyFrame=Time.frameCount;
+                    }
+                    continue;
+                }
+                if(rule.kind=="tutorialClose"||rule.kind=="tutorialNext"||rule.kind=="tutorialBack"){
+                    if(!hidden.TryGetValue(rule.property,out bool inactive)||inactive||
+                        !hidden.TryGetValue(rule.target,out bool covered)||covered)continue;
+                    if(tutorialKeyFrame==Time.frameCount)continue;
+                    tutorialKeyFrame=Time.frameCount;
+                    if(rule.kind!="tutorialClose"){
+                        if(string.IsNullOrEmpty(rule.value)||!hidden.ContainsKey(rule.value))continue;
+                        hidden[rule.property]=true;Display(rule.property);
+                        hidden[rule.value]=false;Display(rule.value);
+                    }else{hidden[rule.target]=true;Display(rule.target);}
+                    continue;
+                }
                 if(rule.kind=="disclosure"&&folded.ContainsKey(rule.target)){
                     folded[rule.target]=rule.property=="toggle"?!folded[rule.target]:rule.property=="hide";
                     Display(rule.target);
                     foreach(var control in metadata.Values)if(control.disclosureParent==rule.target)Display(control.elementName);
                 }else if(rule.kind=="hidden"||rule.kind=="toggleHidden"){
+                    if(rule.source=="visible entry overlay")tutorialKeyFrame=Time.frameCount;
                     hidden[rule.target]=rule.kind=="hidden"?rule.value=="true":!hidden[rule.target];Display(rule.target);
                 }else if(rule.kind=="disabled")el.SetEnabled(rule.value!="true");
                 else if(rule.kind=="checked"&&el is Toggle box)SetChecked(metadata[rule.target],box,rule.value=="true");
@@ -502,7 +592,7 @@ namespace __NAMESPACE__
             var display=hidden[key]||cssHidden[key]||closed?DisplayStyle.None:DisplayStyle.Flex;
             elements[key].style.display=display;
             if(control.modal){
-                var shade=root.Q<VisualElement>(key+"-scrim");if(shade!=null)shade.style.display=display;
+                var shade=FindControl(key+"-scrim");if(shade!=null)shade.style.display=display;
             }
         }
         void ApplyStyle(string target,string property,string value)
@@ -552,7 +642,7 @@ namespace __NAMESPACE__
                 activeBasePage=basePage;
             }
             foreach(var p in pages){
-                var entry=root.Q<VisualElement>(p.elementName);
+                var entry=FindControl(p.elementName);
                 if(entry!=null)entry.style.display=p.id==basePage?DisplayStyle.Flex:DisplayStyle.None;
             }
             if(anchor!=null&&elements.ContainsKey(anchor.target)){
@@ -581,23 +671,49 @@ namespace __NAMESPACE__
             var pos=RuntimePanelUtils.ScreenToPanel(root.panel,new Vector2(screenPoint.x,Screen.height-screenPoint.y));
             var picked=root.panel.Pick(pos);
             while(picked!=null&&picked!=root){
-                if(picked is Button||picked is DropdownField||picked is Slider||picked is Toggle||picked is TextField||picked.name=="native-detail-camera")return true;
-                if(!string.IsNullOrEmpty(picked.name)&&metadata.TryGetValue(picked.name,out var item)&&!string.IsNullOrEmpty(item.labelFor))return true;
-                if(picked.ClassListContains("unity-base-dropdown"))return true;
+                if(!string.IsNullOrEmpty(mainCanvasElementName)&&picked.name==mainCanvasElementName)return false;
+                if(picked is ScrollView||picked is Button||picked is DropdownField||picked is Slider||picked is Toggle||picked is TextField||picked.name=="native-detail-camera")return true;
+                if(!string.IsNullOrEmpty(picked.name)&&metadata.TryGetValue(picked.name,out var item)&&(item.modal||!string.IsNullOrEmpty(item.labelFor)))return true;
+                if(picked.ClassListContains("unity-base-dropdown")||picked.ClassListContains("native-scrim"))return true;
                 picked=picked.parent;
             }
             return false;
         }
-        void Unbind(){foreach(var release in cleanup)release();cleanup.Clear();audioStatus.Clear();audioByKey.Clear();pageKeys.Clear();activeBasePage=null;elements.Clear();metadata.Clear();folded.Clear();hidden.Clear();cssHidden.Clear();classes.Clear();root=null;}
+        void Unbind(){foreach(var release in cleanup)release();cleanup.Clear();audioStatus.Clear();audioByKey.Clear();pageKeys.Clear();inputSheets.Clear();tutorialKeyFrame=-1;activeBasePage=null;elements.Clear();metadata.Clear();folded.Clear();hidden.Clear();cssHidden.Clear();classes.Clear();root=null;}
         void OnDisable(){Unbind();}
     }
 
-    internal static class NativeSceneInput
+    public static class NativeSceneInput
     {
+        static readonly Dictionary<string,KeyCode> sourceKeys=new Dictionary<string,KeyCode>(StringComparer.Ordinal);
+        public static KeyCode SourceKey(string name){
+            if(string.IsNullOrEmpty(name))return KeyCode.None;
+            if(!sourceKeys.TryGetValue(name,out var code))sourceKeys[name]=code=ParseKey(name);
+            return code;
+        }
+        static KeyCode ParseKey(string name){
+            if(name.Length==4&&name.StartsWith("Key",StringComparison.Ordinal))name=name.Substring(3);
+            if(name.Length==6&&name.StartsWith("Digit",StringComparison.Ordinal))name=name.Substring(5);
+            if(name.Length==1&&name[0]>='0'&&name[0]<='9')return (KeyCode)((int)KeyCode.Alpha0+name[0]-'0');
+            switch(name){
+                case " ":case "Spacebar":return KeyCode.Space;
+                case "ArrowLeft":return KeyCode.LeftArrow;case "ArrowRight":return KeyCode.RightArrow;
+                case "ArrowUp":return KeyCode.UpArrow;case "ArrowDown":return KeyCode.DownArrow;
+                case "ShiftLeft":return KeyCode.LeftShift;case "ShiftRight":return KeyCode.RightShift;
+                case "ControlLeft":return KeyCode.LeftControl;case "ControlRight":return KeyCode.RightControl;
+                case "AltLeft":return KeyCode.LeftAlt;case "AltRight":return KeyCode.RightAlt;
+                case "NumpadAdd":return KeyCode.KeypadPlus;case "NumpadSubtract":return KeyCode.KeypadMinus;
+                case "NumpadDecimal":return KeyCode.KeypadPeriod;case "NumpadEqual":return KeyCode.KeypadEquals;
+            }
+            if(name.StartsWith("Numpad",StringComparison.Ordinal))name="Keypad"+name.Substring(6);
+            if(string.Equals(name,"Enter",StringComparison.OrdinalIgnoreCase))return KeyCode.Return;
+            if(string.Equals(name,"Shift",StringComparison.OrdinalIgnoreCase))return KeyCode.LeftShift;
+            return Enum.TryParse<KeyCode>(name,true,out var key)&&Enum.IsDefined(typeof(KeyCode),key)?key:KeyCode.None;
+        }
 #if ENABLE_INPUT_SYSTEM && !ENABLE_LEGACY_INPUT_MANAGER
-        static UnityEngine.InputSystem.Controls.KeyControl Control(KeyCode code){
-            if(Keyboard.current==null)return null;
-            Key key;
+        // Key mappings survive hot-plug, device controls and key state do not.
+        static readonly Dictionary<KeyCode,Key> keyboardKeys=new Dictionary<KeyCode,Key>();
+        static Key MapKey(KeyCode code){
             var text=code.ToString();
             if(code>=KeyCode.Alpha0 && code<=KeyCode.Alpha9)text="Digit"+((int)code-(int)KeyCode.Alpha0);
             if(code==KeyCode.Return)text="Enter";
@@ -605,7 +721,13 @@ namespace __NAMESPACE__
             else if(code==KeyCode.RightControl)text="RightCtrl";
             else if(code==KeyCode.BackQuote)text="Backquote";
             else if(text.StartsWith("Keypad",StringComparison.Ordinal))text="Numpad"+text.Substring(6);
-            return Enum.TryParse<Key>(text,true,out key)&&key!=Key.None?Keyboard.current[key]:null;
+            return Enum.TryParse<Key>(text,true,out var key)&&Enum.IsDefined(typeof(Key),key)?key:Key.None;
+        }
+        static UnityEngine.InputSystem.Controls.KeyControl Control(KeyCode code){
+            var keyboard=Keyboard.current;
+            if(keyboard==null||code==KeyCode.None)return null;
+            if(!keyboardKeys.TryGetValue(code,out var key))keyboardKeys[code]=key=MapKey(code);
+            return key!=Key.None?keyboard[key]:null;
         }
         public static bool Held(KeyCode c){var k=Control(c);return k!=null&&k.isPressed;}
         public static bool Down(KeyCode c){var k=Control(c);return k!=null&&k.wasPressedThisFrame;}

@@ -293,8 +293,7 @@ namespace __NAMESPACE__ {
                     u.target=sprite.GetComponent<Renderer>();
             }
             foreach(var k in data.shortcuts){
-                string name=k.code.StartsWith("Key")?k.code.Substring(3):k.code.StartsWith("Arrow")?k.code.Substring(5)+"Arrow":k.code;
-                Enum.TryParse(name,true,out k.key);
+                k.key=NativeSceneInput.SourceKey(k.code);
             }
             foreach(var cue in data.cues){
                 if(string.IsNullOrEmpty(cue.texture)||!cue.texture.StartsWith("textures/ui-")||cue.texture.Contains(".."))continue;
