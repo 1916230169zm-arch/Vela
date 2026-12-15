@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Meridian Studio</title>
+<style>
+body{margin:0;background:#142632;font-family:Arial,sans-serif;color:#eaf6fa}
+canvas{display:block}aside{position:absolute;left:40px;top:40px;padding:24px;width:245px;background:#1d3545;border-radius:16px}
+h1{font-size:24px;margin:0 0 16px}button{border:none;color:#092c36;background:#88ebcf;font-size:17px;padding:12px;margin-bottom:12px;width:100%;border-radius:9px}
+div{overflow-y:auto;height:87px;line-height:28px;font-size:15px;color:#c2dde9}p{margin:0}
+</style></head><body>
+<aside><h1>Meridian Studio</h1><button id="switch">Toggle halo</button>
+<div><p>01  /  Brass</p><p>02  /  Sea glass</p><p>03  /  Porcelain</p><p>04  /  Verdigris</p><p>05  /  Amber</p></div></aside>
+<script type="module">
+import * as T from 'three';
+import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
+const scene=new T.Scene(), camera=new T.PerspectiveCamera(35,16/9,.1,100);
+scene.background=new T.Color(0x142632);
+camera.position.set(3.1,4.7,11.2);
+const renderer=new T.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth,innerHeight);
+renderer.shadowMap.enabled=true;
+document.body.append(renderer.domElement);
+const controls=new OrbitControls(camera,renderer.domElement);
+controls.target.set(-.5,1,0);controls.update();
+scene.add(new T.HemisphereLight(0xdbedff,0x776756,1.55));
+const key=new T.DirectionalLight(0xffefd7,3.4);
+key.position.set(3,7,5);key.castShadow=true;key.shadow.mapSize.set(1024,1024);scene.add(key);
+const fill=new T.PointLight(0x84ffd3,28,12);
+fill.position.set(-2,3,-1);scene.add(fill);
+function surface(color,roughness=.4,metalness=.1){
+  return new T.MeshStandardMaterial({color,roughness,metalness});
+}
+function mesh(name,geometry,mat,x,y,z,parent=scene){
+  const model=new T.Mesh(geometry,mat);model.name=name;model.position.set(x,y,z);
+  parent.add(model);model.castShadow=true;model.receiveShadow=true;return model;
+}
+const slate=surface(0x295063),gold=surface(0xf5ba71,.32,.42),tenmoku=surface(0x48afab,.31);
+mesh('Dais',new T.CylinderGeometry(4.6,4.66,.32,96),slate,0,-.17,0);
+const disk=new T.CylinderGeometry(1.02,1.08,.27,64);
+for(let i=-1;i<=1;i++){
+  mesh('Plinth '+i,disk,slate,i*2.6,.14,0);
+  mesh('Rim '+i,new T.TorusGeometry(1.01,.022,8,80),gold,i*2.6,.27,0).rotation.x=Math.PI/2;
+}
+const wheel=new T.Group();wheel.name='Rotor';wheel.position.set(-2.6,1.43,0);scene.add(wheel);
+mesh('Hub',new T.SphereGeometry(.245,32,16),gold,0,0,0,wheel);
+const blade=new T.BoxGeometry(.16,.78,.25);
+for(let i=0;i<9;i++){
+  const a=i*Math.PI*2/9;
+  mesh('Vane '+i,blade,i===0?gold:tenmoku,.63*Math.sin(a),.63*Math.cos(a),0,wheel).rotation.set(.32,0,-a,'ZXY');
+}
+function pattern(repeat,turn,channel){
+  const canvas=document.createElement('canvas');canvas.width=canvas.height=128;
+  const c=canvas.getContext('2d');c.fillStyle='#101010';c.fillRect(0,0,128,128);
+  c.fillStyle='#ffffff';c.fillRect(12,18,60,90);c.fillRect(91,45,22,26);
+  const tex=new T.CanvasTexture(canvas);tex.channel=channel;tex.rotation=turn;
+  tex.center.set(.5,.5);tex.offset.set(.13,.17);tex.repeat.set(...repeat);tex.wrapS=T.RepeatWrapping;tex.wrapT=T.MirroredRepeatWrapping;
+  return tex;
+}
+const enamel=surface(0x2ca7a4,.87,.68);
+enamel.name='Patterned enamel';enamel.roughnessMap=pattern([3,4],.36,0);
+enamel.metalnessMap=pattern([2,3],-.23,0);
+enamel.emissiveMap=pattern([7,4],.55,1);enamel.emissive.set(0xcc6439);
+const globe=new T.SphereGeometry(.85,64,48),uv1=globe.getAttribute('uv').clone();
+for(let i=0;i<uv1.count;i++)uv1.setXY(i,uv1.getY(i),1-uv1.getX(i));
+globe.setAttribute('uv1',uv1);
+const orb=mesh('Enamel',globe,enamel,0,1.51,0);
+const halo=mesh('Halo',new T.TorusGeometry(1.25,.046,16,96),gold,0,1.52,0);
+document.getElementById('switch').addEventListener('click',()=>{halo.visible=!halo.visible;});
+const lift=mesh('Lift',new T.IcosahedronGeometry(.79,0),gold,2.6,.35,0);
+const satellite=mesh('Satellite',new T.SphereGeometry(.18,24,16),tenmoku,2.6,2.61,0);
+let epoch;
+function frame(ms){
+  epoch??=ms;
+  const t=(ms-epoch)/1000;
+  wheel.rotation.z=-t*Math.PI/3;
+  orb.position.y=1.5+.21*Math.sin(t*Math.PI/2);
+  lift.position.y=.35+1.05*Math.min(1,t/12);
+  satellite.position.x=2.6+.83*Math.sin(Math.max(0,t-18)*Math.PI/4);
+  renderer.render(scene,camera);requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script></body></html>
