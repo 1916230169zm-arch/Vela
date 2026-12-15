@@ -16,7 +16,7 @@ namespace __NAMESPACE__
     [Serializable] internal sealed class CGeometry
     {
         public string id,name,topology;
-        public CSpan position,normal,uv,color,index;
+        public CSpan position,normal,uv,uv1,color,shadowColor,index;
         public int customInstances;
         public NativeInstanceStream[] instanceAttributes;
         public CGroup[] groups;
@@ -31,11 +31,12 @@ namespace __NAMESPACE__
         public bool deferredFog;
         public float emissiveIntensity,opacity,alphaTest,polygonOffsetFactor,polygonOffsetUnits,shadowFraction;
         public bool transparent,vertexColors,flipY,depthWrite,bakedSurface,additive,noColorWrite;
-        public int side,wrapS,wrapT;
+        public int side,shadowSide,wrapS,wrapT;
     }
     [Serializable] internal sealed class CShadow
     {
         public bool enabled,soft,manualUpdates;
+        public int diskSamples;
         public float updateInterval;
         public int width,height;
         public float bias,normalBias,intensity,near,far,radius;
@@ -68,7 +69,7 @@ namespace __NAMESPACE__
         public float[] sky,ground,equator,horizon,glossSky,glossGround,glossEquator;
     }
     [Serializable] internal sealed class CFog { public string type;public float[] color;public float density,near,far; }
-    [Serializable] internal sealed class CComposite { public int side; public float range; public CSpan samples; public CBloom bloom; public CVolume volume; public NativeInstanceProgram display; }
+    [Serializable] internal sealed class CComposite { public int side; public float range,vignette; public float[] screenGain; public CSpan samples; public CBloom bloom; public CVolume volume; public NativeInstanceProgram display; public NativeComposite.ExposureMeter meter; public NativeComposite.Spatial spatial; public NativeComposite.Ambient ambient; }
     [Serializable] internal sealed class CScene
     {
         public int version; public bool navigationPage;
@@ -79,7 +80,10 @@ namespace __NAMESPACE__
         public NativeTimeline.Data timeline;
         public NativeWorkerChannel[] workerChannels;
         public NativeSky nativeSky;
-        public NativeAtmosphere nativeAtmosphere; public CComposite nativeComposite;
+        [Serializable] public class PhysicalSky { public bool enabled; public float thickness; public float[] ground; }
+        public PhysicalSky physicalSky;
+        public bool singleSample; public NativeAtmosphere nativeAtmosphere; public CComposite nativeComposite;
+        public NativePostChain.Spec[] postPasses;
         public ObservedTrackData[] observedMotion; public string observedStart;
     }
 #pragma warning restore 0649
@@ -177,11 +181,12 @@ namespace __NAMESPACE__
             private readonly BinaryReader reader;
             private readonly Dictionary<string,Transform> nodes=new Dictionary<string,Transform>();
             private readonly Dictionary<string,NativePlanarReflection> mirrors=new Dictionary<string,NativePlanarReflection>();
-            private readonly Dictionary<string,Texture2D> programTextures=new Dictionary<string,Texture2D>();
+            private readonly Dictionary<string,Texture> programTextures=new Dictionary<string,Texture>();
             private readonly Dictionary<string,CGeometry> specs=new Dictionary<string,CGeometry>();
             private readonly Dictionary<string,Mesh> meshes=new Dictionary<string,Mesh>();
             private readonly Dictionary<string,Material> mats=new Dictionary<string,Material>();
             private readonly HashSet<string> shadowOnlyMaterials=new HashSet<string>();
+            private readonly Dictionary<Material,Material> casterVariants=new Dictionary<Material,Material>();
             private readonly string output,Source;
             private int viewLayers=1;
             private readonly Dictionary<string,string> materialLabels=new Dictionary<string,string>();
@@ -418,7 +423,25 @@ namespace __NAMESPACE__
                 {
                     var a=new Vector2[verts.Length];for(int i=0;i<a.Length;i++)a[i]=new Vector2(uv[2*i],uv[2*i+1]);m.uv=a;
                 }
+                // Three uv1 is Unity's second set (TEXCOORD1 / Mesh.uv2).
+                if(g.uv1?.count==2*verts.Length){
+                    var secondary=Floats(g.uv1);
+                    var a=new Vector2[verts.Length];
+                    for(int i=0;i<a.Length;i++)a[i]=new Vector2(secondary[2*i],secondary[2*i+1]);
+                    m.uv2=a;
+                }
                 var colors=Floats(g.color);
+                // RGB radiance with the single shadow-casting sun removed.
+                // A separate vertex stream leaves color and both UV sets editable.
+                if(g.shadowColor!=null&&g.shadowColor.count!=0){
+                    if(g.shadowColor.count!=3*verts.Length)
+                        throw new InvalidDataException("顶点阴影采样数量与网格不匹配。");
+                    var baseLight=Floats(g.shadowColor);
+                    var shadow=new List<Vector3>(verts.Length);
+                    for(int k=0;k<baseLight.Length;k+=3)
+                        shadow.Add(new Vector3(baseLight[k],baseLight[k+1],baseLight[k+2]));
+                    m.SetUVs(2,shadow);
+                }
                 if(colors!=null&&(colors.Length==verts.Length*3||colors.Length==verts.Length*4))
                 {
                     var values=new Color[verts.Length];
@@ -459,6 +482,23 @@ namespace __NAMESPACE__
                 meshes.Add(key,m);
                 return m;
             }
+            // A proxy with both framebuffer writes disabled can still cast
+            // shadows. Keep its camera settings off the shadow depth pass.
+            // Clone per material, since a non-caster can share the same asset.
+            Material CasterVariant(Material source){
+                if(!source||!source.HasProperty("_ZWrite")||!source.HasProperty("_ShadowCull"))return source;
+                if(casterVariants.TryGetValue(source,out var variant))return variant;
+                variant=new Material(source){name=source.name+" (shadow depth)"};
+                variant.SetFloat("_ZWrite",1);
+                if(variant.HasProperty("_Cull"))variant.SetFloat("_Cull",source.GetFloat("_ShadowCull"));
+                if(variant.HasProperty("_ColorMask"))variant.SetFloat("_ColorMask",15);
+                if(variant.HasProperty("_SrcBlend"))variant.SetFloat("_SrcBlend",(float)BlendMode.One);
+                if(variant.HasProperty("_DstBlend"))variant.SetFloat("_DstBlend",(float)BlendMode.Zero);
+                variant.renderQueue=(int)RenderQueue.Geometry;
+                AssetDatabase.CreateAsset(variant,materialDirectory+"/ShadowDepth-"+casterVariants.Count+".mat");
+                casterVariants.Add(source,variant);
+                return variant;
+            }
             private void MakeRenderable(CNode n,GameObject obj)
             {
                 CGeometry spec;
@@ -475,7 +515,10 @@ namespace __NAMESPACE__
                     mat=mat?mat:fallback;
                     materials[i]=mat;
                 }
+                bool shadowOnly=n.castShadow&&n.materials?.Length>0&&Array.TrueForAll(n.materials,shadowOnlyMaterials.Contains);
                 bool translated=NativeInstanceProgramBuilder.TryBuild(n,Source,output,Floats,programTextures,mesh,out var expanded,out var programMaterial);
+                if(shadowOnly&&!translated)
+                    for(int i=0;i<materials.Length;i++)materials[i]=CasterVariant(materials[i]);
                 if(translated)
                 {
                     mesh=expanded;
@@ -511,7 +554,7 @@ namespace __NAMESPACE__
                     if(n.instanceCycles?.Length==n.instances.count*3)inst.cycles=n.instanceCycles;
                     if(n.instanceSampleRate>0)inst.sampleRate=n.instanceSampleRate;
                     inst.enabled=!n.materialHidden&&(n.layers & viewLayers)!=0;
-                    inst.castShadow=n.castShadow;inst.receiveShadow=n.receiveShadow;return;
+                    inst.castShadow=n.castShadow;inst.shadowsOnly=shadowOnly;inst.receiveShadow=n.receiveShadow;return;
                 }
                 if(n.billboard!=null&&n.billboard.center!=null&&n.billboard.center.Length==2)obj=NativeSprite.CreateVisual(obj,n.billboard);
                 obj.AddComponent<MeshFilter>().sharedMesh=mesh;
@@ -521,7 +564,30 @@ namespace __NAMESPACE__
                 renderer.enabled=(!n.materialHidden||animatedVisibility)&&(n.layers & viewLayers)!=0;
                 renderer.forceRenderingOff=animatedVisibility;
                 renderer.sharedMaterials=materials;
+                if(translated&&!string.IsNullOrEmpty(n.program.gpuLayout)){
+                    var program=n.program;
+                    int stride=0,channel=0;
+                    foreach(var stream in program.streams)stride+=stream.itemSize;
+                    var packed=new float[checked(stride*program.count)];
+                    foreach(var stream in program.streams){
+                        var values=Floats(stream.values);
+                        for(int i=0,k=0;i<program.count;i++)
+                            for(int j=0;j<stream.itemSize;j++)
+                                packed[i*stride+channel+j]=values[k++];
+                        channel+=stream.itemSize;
+                    }
+                    var data=ScriptableObject.CreateInstance<CaptureInstanceData>();
+                    data.name="GPU attributes "+n.id;
+                    data.attributes=new byte[packed.Length*4];
+                    Buffer.BlockCopy(packed,0,data.attributes,0,data.attributes.Length);
+                    runtimeBank.Add(data,data.attributes.Length);
+                    var draw=obj.AddComponent<NativeStreamInstances>();
+                    draw.data=data;draw.count=program.count;draw.stride=stride;
+                    draw.clustered=program.clustered&&stride==4;
+                }
                 if(translated && n.program.animated)obj.AddComponent<NativeInstanceClock>();
+                if(translated && Array.Exists(materials,m=>m&&m.HasProperty("_TuUseSourceVP")))
+                    obj.AddComponent<NativeCameraRays>();
                 NativePlanarReflection.Attach(renderer);
                 if(translated&&n.program.planar?.localProjection==true&&obj.TryGetComponent(out NativePlanarReflection localMirror)){
                     localMirror.localProjection=true;
@@ -530,6 +596,7 @@ namespace __NAMESPACE__
                 if(translated&&n.program.planar?.rawProjection==true&&obj.TryGetComponent(out NativePlanarReflection projected)){
                     var pass=n.program.planar;
                     projected.rawProjection=true;
+                    projected.useMipMaps=n.program.mirrorMips;
                     projected.flipVertical=pass.flipVertical;
                     projected.requiresSceneDepth=n.program.needsDepth;
                     if(!string.IsNullOrEmpty(pass.root))nodes.TryGetValue(pass.root,out projected.reflectionRoot);
@@ -548,7 +615,6 @@ namespace __NAMESPACE__
                 // A depth-only occluder must still enter the camera depth pass.
                 // Only suppress camera draws when every slot writes neither
                 // color nor depth, leaving the geometry as an editable caster.
-                bool shadowOnly=n.castShadow&&n.materials?.Length>0&&Array.TrueForAll(n.materials,shadowOnlyMaterials.Contains);
                 renderer.shadowCastingMode=shadowOnly?ShadowCastingMode.ShadowsOnly:n.castShadow?ShadowCastingMode.On:ShadowCastingMode.Off;
                 renderer.receiveShadows=n.receiveShadow;
                 renderer.lightProbeUsage=LightProbeUsage.Off;
@@ -675,7 +741,7 @@ namespace __NAMESPACE__
                     }
                     if(!n.receiveShadow&&r)ignore.Add(r);
                     foreach(var m in r?r.sharedMaterials:batch.materials){
-                        if(!m||!m.HasProperty("_SunReceiver")||m.GetFloat("_ShadowFraction")>0||
+                        if(!m||!m.HasProperty("_SunReceiver")||
                            m.IsKeywordEnabled("THREE_LIVE_PLANAR")||m.IsKeywordEnabled("THREE_SOURCE_VIEW"))return;
                         if(n.receiveShadow)receive.Add(m);
                         materials.Add(m);
@@ -692,6 +758,7 @@ namespace __NAMESPACE__
                 var binder=light.gameObject.AddComponent<NativeDirectionalDepth>();
                 binder.depth=depth;binder.receiverBias=sh.bias;binder.normalBias=sh.normalBias;
                 binder.radius=Mathf.Max(0,sh.radius);binder.nonReceivers=ignore.ToArray();
+                binder.diskSamples=sh.diskSamples;
                 foreach(var m in materials){
                     m.EnableKeyword("THREE_NATIVE_SUN");
                     EditorUtility.SetDirty(m);
@@ -717,7 +784,13 @@ namespace __NAMESPACE__
                     light.shadows=(!configured||sh.soft)?LightShadows.Soft:LightShadows.Hard;
                     if(configured){
                         light.shadowStrength=Mathf.Clamp01(sh.intensity);
-                        light.shadowCustomResolution=Mathf.Clamp(Mathf.ClosestPowerOfTwo(Mathf.Max(sh.width,sh.height)),128,4096);
+                        int atlas=Mathf.Max(sh.width,sh.height);
+                        // A soft directional map covers more than one source texel
+                        // per sample. Respect its footprint on large square atlases.
+                        if(light.type==LightType.Directional&&sh.soft&&sh.radius>1&&
+                           sh.width==sh.height&&atlas>=4096)
+                            atlas=Mathf.RoundToInt(atlas/Mathf.Min(2f,sh.radius));
+                        light.shadowCustomResolution=Mathf.Clamp(Mathf.ClosestPowerOfTwo(atlas),128,4096);
                         light.shadowNearPlane=Mathf.Max(.01f,sh.near);
                     }
                     // Unity bias is in texels. Three's depth offset is normalized, normalBias in world units.
@@ -733,7 +806,7 @@ namespace __NAMESPACE__
                                 reach=Mathf.Min(reach,view.camera.far);
                         span=Mathf.Max(span,reach);
                     }
-                    float texels=configured?sh.width/Mathf.Max(.01f,span):0;
+                    float texels=configured?light.shadowCustomResolution/Mathf.Max(.01f,span):0;
                     light.shadowBias=configured?Mathf.Clamp(-sh.bias*(sh.far-sh.near)*texels,.015f,2):.035f;
                     light.shadowNormalBias=configured?Mathf.Clamp(sh.normalBias*texels,.015f,2):.035f;
                 }
@@ -776,9 +849,11 @@ namespace __NAMESPACE__
                 mainCamera.enabled=true;mainCamera.gameObject.SetActive(true);mainCamera.tag="MainCamera";
                 if(needsDepth)mainCamera.depthTextureMode|=DepthTextureMode.Depth;
                 NativePipeline.SetupCamera(mainCamera,needsDepth);
+                if(doc.singleSample&&!NativePipeline.Asset)mainCamera.allowMSAA=false;
                 if(mainCamera.GetComponent<AudioListener>()==null)mainCamera.gameObject.AddComponent<AudioListener>();
                 var grade=doc.nativeComposite;
-                if(grade!=null && grade.side>1 && (!NativePipeline.Asset||NativePipeline.Supported)){
+                bool livePost=!NativePipeline.Asset&&NativePostChain.Install(mainCamera,doc.postPasses,Source,materialDirectory);
+                if((!livePost||doc.postPasses[0].beforeGrade)&&grade!=null && grade.side>1 && (!NativePipeline.Asset||NativePipeline.Supported)){
                     var bytes=Bytes(grade.samples,1);
                     if(grade.side>64 || grade.range<=0 || bytes==null || bytes.Length!=4*grade.side*grade.side*grade.side)
                         throw new InvalidDataException("最终画面调色表数据无效。");
@@ -793,9 +868,41 @@ namespace __NAMESPACE__
                         if(!shader)throw new InvalidDataException("最终画面调色着色器缺失。");
                         var material=new Material(shader){name="Source color grade"};
                         material.SetTexture("_Grade",lut);material.SetVector("_Domain",new Vector4(grade.range,grade.side,0,0));
+                        if(grade.screenGain?.Length==144){
+                            var gain=new Texture2D(16,9,TextureFormat.RGBAHalf,false,true){
+                                name="Measured screen gain",wrapMode=TextureWrapMode.Clamp,filterMode=FilterMode.Bilinear
+                            };
+                            gain.SetPixels(Array.ConvertAll(grade.screenGain,v=>new Color(v,v,v,1)));
+                            gain.Apply(false);
+                            AssetDatabase.CreateAsset(gain,materialDirectory+"/ScreenGain.asset");
+                            material.SetTexture("_ScreenGain",gain);
+                        }
+                        if(grade.vignette>0)material.SetFloat("_Vignette",Mathf.Clamp01(grade.vignette));
                         AssetDatabase.CreateAsset(material,materialDirectory+"/ColorGrade.mat");
-                        NativeCompositeBuilder.Install(mainCamera,material,grade.bloom,grade.volume,Source,nodes);
+                        NativeCompositeBuilder.Install(mainCamera,material,grade.bloom,grade.volume,Source,nodes,grade.meter);
                         NativeCompositeBuilder.Display(mainCamera,grade.display,Source,materialDirectory,Floats);
+                        string profile=Disk(Source+"/source-tone.bytes");
+                        var composite=mainCamera.GetComponent<NativeComposite>();
+                        if(composite&&!composite.display){
+                            if(grade.spatial!=null)composite.spatial=grade.spatial;
+                            if(grade.ambient!=null&&grade.ambient.Valid)composite.ambient=grade.ambient;
+                        }
+                        if(composite&&!composite.display&&File.Exists(profile)&&new FileInfo(profile).Length==195){
+                            composite.toneProfile=File.ReadAllBytes(profile);
+                            composite.toneStrength=.82f;
+                        }
+                    }
+                }
+                if(string.IsNullOrEmpty(doc.nativeSky?.map) && doc.physicalSky?.enabled==true && !NativePipeline.HighDefinition){
+                    var atmosphere=Shader.Find("Skybox/Procedural");
+                    if(atmosphere && atmosphere.isSupported){
+                        var sky=new Material(atmosphere){name="Atmosphere"};
+                        sky.SetFloat("_AtmosphereThickness",Mathf.Clamp(doc.physicalSky.thickness,0,5));
+                        if(doc.physicalSky.ground!=null && doc.physicalSky.ground.Length>=3)
+                            sky.SetColor("_GroundColor",Linear(doc.physicalSky.ground,Color.gray).gamma);
+                        AssetDatabase.CreateAsset(sky,materialDirectory+"/Skybox.mat");
+                        RenderSettings.skybox=sky;
+                        mainCamera.clearFlags=CameraClearFlags.Skybox;
                     }
                 }
                 if(doc.nativeSky!=null){

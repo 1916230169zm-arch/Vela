@@ -18,7 +18,7 @@ namespace __NAMESPACE__
     {
         public string id,key,parent,kind,label,page,target,align,visibility,textValue,image,audioKey,disclosureParent,accessible,fit,fontFamily;
         public bool visible,flow,bold,hiddenAttr,cssHidden,disabled,@checked,disclosure,closed,overlay,@fixed,scrollY,scrollX,clip;
-        public bool rich,italic,wrap,run,nativeRange,sideways,modal,positioned;
+        public bool rich,italic,wrap,run,nativeRange,sideways,modal,positioned,passThrough;
         public Color scrim;
         public float x,y,w,h,fontSize,min,max,value,step,borderWidth,radius,opacity,spacing;
         public float clientW,clientH,scrollW,scrollH,offsetX,offsetY;
@@ -129,6 +129,7 @@ namespace __NAMESPACE__
                 if(!string.IsNullOrEmpty(e.radioGroup))el.SetAttributeValue("class","native-control native-radio");
                 if(kind=="Toggle")el.SetAttributeValue("value",e.@checked?"true":"false");
                 if(kind=="Label"||kind=="VisualElement")el.SetAttributeValue("picking-mode",string.IsNullOrEmpty(e.labelFor)?"Ignore":"Position");
+                if(e.passThrough)el.SetAttributeValue("picking-mode","Ignore");
                 if(e.kind=="audio"&&!string.IsNullOrEmpty(e.audioKey)){
                     el.SetAttributeValue("class","native-control native-audio");
                     var play=Tag("Button",name+"-play","audio-play");play.SetAttributeValue("text","▶");play.SetAttributeValue("tooltip","__VELA_Play__");
@@ -163,7 +164,7 @@ namespace __NAMESPACE__
                 el.SetAttributeValue("style",style);
                 var choices=e.choices??new NativeWebChoice[0];
                 bindings.Add(new NativeControlBinding{id=e.id,elementName=name,page=e.page,targetPage=e.target,hidden=e.hiddenAttr,audioKey=e.audioKey,modal=e.modal,
-                    cssHidden=e.cssHidden,disabled=e.disabled,disclosure=e.disclosure,overlay=e.overlay,closed=e.closed,disclosureParent=e.disclosureParent,
+                    cssHidden=e.cssHidden,disabled=e.disabled,disclosure=e.disclosure,overlay=e.overlay,closed=e.closed,disclosureParent=e.disclosureParent,passThrough=e.passThrough,
                     labelFor=e.labelFor,radioGroup=e.radioGroup,controlValue=e.textValue,placeholder=e.placeholder,
                     step=e.step,min=e.min,nativeRange=e.nativeRange,accent=e.accent,
                     hasInitialSliderValue=e.kind=="slider",initialSliderValue=e.value,labels=choices.Select(c=>c.label).ToArray(),

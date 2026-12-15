@@ -17,23 +17,7 @@ namespace __NAMESPACE__
             public NativeNumberToken[] expression,condition;
         }
 #pragma warning restore 0649
-        internal static KeyCode Key(string input)
-        {
-            if(string.IsNullOrEmpty(input))return KeyCode.None;
-            if(input.StartsWith("Key",StringComparison.Ordinal) && input.Length==4)input=input.Substring(3);
-            if(input.StartsWith("Digit",StringComparison.Ordinal) && input.Length==6)input=input.Substring(5);
-            if(input.Length==1 && char.IsDigit(input[0]))input="Alpha"+input;
-            switch(input){
-                case " ":case "Spacebar":return KeyCode.Space;
-                case "ArrowLeft":return KeyCode.LeftArrow;case "ArrowRight":return KeyCode.RightArrow;
-                case "ArrowUp":return KeyCode.UpArrow;case "ArrowDown":return KeyCode.DownArrow;
-                case "Enter":return KeyCode.Return;case "ShiftLeft":return KeyCode.LeftShift;case "ShiftRight":return KeyCode.RightShift;
-                case "ControlLeft":return KeyCode.LeftControl;case "ControlRight":return KeyCode.RightControl;
-                case "AltLeft":return KeyCode.LeftAlt;case "AltRight":return KeyCode.RightAlt;
-            }
-            KeyCode key;
-            return Enum.TryParse(input,true,out key)?key:KeyCode.None;
-        }
+        internal static KeyCode Key(string input)=>NativeSceneInput.SourceKey(input);
         public static void Install(string source,string output,Dictionary<string,Transform> nodes)
         {
             string file=Path.Combine(source,"object-actions.json");

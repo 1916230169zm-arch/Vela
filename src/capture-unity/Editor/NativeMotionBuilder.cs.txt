@@ -11,7 +11,7 @@ namespace __NAMESPACE__
     {
 #pragma warning disable 0649
         [Serializable] sealed class Viewport { public int viewportWidth,viewportHeight; }
-        [Serializable] sealed class Manifest { public int version; public float step,duration; public string wrap,startControl; public bool reverseWrap,lockPointerOnStart; public string[] initialToggles; public Track[] tracks; public Control[] controls; public ContactTrack[] contactTracks; }
+        [Serializable] sealed class Manifest { public int version; public float step,duration; public string wrap,startControl; public bool reverseWrap,lockPointerOnStart; public string[] initialToggles; public Track[] tracks; public Control[] controls; public ContactTrack[] contactTracks; public NativeFreeCamera.Profile freeCamera; public NativeCharacterMotor.Profile character; }
         [Serializable] sealed class ContactTrack {public string surface,node,property;public float[] samples;}
         [Serializable] sealed class Track { public string node; public float[] p,q; public bool direct,mergeAliases,normalizeSpeed; }
         [Serializable] sealed class Control { public string input,mode,modifier,gate,toggleKey; public bool toggleOn; public int button; public float pathRate,response,min,max,sampleStep; public Effect[] tracks; }
@@ -24,7 +24,7 @@ namespace __NAMESPACE__
             if(data!=null && (data.Length%stride!=0 || data.Any(v=>!Finite(v))))throw new InvalidDataException("移动轨道包含无效的位姿数据。");
         }
         static bool HasVector(float[] v){return v!=null && v.Length==3;}
-        static void SetLegacyMouseAxes(NativeMotionPlayback player){
+        static void SetLegacyMouseAxes(ref string mouseX,ref string mouseY,ref Vector2 mouseUnits){
             var settings=AssetDatabase.LoadAllAssetsAtPath("ProjectSettings/InputManager.asset").FirstOrDefault();
             if(!settings)return;
             var axes=new SerializedObject(settings).FindProperty("m_Axes");
@@ -36,8 +36,8 @@ namespace __NAMESPACE__
                 float scale=entry.FindPropertyRelative("sensitivity").floatValue;
                 if(string.IsNullOrEmpty(name) || Mathf.Abs(scale)<1e-6f)continue;
                 float units=(entry.FindPropertyRelative("invert").boolValue?-1f:1f)/scale;
-                if(axis==0 && string.IsNullOrEmpty(player.legacyMouseX)){player.legacyMouseX=name;player.legacyMouseUnits.x=units;}
-                if(axis==1 && string.IsNullOrEmpty(player.legacyMouseY)){player.legacyMouseY=name;player.legacyMouseUnits.y=units;}
+                if(axis==0 && string.IsNullOrEmpty(mouseX)){mouseX=name;mouseUnits.x=units;}
+                if(axis==1 && string.IsNullOrEmpty(mouseY)){mouseY=name;mouseUnits.y=units;}
             }
         }
         public static void Install(string source,Dictionary<string,Transform> nodes,Camera mainCamera)
@@ -47,6 +47,24 @@ namespace __NAMESPACE__
             var input=JsonUtility.FromJson<Manifest>(File.ReadAllText(path));
             if(input==null || input.version!=1 || !Finite(input.step) || input.step<=0 || !Finite(input.duration) || input.duration<0)
                 throw new InvalidDataException("移动轨道的采样时间无效。");
+            // JsonUtility may instantiate an empty nested profile even when its
+            // property was absent. Only an explicitly bound actor owns input.
+            if(!string.IsNullOrEmpty(input.character?.node)){
+                var responsive=input.character.responsive;
+                if(responsive!=null&&responsive.pointerLock)
+                    SetLegacyMouseAxes(ref responsive.legacyMouseX,ref responsive.legacyMouseY,ref responsive.legacyMouseUnits);
+                NativeCharacterMotor.Install(input.character,nodes,mainCamera);
+                return;
+            }
+            var free=input.freeCamera;
+            if(free!=null&&!string.IsNullOrEmpty(free.node)&&nodes.TryGetValue(free.node,out var eye)&&
+                eye.TryGetComponent<Camera>(out var camera)&&camera==mainCamera&&free.keys?.Length>0&&
+                free.buttons?.Length>0&&free.step>0&&Finite(free.step)&&Finite(free.lookX)&&Finite(free.lookY)){
+                free.BindKeys();
+                var controller=camera.gameObject.AddComponent<NativeFreeCamera>();
+                controller.profile=free;
+                controller.CentreBookmark();
+            }
             var tracks=new List<MotionTrack>();
             var indices=new Dictionary<string,int>();
             Func<string,int> index=node=>{
@@ -117,7 +135,7 @@ namespace __NAMESPACE__
             player.sampleInterval=input.step;player.duration=input.duration;player.sourceCamera=mainCamera;
             player.reverseWrap=input.reverseWrap;player.lockPointerOnStart=input.lockPointerOnStart;player.startControl=input.startControl;
             player.initialToggles=(input.initialToggles??new string[0]).Select(NativeObjectActionBuilder.Key).Where(k=>k!=KeyCode.None).ToArray();
-            if(input.lockPointerOnStart)SetLegacyMouseAxes(player);
+            if(input.lockPointerOnStart)SetLegacyMouseAxes(ref player.legacyMouseX,ref player.legacyMouseY,ref player.legacyMouseUnits);
             if(!Enum.TryParse(input.wrap,true,out player.ending))player.ending=MotionEnd.Hold;
             foreach(var entry in input.contactTracks??Array.Empty<ContactTrack>()){
                 if(entry.samples==null||entry.samples.Length<2||

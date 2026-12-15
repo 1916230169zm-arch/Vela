@@ -42,7 +42,7 @@ namespace __NAMESPACE__
                 if(u.buffer=="color")component.colorSampler=u.property;
                 else if(u.buffer=="halo")component.haloSampler=u.property;
                 else if(!string.IsNullOrEmpty(u.texture)||u.pixels?.count>0){
-                    Texture2D texture;
+                    Texture texture;
                     try{texture=NativeInstanceProgramBuilder.ReadTexture(u,source,read);}
                     catch(Exception e) when(e is IOException||e is InvalidDataException||e is UnauthorizedAccessException){
                         UnityEngine.Object.DestroyImmediate(m);
@@ -96,10 +96,15 @@ namespace __NAMESPACE__
             camera.depthTextureMode|=DepthTextureMode.Depth;
             camera.allowHDR=true;
         }
-        public static void Install(Camera camera,Material grade,CBloom bloom,CVolume volume,string source,Dictionary<string,Transform> nodes)
+        public static void Install(Camera camera,Material grade,CBloom bloom,CVolume volume,string source,Dictionary<string,Transform> nodes,NativeComposite.ExposureMeter meter=null)
         {
             var component=camera.gameObject.AddComponent<NativeComposite>();
             component.grade=grade;
+            if(meter!=null&&meter.Valid&&grade.passCount>=8){
+                component.meter=meter;
+                component.adaptiveExposure=true;
+                camera.allowHDR=true;
+            }
             Volume(camera,component,volume,source,nodes);
             // JsonUtility may deserialize an omitted nested object as an empty value.
             if(bloom==null||(bloom.intensity==0&&(bloom.curve==null||bloom.curve.Length==0)&&

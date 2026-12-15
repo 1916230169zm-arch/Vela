@@ -8,7 +8,9 @@ namespace __NAMESPACE__
 {
     internal static class NativeSkinBuilder
     {
-        [Serializable] private sealed class RigSet { public int version; public Skin[] skins; }
+        [Serializable] private sealed class RigSet { public int version; public Skin[] skins; public Morph[] morphs; }
+        [Serializable] sealed class Morph { public string node; public int count; public Shape[] shapes; }
+        [Serializable] sealed class Shape { public string name; public int position,normal; public float weight; }
         [Serializable] internal sealed class Skin { public string node; public string[] bones; public int count,binds,indices,weights; }
         public static void Install(string source,Dictionary<string,Transform> nodes)
         {
@@ -18,10 +20,42 @@ namespace __NAMESPACE__
             if(rigs==null || rigs.version!=1 || rigs.skins==null)throw new InvalidDataException("蒙皮数据格式无效。");
             var binary=File.ReadAllBytes(Path.Combine(source,"native-skins.bytes"));
             foreach(var skin in rigs.skins)InstallSkin(skin,nodes,binary);
+            if(rigs.morphs!=null)foreach(var record in rigs.morphs)InstallMorph(record,nodes[record.node],binary);
         }
         private static void Check(byte[] data,int offset,long count)
         {
             if(offset<0||count<0||(long)offset+count>data.LongLength)throw new InvalidDataException("动画二进制数据超出文件范围。");
+        }
+        static Vector3[] Stream(byte[] data,int offset,int count){
+            Check(data,offset,count*12L);
+            var values=new float[count*3];Buffer.BlockCopy(data,offset,values,0,count*12);
+            var result=new Vector3[count];
+            for(int i=0,k=0;i<count;i++,k+=3)result[i]=new Vector3(values[k],values[k+1],values[k+2]);
+            return result;
+        }
+        static void InstallMorph(Morph record,Transform t,byte[] data){
+            var r=t.GetComponent<SkinnedMeshRenderer>();
+            var filter=t.GetComponent<MeshFilter>();var former=t.GetComponent<MeshRenderer>();
+            var mesh=r?r.sharedMesh:filter?filter.sharedMesh:null;
+            if(!mesh||mesh.vertexCount!=record.count||(!r&&!former))throw new InvalidDataException("变形目标的顶点数与网格不一致。");
+            var bounds=mesh.bounds;
+            foreach(var shape in record.shapes){
+                var delta=Stream(data,shape.position,record.count);
+                var normal=shape.normal<0?null:Stream(data,shape.normal,record.count);
+                mesh.AddBlendShapeFrame(shape.name,100,delta,normal,null);
+                var extent=Vector3.zero;
+                foreach(var v in delta)extent=Vector3.Max(extent,new Vector3(Mathf.Abs(v.x),Mathf.Abs(v.y),Mathf.Abs(v.z)));
+                bounds.Expand(extent*2);
+            }
+            EditorUtility.SetDirty(mesh);
+            if(!r){
+                var mats=former.sharedMaterials;var cast=former.shadowCastingMode;
+                bool receive=former.receiveShadows,visible=former.enabled;
+                UnityEngine.Object.DestroyImmediate(former);UnityEngine.Object.DestroyImmediate(filter);
+                r=t.gameObject.AddComponent<SkinnedMeshRenderer>();r.sharedMesh=mesh;r.sharedMaterials=mats;
+                r.enabled=visible;r.shadowCastingMode=cast;r.receiveShadows=receive;r.localBounds=bounds;
+            }else{bounds.Encapsulate(r.localBounds);r.localBounds=bounds;}
+            for(int i=0;i<record.shapes.Length;i++)r.SetBlendShapeWeight(i,record.shapes[i].weight);
         }
         internal static void InstallSkin(Skin s,Dictionary<string,Transform> nodes,byte[] bytes)
         {

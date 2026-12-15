@@ -10,13 +10,15 @@ namespace __NAMESPACE__
 #pragma warning disable 0649
     [Serializable] internal sealed class NativeInstanceProgram
     {
-        public string shader;
+        public string shader,gpuLayout;
+        public bool clustered;
+        public bool mirrorMips;
         public CSpan originalUV,originalColor;
         public NativePlanarData planar;
         public int count,cornerChannel;
         public NativeProgramStream[] streams;
         public NativeProgramUniform[] uniforms;
-        public bool animated,needsDepth,pointQuads,backdrop,removeBakedUV,removeBakedColor;
+        public bool animated,needsDepth,pointQuads,backdrop,removeBakedUV,removeBakedColor,litPatch;
     }
     [Serializable] internal sealed class NativeProgramStream
     {
@@ -25,10 +27,10 @@ namespace __NAMESPACE__
     }
     [Serializable] internal sealed class NativeProgramUniform
     {
-        public string property,texture,shadowLight,buffer,format;
+        public string property,texture,shadowLight,buffer,format,dimension;
         public NativeDepthProjector projector;
         public int shadowSlot;
-        public int width,height,wrapS,wrapT,size,minFilter,anisotropy;
+        public int width,height,layers,wrapS,wrapT,wrapR,size,minFilter,anisotropy;
         public CSpan pixels;
         public float[] value;
         public bool linear,nearest,mipmaps;
@@ -98,12 +100,16 @@ namespace __NAMESPACE__
         }
 
         internal static bool TryBuild(CNode node,string source,string output,Func<CSpan,float[]> read,
-            System.Collections.Generic.Dictionary<string,Texture2D> textures,Mesh basis,out Mesh expanded,out Material material)
+            System.Collections.Generic.Dictionary<string,Texture> textures,Mesh basis,out Mesh expanded,out Material material)
         {
             expanded=null;
             material=null;
             var program=node.program;
             if(program==null || string.IsNullOrEmpty(program.shader))return false;
+            if(program.litPatch&&(NativePipeline.Asset||QualitySettings.activeColorSpace!=ColorSpace.Linear)){
+                Debug.LogWarning(node.name+" 的自定义漫反射光照需要内置线性渲染，已保留采样的材质。");
+                return false;
+            }
             // A translated GrabPass or mirror samples the Built-in renderer's
             // framebuffer. Keep the imported surface and its texture in SRP.
             if(NativePipeline.Asset&&(program.planar?.plane?.Length==4||
@@ -141,15 +147,29 @@ namespace __NAMESPACE__
             long vertexStride=48L+16L*((program.streams?.Length??0)+(program.pointQuads?1:0));
             long instanceSize=vertexStride*basis.vertexCount*(program.pointQuads?4:1)
                 +4L*basis.GetIndexCount(0)*(program.pointQuads?6:1);
-            if(instanceSize>256L*1024*1024/program.count)
+            bool gpu=!string.IsNullOrEmpty(program.gpuLayout);
+            if(gpu){
+                if(!program.litPatch||program.streams==null||program.gpuLayout.Length!=program.streams.Length||
+                   program.streams.Length>7||program.pointQuads)return false;
+                long words=0;
+                for(int i=0;i<program.streams.Length;i++){
+                    var s=program.streams[i];
+                    if(s.channel!=i+1||s.itemSize!=program.gpuLayout[i]-'0'||s.itemSize<1||s.itemSize>4||
+                        s.meshPerAttribute!=1||s.values==null||s.values.count!=s.itemSize*(long)program.count)return false;
+                    words+=s.values.count;
+                }
+                if(words>32*1024*1024)return false;
+            }
+            if(!gpu&&instanceSize>256L*1024*1024/program.count)
             {
                 Debug.LogWarning(node.name+" 的实例网格展开后超过 256 MiB，已保留基础网格。");
                 return false;
             }
             var meshName=node.id+" instances";
-            expanded=Expand(program,read,basis);
+            expanded=gpu?UnityEngine.Object.Instantiate(basis):Expand(program,read,basis);
             expanded.name=meshName;
             material=new Material(shader){name=node.name+" instances"};
+            if(gpu)material.enableInstancing=true;
             if(program.backdrop){
                 material.renderQueue=(int)RenderQueue.Background;
                 expanded.bounds=new Bounds(Vector3.zero,Vector3.one*1000000);
@@ -165,12 +185,12 @@ namespace __NAMESPACE__
                 if(!material.HasProperty(parameter.property))continue;
                 if(!string.IsNullOrEmpty(parameter.texture) || parameter.pixels?.count>0)
                 {
-                    Texture2D texture;
+                    Texture texture;
                     string sourceId=parameter.pixels?.count>0
                         ?string.Join("/", "pixels",parameter.pixels.offset,parameter.pixels.count,parameter.format,parameter.width,parameter.height)
                         :"image/"+parameter.texture;
                     var key=string.Join("|",sourceId,parameter.nearest,parameter.linear,parameter.wrapS,parameter.wrapT,
-                        parameter.minFilter,parameter.mipmaps,parameter.anisotropy);
+                        parameter.minFilter,parameter.mipmaps,parameter.anisotropy,parameter.dimension,parameter.layers,parameter.wrapR);
                     if(textures.TryGetValue(key,out texture)){
                         material.SetTexture(parameter.property,texture);
                         continue;
@@ -215,32 +235,59 @@ namespace __NAMESPACE__
             return TextureWrapMode.Clamp;
         }
 
-        internal static Texture2D ReadTexture(NativeProgramUniform uniform,string source,Func<CSpan,float[]> read)
+        internal static Texture ReadTexture(NativeProgramUniform uniform,string source,Func<CSpan,float[]> read)
         {
-            Texture2D texture;
+            Texture texture;
             bool mips=uniform.minFilter==0?!(uniform.pixels?.count>0)&&!uniform.nearest:
                 uniform.mipmaps&&uniform.minFilter!=1003&&uniform.minFilter!=1006;
             if(uniform.pixels?.count>0)
             {
-                var format=uniform.format=="rgba8"?TextureFormat.RGBA32:
-                    uniform.format=="rgba16f"?TextureFormat.RGBAHalf:TextureFormat.RGBAFloat;
-                int words=format==TextureFormat.RGBA32?1:format==TextureFormat.RGBAHalf?2:4;
+                bool cube=uniform.dimension=="Cube",volume=uniform.dimension=="3D";
+                int layers=cube?6:volume?uniform.layers:1;
+                TextureFormat format;
+                int stride;
+                switch(uniform.format){
+                    case "r8":format=TextureFormat.R8;stride=1;break;
+                    case "r16f":format=TextureFormat.RHalf;stride=2;break;
+                    case "r32f":format=TextureFormat.RFloat;stride=4;break;
+                    case "rgba8":format=TextureFormat.RGBA32;stride=4;break;
+                    case "rgba16f":format=TextureFormat.RGBAHalf;stride=8;break;
+                    case "rgba32f":case null:case "":format=TextureFormat.RGBAFloat;stride=16;break;
+                    default:throw new InvalidDataException("着色器数据贴图格式无效。");
+                }
                 if(uniform.width<=0 || uniform.height<=0 || uniform.width>16384 || uniform.height>16384 ||
-                    (long)uniform.width*uniform.height*words!=uniform.pixels.count)
+                    layers<1 || layers>2048 || cube&&uniform.width!=uniform.height ||
+                    ((long)uniform.width*uniform.height*layers*stride+3)/4!=uniform.pixels.count)
                     throw new InvalidDataException("着色器数据贴图尺寸无效。");
                 // Read and SetPixelData copy 32-bit words verbatim. No
                 // floating-point arithmetic is performed on packed pixels.
                 var data=read(uniform.pixels);
-                texture=new Texture2D(uniform.width,uniform.height,format,mips,format!=TextureFormat.RGBA32||uniform.linear);
-                texture.SetPixelData(data,0);
-                texture.Apply(mips);
+                if(volume){
+                    var volumeTexture=new Texture3D(uniform.width,uniform.height,layers,format,mips);
+                    volumeTexture.SetPixelData(data,0);
+                    volumeTexture.wrapModeW=Wrap(uniform.wrapR);
+                    volumeTexture.Apply(mips);
+                    texture=volumeTexture;
+                }else if(cube){
+                    var cubeTexture=new Cubemap(uniform.width,format,mips);
+                    for(int face=0;face<6;face++)
+                        cubeTexture.SetPixelData(data,0,(CubemapFace)face,face*(uniform.pixels.count/6));
+                    cubeTexture.Apply(mips);
+                    texture=cubeTexture;
+                }else{
+                    var image=new Texture2D(uniform.width,uniform.height,format,mips,format!=TextureFormat.RGBA32||uniform.linear);
+                    image.SetPixelData(data,0);
+                    image.Apply(mips);
+                    texture=image;
+                }
             }
             else
             {
                 // Keep data texture sampling independent of other materials sharing the PNG.
                 var png=File.ReadAllBytes(PathInSource(source,uniform.texture));
-                texture=new Texture2D(2,2,TextureFormat.RGBA32,mips,uniform.linear);
-                if(!texture.LoadImage(png))
+                var image=new Texture2D(2,2,TextureFormat.RGBA32,mips,uniform.linear);
+                texture=image;
+                if(!image.LoadImage(png))
                 {
                     UnityEngine.Object.DestroyImmediate(texture);
                     throw new InvalidDataException("实例材质的贴图无法读取。");

@@ -20,6 +20,9 @@ namespace __NAMESPACE__
                 var controller=view.gameObject.AddComponent<NativeOrbitControls>();
                 controller.settings=spec;
                 controller.enabled=spec.active;
+#if UNITY_2022_2_OR_NEWER
+                if(spec.depthPivotZoom>0)controller.RebuildDepthIndex();
+#endif
                 var p=spec.walk;
                 if(p!=null&&!string.IsNullOrEmpty(p.node)&&p.cells!=null&&p.cells.Length>0&&nodes.TryGetValue(p.node,out p.actor)){
                     if(!string.IsNullOrEmpty(p.marker))nodes.TryGetValue(p.marker,out p.indicator);
