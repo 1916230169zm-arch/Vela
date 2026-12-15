@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Afterglow</title>
+<style>body{margin:0;background:#122535}canvas{display:block}</style></head>
+<body><script type="module">
+import * as T from 'three';
+const scene=new T.Scene(), camera=new T.PerspectiveCamera(34,16/9,.01,120);
+scene.background=new T.Color(0x122535);
+camera.position.set(0,3.2,9);
+camera.lookAt(0,.3,0);
+const renderer=new T.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth,innerHeight);
+document.body.append(renderer.domElement);
+scene.add(new T.HemisphereLight(0xffffff,0xaabbdd,1.7));
+const sun=new T.DirectionalLight(0xffdec2,2.8);
+sun.position.set(3,5,2);scene.add(sun);
+function add(name,geo,color,x,y){
+  const m=new T.Mesh(geo,new T.MeshStandardMaterial({color,roughness:.38,metalness:.17}));
+  m.name=name;m.position.set(x,y,0);scene.add(m);return m;
+}
+const stones=[];
+for(let k=0;k<7;k++){
+  const x=(k-3)*1.23;
+  add('Pedestal '+k,new T.CylinderGeometry(.48,.55,.42,48),0x356277,x,-.55);
+  stones.push(add('Pendant '+k,new T.OctahedronGeometry(.48),k%2?0x6ce0cc:0xffad70,x,.62));
+}
+let start;
+function frame(ms) {
+  start??=ms;
+  const time=Math.max(0,(ms-start)/1000-9);
+  for(let i=0;i<stones.length;i++){
+    const u=Math.max(0,time-i*.25);
+    stones[i].position.y=.62+.5*Math.sin(u*Math.PI/2);
+    stones[i].rotation.y=u*Math.PI/3;
+  }
+  renderer.render(scene,camera);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script></body></html>
