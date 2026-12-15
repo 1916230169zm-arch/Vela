@@ -2,7 +2,7 @@
 // Never evaluate source strings or emit source-controlled identifiers into C#.
 function analyzeControllers(parser,script){
     const code=script.code, result=[];
-    if(!/\b(?:key|keydown|keyup|update|emissiveIntensity|emissive|setAnimationLoop)\b|\breturn\s*\{[\s\S]{0,2048}?\b\w+\s*\([^()]*\)\s*\{/.test(code))return result;
+    if(!/\b(?:key|keydown|keyup|update|tick|step|onFrame|onKeyDown|emissiveIntensity|emissive|setAnimationLoop)\b|\breturn\s*\{[\s\S]{0,2048}?\b\w+\s*\([^()]*\)\s*\{/.test(code))return result;
     let tree;
     try{tree=parser.parse(code,{sourceType:'unambiguous',plugins:['jsx','typescript']}).program;}catch{return result;}
     const name=n=>n?.name??n?.value;
@@ -250,6 +250,11 @@ function analyzeControllers(parser,script){
                 if(func(fn)&&!fn.async&&!fn.generator)m.push({...fn,key:p.key});
             }
             const entries=m.filter(p=>['key','keydown','keyup','update'].includes(name(p.key)));
+            for(const [role,pattern] of Object.entries({update:/^(tick|step|onFrame)$/i,keydown:/^(?:on)?KeyDown$/i,keyup:/^(?:on)?KeyUp$/i})){
+                if(entries.some(p=>name(p.key)===role))continue;
+                const candidates=m.filter(p=>pattern.test(name(p.key)));
+                if(candidates.length===1)entries.push({...candidates[0],key:{type:'Identifier',name:role}});
+            }
             const roles={},param=host.params[0];
             function readRoles(pattern){
                 for(const p of pattern?.properties||[])if(['keys','hud','setHud','finish','announce','isRunning','THREE','canvas','graphics'].includes(name(p.key))&&p.value?.type==='Identifier')roles[name(p.key)]=p.value.name;
@@ -260,7 +265,7 @@ function analyzeControllers(parser,script){
                 for(const d of stmt.declarations)if(d.init?.type==='Identifier'&&d.init.name===param.name)readRoles(d.id);
             }
             const controller=entries.some(f=>name(f.key)==='update')&&entries.some(f=>/^key(?:down)?$/.test(name(f.key)))&&
-                roles.keys&&(roles.hud||roles.setHud)&&roles.finish&&/\.has\s*\(/.test(code.slice(host.start,host.end));
+                roles.keys&&/\.has\s*\(/.test(code.slice(host.start,host.end));
             const effects=m.filter(p=>!['dispose','destroy','release'].includes(name(p.key)));
             if(controller||effects.length)try{
                 let action='';

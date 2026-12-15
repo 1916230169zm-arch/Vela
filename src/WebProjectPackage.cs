@@ -54,7 +54,10 @@ namespace ThreeToUnity
                 string parent=folders.Pop();
                 foreach(string name in Directory.EnumerateFileSystemEntries(parent)){
                     string leaf=Path.GetFileName(name);
-                    if(leaf.StartsWith(".",StringComparison.Ordinal)||Skip.Contains(leaf))continue;
+                    // An OBJ model collection can share its directory name with a .NET intermediate directory.
+                    bool modelFolder=leaf.Equals("obj",StringComparison.OrdinalIgnoreCase)&&
+                        !Directory.EnumerateFiles(parent,"*.*proj").Any();
+                    if(leaf.StartsWith(".",StringComparison.Ordinal)||(Skip.Contains(leaf)&&!modelFolder))continue;
                     FileAttributes flags=File.GetAttributes(name);
                     if((flags & (FileAttributes.ReparsePoint|FileAttributes.System))!=0)continue;
                     if((flags&FileAttributes.Directory)!=0)folders.Push(name);else yield return name;
@@ -164,6 +167,20 @@ namespace ThreeToUnity
                 string dir=Path.Combine(root,name);
                 if(Directory.Exists(dir)&&(File.GetAttributes(dir)&FileAttributes.ReparsePoint)==0)foreach(string f in Files(dir))queue.Enqueue(f);
             }
+            // A bare module specifier is resolved relative to its declaring map, even in
+            // nested JS files. Only stage referenced local files under the selected root.
+            var prefixes=new List<KeyValuePair<string,string>>();
+            if(Html(page))foreach(Match script in Scripts.Matches(File.ReadAllText(page))){
+                if(!String.Equals(Attr(script.Groups["attrs"].Value,"type"),"importmap",StringComparison.OrdinalIgnoreCase))continue;
+                var map=WebPackageDependencies.Json(script.Groups["body"].Value);
+                var imports=new[]{WebPackageDependencies.Dict(map,"imports")}.Concat(
+                    WebPackageDependencies.Dict(map,"scopes").Values.OfType<Dictionary<string,object>>());
+                foreach(var table in imports)foreach(var pair in table){
+                    var url=pair.Value as string;
+                    if(pair.Key.Length>0 && pair.Key.EndsWith("/",StringComparison.Ordinal) && !External(url) &&
+                       url.EndsWith("/",StringComparison.Ordinal))prefixes.Add(new KeyValuePair<string,string>(pair.Key,url));
+                }
+            }
             var refs=new Regex(@"(?:[""'](?<u>[^""'\r\n<>]{1,500})[""']|url\(\s*(?<u>[^'""()\r\n]{1,500})\s*\)|(?:src|href)\s*=\s*(?<u>[^\s<>""']+))",RegexOptions.IgnoreCase,TimeSpan.FromSeconds(4));
             while(queue.Count>0){
                 string f=queue.Dequeue();if(!seen.Add(f)||!File.Exists(f)||!PublicAsset(f)||HasLink(root,f))continue;
@@ -172,6 +189,13 @@ namespace ThreeToUnity
                 foreach(Match m in refs.Matches(File.ReadAllText(f))){
                     string u=WebUtility.HtmlDecode(m.Groups["u"].Value.Trim());
                     if(External(u)||u.IndexOfAny(new[]{'*','<','>','|','\0','\\'})>=0)continue;
+                    foreach(var prefix in prefixes){
+                        if(!u.StartsWith(prefix.Key,StringComparison.Ordinal)||u.Length==prefix.Key.Length)continue;
+                        try{
+                            var mapped=Local(root,page,prefix.Value+u.Substring(prefix.Key.Length));
+                            if(mapped!=null && File.Exists(mapped))queue.Enqueue(mapped);
+                        }catch(Exception ex){if(!(ex is ArgumentException||ex is NotSupportedException||ex is InvalidDataException||ex is PathTooLongException))throw;}
+                    }
                     string local;
                     try{local=Local(root,f,u);}catch(Exception ex){if(ex is ArgumentException||ex is NotSupportedException||ex is InvalidDataException||ex is PathTooLongException)continue;throw;}
                     if(local==null)continue;

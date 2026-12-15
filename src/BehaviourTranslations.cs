@@ -16,6 +16,11 @@ namespace ThreeToUnity
         {
             return string.Join(column>=1 && column<=3?"、":", ",items);
         }
+        internal string Motion(bool camera,bool character,params object[] values)
+        {
+            return string.Format(CultureInfo.InvariantCulture,Labels["Playback"][column],values)
+                +(character?"    NativeCharacterMotor":camera?"    NativeFreeCamera":"    NativeMotionPlayback");
+        }
         internal string Get(string key,params object[] values)
         {
             string path;
@@ -33,7 +38,6 @@ namespace ThreeToUnity
             {"Collection","NativeRestartCamera > Profile"},
             {"Effects","NativeControlEffects"},
             {"Bloom","NativeComposite"},
-            {"Playback","NativeMotionPlayback"},
             {"Elements","Generated/Interface/Interface.uxml"},
             {"Targets","NativeObjectActions"},
             {"Clips","Unity AnimationClip · Generated/Animations"},

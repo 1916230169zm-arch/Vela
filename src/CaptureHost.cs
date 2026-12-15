@@ -25,6 +25,10 @@ namespace ThreeToUnity
         private readonly TcpListener listener;
         private readonly ManualResetEventSlim finished = new ManualResetEventSlim(false);
         private readonly HashSet<TcpClient> clients = new HashSet<TcpClient>();
+        // Immutable response bytes, private to this capture attempt. A script
+        // lookup never opens a file or resolves a path supplied by the page.
+        private readonly Dictionary<string,byte[]> servedScripts=new Dictionary<string,byte[]>(StringComparer.Ordinal);
+        private int servedScriptBytes;
         private string failure;
         private bool moduleTransferFailed;
         private string rejectedModule;
@@ -34,6 +38,13 @@ namespace ThreeToUnity
         private int pageRequested, bridgeReady;
         private string lastStage = "等待浏览器访问网页";
         private volatile bool stopped;
+        private volatile CaptureViewport sourceViewport;
+        private readonly object frameLock=new object();
+        private readonly HashSet<string> frameNames=new HashSet<string>();
+        private readonly string referenceRoot=Environment.GetEnvironmentVariable("VELA_REFERENCE_DIR");
+        private string frameDirectory;
+        private bool ReferencesEnabled { get { return !String.IsNullOrWhiteSpace(referenceRoot) &&
+            Directory.Exists(referenceRoot) && Path.IsPathRooted(referenceRoot); } }
         private static readonly Encoding Utf8 = new UTF8Encoding(false);
         private const string Route = "/__three_unity__/";
 
@@ -157,6 +168,7 @@ namespace ThreeToUnity
                 }
                 try { viewport=new CaptureViewport(profile,url,size.Width,size.Height); }
                 catch(Exception e) { throw new BrowserFailure("无法设置 "+size+" 采集画面。"+e.GetBaseException().Message); }
+                sourceViewport=viewport;
                 long nextOwnerCheck = 0;
                 Interlocked.Exchange(ref lastActivity, DateTime.UtcNow.Ticks);
                 while (!finished.Wait(400)) {
@@ -189,11 +201,11 @@ namespace ThreeToUnity
                 if (!File.Exists(Path.Combine(dataDir, "scene.json")) || !File.Exists(Path.Combine(dataDir, "geometry.bin")))
                     throw new InvalidDataException("网页没有提交完整的场景清单和几何数据。");
             } finally {
-                if(viewport!=null)viewport.Dispose();
+                lock(frameLock){ sourceViewport=null; if(viewport!=null)viewport.Dispose(); }
                 stopped = true; listener.Stop(); accept.Wait(3000);
                 lock (clients) { foreach (var client in clients) client.Close(); }
                 if (process != null) {
-                    try { if (!process.HasExited) KillTree(process.Id); } catch (InvalidOperationException) { }
+                    try { if (!process.HasExited && !process.WaitForExit(2200)) KillTree(process.Id); } catch (InvalidOperationException) { }
                     process.Dispose();
                 }
                 // Chrome may have replaced its launcher. Only command lines naming
@@ -287,7 +299,7 @@ namespace ThreeToUnity
                 using (var p = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"taskkill.exe"),
                     "/pid "+pid.ToString(CultureInfo.InvariantCulture)+" /t /f") {
                     UseShellExecute=false,CreateNoWindow=true,WindowStyle=ProcessWindowStyle.Hidden,RedirectStandardOutput=true,RedirectStandardError=true
-                })) { p.WaitForExit(5000); }
+                })) { p.BeginOutputReadLine(); p.BeginErrorReadLine(); p.WaitForExit(5000); }
             } catch (System.ComponentModel.Win32Exception) { } catch (InvalidOperationException) { }
         }
 
@@ -354,6 +366,14 @@ namespace ThreeToUnity
                         if (offset>length) throw new InvalidDataException("Unexpected HTTP request body.");
                         Buffer.BlockCopy(incoming,body,bytes,0,offset);
                         while (offset < length) { int n = await io.ReadAsync(bytes, offset, length-offset).ConfigureAwait(false); if (n == 0) throw new EndOfStreamException(); offset += n; }
+                        if (path==Route+token+"/served-script") {
+                            if (bytes.Length>4096) throw new InvalidDataException("Invalid module lookup.");
+                            byte[] script;
+                            lock(servedScripts) servedScripts.TryGetValue(Utf8.GetString(bytes),out script);
+                            sending=true;
+                            await Reply(io,"text/plain; charset=utf-8",script??new byte[0]).ConfigureAwait(false);
+                            return;
+                        }
                         bool terminal = Receive(path.Substring(Route.Length + token.Length + 1), uri.Query, bytes);
                         sending = true;
                         try { await Reply(io, "text/plain", new byte[0]).ConfigureAwait(false); }
@@ -367,6 +387,17 @@ namespace ThreeToUnity
                     if (mime.StartsWith("text/html", StringComparison.Ordinal)) Interlocked.Exchange(ref pageRequested, 1);
                     sending = true;
                     await Reply(io, mime, content).ConfigureAwait(false);
+                    if (!path.StartsWith(Route,StringComparison.Ordinal) && content.Length>0 && content.Length<=8000000 &&
+                        mime.StartsWith("text/javascript",StringComparison.Ordinal) &&
+                        Regex.IsMatch(path,@"\.[cm]?js$",RegexOptions.IgnoreCase)) {
+                        lock(servedScripts) {
+                            if(servedScripts.Count<240 && servedScriptBytes+content.Length<=16000000 &&
+                                !servedScripts.ContainsKey(path)) {
+                                servedScripts.Add(path,content);
+                                servedScriptBytes+=content.Length;
+                            }
+                        }
+                    }
                 } catch (Exception error) {
                     if (stopped) return;
                     bool missing = error is FileNotFoundException || error is DirectoryNotFoundException;
@@ -385,6 +416,33 @@ namespace ThreeToUnity
             }
         }
 
+        // Discard spatial information at import. The only persisted data is
+        // 65 ordered channel quantiles for each of R, G, and B.
+        internal static byte[] MeasureTone(byte[] png)
+        {
+            int[,] counts=new int[3,256];
+            using(var stream=new MemoryStream(png,false))
+            using(var bitmap=new System.Drawing.Bitmap(stream)){
+                if(bitmap.Width<160||bitmap.Height<90)return null;
+                for(int y=0;y<90;y++)for(int x=0;x<160;x++){
+                    var c=bitmap.GetPixel((2*x+1)*bitmap.Width/320,(2*y+1)*bitmap.Height/180);
+                    counts[0,c.R]++;counts[1,c.G]++;counts[2,c.B]++;
+                }
+            }
+            byte[] values=new byte[195];
+            int span=0;
+            for(int c=0;c<3;c++){
+                int i=0,total=counts[c,0];
+                for(int q=0;q<65;q++){
+                    int index=(2*q+1)*14400/130;
+                    while(total<=index&&i<255)total+=counts[c,++i];
+                    values[65*c+q]=(byte)i;
+                }
+                span+=values[65*c+61]-values[65*c+3];
+            }
+            return span>=144?values:null;
+        }
+
         private bool Receive(string action, string query, byte[] bytes)
         {
             Interlocked.Exchange(ref lastActivity, DateTime.UtcNow.Ticks);
@@ -393,10 +451,38 @@ namespace ThreeToUnity
                 return false;
             }
             if (action=="alive") return false;
+            // Only an explicit host option enables these bounded diagnostics.
+            // No page-supplied path or data is ever used as a file destination.
+            if(action=="reference"){
+                string kind=Utf8.GetString(bytes);
+                bool measure=kind=="tone"||kind=="scene";
+                if(!ReferencesEnabled&&kind!="tone")return false;
+                if(kind=="tone"||kind=="cropped")kind="scene";
+                if(kind!="page" && kind!="scene" && kind!="walk" && kind!="jump")return false;
+                lock(frameLock){
+                    if(sourceViewport==null || !frameNames.Add(kind))return false;
+                    try{
+                        var png=sourceViewport.ReadSourceFrame();
+                        if(measure){
+                            var tone=MeasureTone(png);
+                            if(tone!=null){
+                                File.WriteAllBytes(Path.Combine(dataDir,"source-tone.bytes"),tone);
+                                log("Measured display quantiles  3 x 65");
+                            }
+                        }
+                        if(!ReferencesEnabled)return false;
+                        if(frameDirectory==null)frameDirectory=NewDirectory(referenceRoot,"source-");
+                        using(var file=new FileStream(Path.Combine(frameDirectory,kind+".png"),FileMode.CreateNew))
+                            file.Write(png,0,png.Length);
+                        log("Source frame "+kind+"  "+frameDirectory);
+                    }catch(Exception ex){log("Source frame skipped  "+Short(ex.GetBaseException().Message,160));}
+                }
+                return false;
+            }
             if (action == "file") {
                 var values = System.Web.HttpUtility.ParseQueryString(query);
                 string name = values["name"] ?? "";
-                if (!Regex.IsMatch(name, @"\A(?:geometry\.bin|scene\.json|native-(?:programs|interactions|control-effects|motion|orbits|clips|workers|restart|procedural-mesh|presentations|projected-labels)\.json|object-actions\.json|native-skins\.(?:bytes|json)|textures/[A-Za-z0-9_-]+\.png|FontAssets/face-[a-f0-9]{64}\.(?:ttf|otf)|AudioAssets/generated-[a-f0-9]{64}\.wav)\z"))
+                if (!Regex.IsMatch(name, @"\A(?:geometry\.bin|scene\.json|native-(?:programs|interactions|control-effects|motion|orbits|clips|workers|restart|procedural-mesh|presentations|projected-labels)\.json|object-actions\.json|native-skins\.(?:bytes|json)|textures/[A-Za-z0-9_-]+\.png|FontAssets/face-[a-f0-9]{64}\.(?:ttf|otf)|AudioAssets/(?:generated|opus)-[a-f0-9]{64}\.wav)\z"))
                     throw new InvalidDataException("Invalid capture file: " + name);
                 string file = SafeFile(dataDir, name);
                 Directory.CreateDirectory(Path.GetDirectoryName(file));
@@ -450,12 +536,33 @@ namespace ThreeToUnity
             return full;
         }
 
+        internal static bool IsOggOpus(string file)
+        {
+            if(!String.Equals(Path.GetExtension(file),".ogg",StringComparison.OrdinalIgnoreCase))return false;
+            using(var stream=File.OpenRead(file)){
+                byte[] b=new byte[27+255+19];
+                int n=stream.Read(b,0,b.Length);
+                int offset=27+b[26];
+                return n>=offset+19 && b[26]>0 && b[27]>=19 && b[4]==0 && (b[5]&2)!=0 &&
+                    Encoding.ASCII.GetString(b,0,4)=="OggS" && Encoding.ASCII.GetString(b,offset,8)=="OpusHead";
+            }
+        }
+        private string opusPaths;
+        private string OpusPaths()
+        {
+            if(opusPaths==null)opusPaths=new JavaScriptSerializer().Serialize(WebProjectPackage.Files(root)
+                .Where(IsOggOpus).Where(f=>new FileInfo(f).Length<=12*1024*1024).Take(128)
+                .Select(f=>"/"+String.Join("/",WebProjectPackage.Relative(root,f).Split('/').Select(Uri.EscapeDataString))).ToArray());
+            return opusPaths;
+        }
         private byte[] Content(string path, out string mime)
         {
             mime = "text/javascript; charset=utf-8";
             if (path == Route + "bridge.js") return Utf8.GetBytes(
                 "window.__threeUnityClipActions=new Set();window.__THREE_UNITY_ANIMATION__=a=>{if(a && typeof a.getClip==='function' && typeof a.getRoot==='function' && typeof a.isRunning==='function')window.__threeUnityClipActions.add(a);return a;};\n"+
-                "window.__threeUnityScenePlan="+scenePlan+";\n"+ResourceText("browser-bridge").Replace("__TOKEN__", token));
+                "window.__threeUnityScenePlan="+scenePlan+";\n"+ResourceText("browser-bridge")
+                    .Replace("__TOKEN__", token).Replace("__VELA_REFERENCE__",ReferencesEnabled?"yes":"no")
+                    .Replace("/*__VELA_OPUS__*/ []",OpusPaths()));
             if (path == Route + "three-bridge.mjs") return Utf8.GetBytes(ResourceText("three-bridge").Replace("__THREE_MODULE__", trueModule));
             if (path.StartsWith(Route + "capture/", StringComparison.Ordinal)) {
                 string key = path.Substring((Route + "capture/").Length);

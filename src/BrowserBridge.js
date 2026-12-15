@@ -72,13 +72,72 @@
     if(window.parent!==window){
         const motionProbe=window.name==='three-native-motion-probe';
         if(motionProbe){
+            // Candidate discovery in the disposable probe only. Observe
+            // registrations, never record actual keyboard input.
+            const keySources=window.__tuKeyboardSources=new Set();
+            const add=EventTarget.prototype.addEventListener;
+            EventTarget.prototype.addEventListener=function(type,listener,...args){
+                if((type==='keydown'||type==='keyup')&&keySources.size<96&&typeof listener==='function'){
+                    const text=Function.prototype.toString.call(listener);
+                    if(text.length<65536)keySources.add(text);
+                }
+                return add.call(this,type,listener,...args);
+            };
             const pending=new Map();
             let next=0,now=0;
-            window.requestAnimationFrame=fn=>{pending.set(++next,fn);return next;};
+            // Only this disposable, fixed-clock frame advances application timers.
+            // Keep initial short loading tasks on real time until the first draw.
+            const timers=new Map(),later=window.setTimeout.bind(window);
+            const interval=window.setInterval.bind(window),cancel=window.clearTimeout.bind(window);
+            let timerId=0x40000000,stepping=false,hadTimer=false;
+            function schedule(repeat,fn,ms,...args){
+                const delay=Number(ms)||0;
+                if(typeof fn!=='function'||!Number.isFinite(delay)||(!stepping&&!repeat&&delay<100))
+                    return (repeat?interval:later)(fn,delay,...args);
+                if(timers.size>=4096)throw Error('Too many pending timers in animation probe');
+                const id=++timerId;
+                timers.set(id,{fn,args,due:now+Math.max(0,delay),period:repeat?Math.max(4,delay):0});
+                return id;
+            }
+            window.setTimeout=schedule.bind(null,false);
+            window.setInterval=schedule.bind(null,true);
+            window.clearInterval=window.clearTimeout=id=>{if(!timers.delete(Number(id)))cancel(id);};
+            // Keydown can simply fill a set. The actual bindings may only
+            // be referenced inside a frame callback in a bundled module.
+            const inspectedFrames=new WeakSet();
+            let inspectedCount=0;
+            window.requestAnimationFrame=fn=>{
+                if(inspectedCount<48&&typeof fn==='function'&&!inspectedFrames.has(fn)){
+                    inspectedFrames.add(fn);inspectedCount++;
+                    const source=Function.prototype.toString.call(fn);
+                    if(source.length<65536)keySources.add(source);
+                }
+                pending.set(++next,fn);return next;
+            };
             window.cancelAnimationFrame=id=>pending.delete(id);
             Object.defineProperty(performance,'now',{value:()=>now,configurable:true});
+            // Wall-clock animations must advance at the same rate as RAF in this
+            // accelerated copy. Leave the main document and explicit dates intact.
+            const ClockDate=window.Date,epoch=ClockDate.now(),wallTime=()=>epoch+Math.floor(now);
+            window.Date=new Proxy(ClockDate,{
+                get(target,key,receiver){return key==='now'?wallTime:Reflect.get(target,key,receiver);},
+                construct(target,args,ctor){return Reflect.construct(target,args.length?args:[wallTime()],ctor);},
+                apply(){return new ClockDate(wallTime()).toString();}
+            });
             window.__threeUnityStep=time=>{
-                if(!pending.size)return false;
+                if(!pending.size&&!timers.size&&!hadTimer)return false;
+                if(time>0)stepping=true;
+                // Dispatch in deadline order. Bound nested zero-delay callbacks and
+                // preserve cancellation even when two timers have the same deadline.
+                for(let count=0;timers.size&&stepping;count++){
+                    let key,task;
+                    for(const [id,t] of timers)if(t.due<=time&&(!task||t.due<task.due)){key=id;task=t;}
+                    if(!task)break;
+                    if(count>=256)throw Error('Animation timer limit exceeded');
+                    now=task.due;hadTimer=true;
+                    if(task.period)task.due+=task.period;else timers.delete(key);
+                    task.fn.apply(window,task.args);
+                }
                 // A burst of concurrent texture decodes can enqueue a redraw per
                 // resource alongside the simulation. Dropping this entire batch
                 // starves the simulation permanently, including after restart.
@@ -145,12 +204,66 @@
         }
         return;
     }
-    // Record only whether a keyboard controller might be present. No
-    // callbacks or keystrokes from the main document are retained.
+    // The top page is an isolated conversion host. Defer switching its RAF
+    // queue to fixed time until the final input probe, after asset serialization.
+    const callbacks=new Map(),raf=window.requestAnimationFrame.bind(window),caf=window.cancelAnimationFrame.bind(window);
+    const sources=window.__tuKeyboardSources=new Set(),seenFrames=new WeakSet();
+    let serial=0,manual=false,stamp=0,lastFrame=0;
+    function inspectInput(fn){
+        if(typeof fn!=='function'||sources.size>=92||seenFrames.has(fn))return;
+        seenFrames.add(fn);
+        const body=Function.prototype.toString.call(fn);
+        if(body.length<65536)sources.add(body);
+    }
+    window.requestAnimationFrame=function(fn){
+        if(typeof fn!=='function')return raf(fn);
+        inspectInput(fn);
+        const id=++serial,record={fn,request:0};
+        callbacks.set(id,record);
+        if(!manual)record.request=raf(time=>{
+            if(manual||!callbacks.delete(id))return;
+            lastFrame=time;
+            fn.call(window,time);
+        });
+        return id;
+    };
+    window.cancelAnimationFrame=id=>{
+        const rec=callbacks.get(id);
+        if(rec?.request)caf(rec.request);
+        callbacks.delete(id);
+    };
+    // Set aside the application's current frame callbacks before encoding
+    // textures. New converter RAFs still run, so slow I/O cannot advance a
+    // live game into a different interaction state before input measurement.
+    let heldFrame=0,heldUTC=0;
+    window.__threeUnityHoldInput=()=>{
+        if(manual||!lastFrame||!callbacks.size||callbacks.size>128)return false;
+        heldFrame=lastFrame;heldUTC=Date.now();
+        for(const rec of callbacks.values())if(rec.request){caf(rec.request);rec.request=0;}
+        return true;
+    };
+    window.__threeUnityBeginInput=()=>{
+        if(manual||!lastFrame||callbacks.size===0||callbacks.size>128)return false;
+        manual=true;
+        for(const rec of callbacks.values())if(rec.request)caf(rec.request);
+        const start=heldFrame||lastFrame,utc=heldUTC||Date.now();stamp=start;
+        Object.defineProperty(performance,'now',{value:()=>stamp,configurable:true});
+        Date.now=()=>utc+Math.floor(stamp-start);
+        window.__threeUnityStep=ms=>{
+            if(!callbacks.size||callbacks.size>256||ms<0)return false;
+            stamp=start+ms;
+            for(const [id,rec] of Array.from(callbacks)){
+                if(callbacks.delete(id))rec.fn.call(window,stamp);
+            }
+            return true;
+        };
+        return true;
+    };
     const addListener=EventTarget.prototype.addEventListener;
     EventTarget.prototype.addEventListener=function(type,...args){
         if(type==='keydown'&&(this===window||this===document||this===document.body||this instanceof HTMLCanvasElement))
             window.__threeUnityKeyboard=true;
+        if(type==='keydown'||type==='keyup')inspectInput(args[0]);
         return addListener.call(this,type,...args);
     };
     if(document.documentElement)new MutationObserver(records=>{
@@ -171,6 +284,32 @@
         if (!response.ok) throw new Error('Capture host: ' + response.status + ' ' + await response.text());
     };
     const note = msg => post('progress', typeof msg === 'string' ? msg : JSON.stringify(msg));
+    // A diagnostic surface is read by the host, outside the Unity package.
+    // Native RAF remains available during manually stepped interaction probes.
+    const diagnostics='__VELA_REFERENCE__'==='yes';
+    const sourceFrame=async (kind,canvas)=>{
+        let style;
+        const marker='data-vela-surface-__TOKEN__';
+        try{
+            if(kind!=='page'){
+                if(!canvas?.isConnected||canvas.getRootNode()!==document)return;
+                const rect=canvas.getBoundingClientRect();
+                if(rect.width<1||rect.height<1||getComputedStyle(canvas).visibility!=='visible')return;
+                // A cropped panel cannot be compared with the whole Unity camera.
+                const full=Math.abs(rect.left)<3&&Math.abs(rect.top)<3&&
+                    Math.abs(rect.width-innerWidth)<3&&Math.abs(rect.height-innerHeight)<3;
+                if(kind==='tone'&&!full)return;
+                if(kind==='scene'&&!full)kind='cropped';
+                style=document.createElement('style');
+                canvas.setAttribute(marker,'');
+                style.textContent='body, body * { visibility:hidden !important } body canvas['+marker+'] { visibility:visible !important }';
+                document.head.append(style);
+            }
+            await new Promise(resolve=>raf(()=>raf(resolve)));
+            await post('reference',kind);
+        }catch(e){await note('Source frame skipped '+e.message).catch(()=>{});}
+        finally{style?.remove();canvas?.removeAttribute?.(marker);}
+    };
     window.__THREE_UNITY_NOTE__ = note;
     // This handshake distinguishes a browser startup failure from a source app
     // that connected successfully and then needed time to build its world.
@@ -201,6 +340,7 @@
     const authoredValues = new WeakMap();
     const orbitCameras = new WeakMap();
     const gpuCanvases = new Set();
+    const foregroundViews=new WeakMap();
     const getContext = HTMLCanvasElement.prototype.getContext;
     HTMLCanvasElement.prototype.getContext = function(type, ...args) {
         const context = getContext.call(this, type, ...args);
@@ -230,7 +370,21 @@
                 return tex?.colorSpace==='srgb' && tex.type===ctx.THREE.UnsignedByteType &&
                     (!tex.internalFormat||tex.internalFormat==='SRGB8_ALPHA8');
             });
+            // Raw ShaderMaterial draws into a linear HDR attachment retain
+            // their radiance even if a later display pass cannot be rebuilt.
+            ctx.linearTarget=!!targets?.size && [...targets.keys()].every(t=>{
+                const tex=t?.texture;
+                return !!tex && tex.type!=null && (tex.type===ctx.THREE.HalfFloatType||tex.type===ctx.THREE.FloatType) &&
+                    (!tex.colorSpace||tex.colorSpace==='srgb-linear');
+            });
             ctx.colorComposite = colorComposite(ctx.scene,ctx.camera,ctx.renderer);
+            const draws=fullscreenPasses.get(ctx.renderer)?.passes||[];
+            ctx.displayProbe={targets:targets?.size,screen:targets?.has(null),draws:draws.length,linear:ctx.linearTarget,
+                presentations:draws.filter(p=>!p.output).length,direct:!!ctx.colorComposite,linked:!!ctx.colorComposite?.display};
+            ctx.passOwners=passOwners;
+            const foreground=foregroundViews.get(ctx.scene);
+            if(foreground?.primary===ctx.camera&&foreground.renderer===ctx.renderer)
+                ctx.foreground=foreground;
             ctx.offscreenViews = offscreenViews;
             if (!ctx.renderer?.domElement?.isConnected && !ctx.canvas) {
                 const attached = [...gpuCanvases].filter(el => el.isConnected);
@@ -248,6 +402,32 @@
             ctx.worldKey=worldKey(ctx.scene,candidates);
             ctx.drawCandidates=candidates;
             const options={context:ctx,write,writeChunk,progress:note,pageControls,authoredValues,orbitCameras,discoverLinks};
+            options.measureTone=canvas=>sourceFrame('tone',canvas);
+            // Read the bytes previously served to this document. Keep this
+            // diagnostic out of the application's network/asset ledger.
+            options.servedScript=async url=>{
+                const u=new URL(url);
+                if(u.origin!==location.origin||!/[.][cm]?js$/i.test(u.pathname)||u.pathname.startsWith('/__three_unity__/'))return '';
+                const response=await nativeFetch.call(window,endpoint+'served-script',{
+                    method:'POST',body:decodeURIComponent(u.pathname),mode:'same-origin',redirect:'error',
+                    signal:AbortSignal.timeout(4500)
+                });
+                if(!response.ok||Number(response.headers.get('content-length'))>8000000)return '';
+                return response.text();
+            };
+            if(diagnostics)options.sourceFrame=async(kind,canvas)=>{
+                const c=ctx.camera;
+                if(c?.position&&c?.quaternion&&kind!=='page'){
+                    const {x,y,z}=c.position,q=c.quaternion;
+                    await note('Source camera '+JSON.stringify({kind,position:[x,y,z],quaternion:[q.x,q.y,q.z,q.w],fov:c.fov}));
+                }
+                await sourceFrame(kind,canvas);
+            };
+            const opusPaths=/*__VELA_OPUS__*/ [];
+            if(opusPaths.length){
+                const {convertOpus}=await import('/__three_unity__/capture/native-media-controls.mjs');
+                options.opusHashes=await convertOpus(opusPaths,write);
+            }
             await captureScene(ctx.THREE, ctx.scene, ctx.camera, options);
             didFinish = true;
         } catch (e) { await fail(e); }
@@ -347,6 +527,7 @@
     const rootsAtStart = new Set(Object.getOwnPropertyNames(window));
     const knownContexts = new Set();
     const cameraPasses = new WeakMap(), fullscreenPasses=new WeakMap();
+    const passOwners=new WeakMap();
     // A target can be drawn from a Group (e.g. a separate occluder set),
     // which must not be promoted to a second playable scene.
     const offscreenViews = new WeakMap();
@@ -402,6 +583,7 @@
                 /\bgl_Position\s*=\s*vec4\s*\(\s*position\.xy\s*,/.test(mat?.vertexShader||'');
             if(quad.isMesh && mat?.isShaderMaterial && (fullTriangle||fullQuad||mat.depthTest===false && mat.depthWrite===false) && history.passes.length<128){
                 const inputs=Object.entries(mat.uniforms||{}).filter(([,u])=>u.value?.isRenderTargetTexture).map(([key,u])=>({key,texture:u.value}));
+                if(target?.texture)passOwners.set(target.texture,mat);
                 if(inputs.length){
                     // A composer often mutates one quad's texel step and weights between draws.
                     // Keep only this frame's parameter values. Do not duplicate GPU textures.
@@ -466,6 +648,7 @@
         wrapped.add(renderer);
         const probed = new WeakMap();
         const colorClears = new WeakMap();
+        const lastDraws=new WeakMap();
         const screen = {};
         // A surface can draw this very scene again from a virtual camera in
         // onBeforeRender. Only the outer call owns the presentation camera.
@@ -490,6 +673,26 @@
                 const sample=state==='waiting' && drawing && (scene?.isScene||scene?.isMesh&&scene.material?.isShaderMaterial);
                 const target=sample?(this.getRenderTarget?.()||null):null;
                 const clearsBeforeDraw=sample && this.autoClear && this.autoClearColor!==false;
+                if(sample&&item&&renderDepth===0&&!scene.overrideMaterial&&scene.isScene&&camera===item.camera&&!target?.isWebGLCubeRenderTarget){
+                    // Match scene sampling, not the final fullscreen pass.
+                    // Unknown or mixed layouts retain Unity quality settings.
+                    let samples=target?.samples;
+                    if(!target)try{samples=this.getContext?.().getContextAttributes?.()?.antialias===false?0:undefined;}catch{}
+                    const single=samples===0||samples===1;
+                    item.singleSample=(item.singleSample??true)&&single;
+                }
+                if(sample&&renderDepth===0){
+                    const surface=target||screen,version=colorClears.get(surface)||0;
+                    const prev=lastDraws.get(surface);
+                    if(!clearsBeforeDraw&&prev?.version===version&&prev.scene?.isScene&&
+                       prev.scene!==scene&&scene?.isScene&&prev.camera?.isPerspectiveCamera&&
+                       camera?.isPerspectiveCamera&&camera!==prev.camera&&camera.far<prev.camera.far*.25){
+                        const old=foregroundViews.get(prev.scene);
+                        const same=old?.scene===scene&&old.camera===camera&&old.primary===prev.camera&&old.renderer===this;
+                        foregroundViews.set(prev.scene,{renderer:this,scene,camera,primary:prev.camera,repeats:same?old.repeats+1:1});
+                    }
+                    lastDraws.set(surface,{scene,camera,version});
+                }
                 if(item && drawing){
                     item.lastDraw=performance.now();
                     if(!this.getRenderTarget?.())item.lastScreen=item.lastDraw;
@@ -544,6 +747,8 @@
     let previousShape = '', changed = started, previousVersion = '', verticesChanged=started;
     const signatures=new WeakMap();
     const activated = new Set();
+    const activationSteps=[];
+    let exploring=false,entryTime=0,entryCheck=0,waitingForEntry=0;
     let lastActivation = 0, activatedLabel = '', activatedControl = null;
     let initialUI=null,initialSceneVisibility=null,initialProbeControl=null,snapshotPending=false,snapshotAttempted=false;
     async function rememberInitial(control,best){
@@ -643,7 +848,7 @@
                 const screenPass=shaderOnly && n<=2 && vertices<=8 && cam.isOrthographicCamera &&
                     cam.left===-1 && cam.right===1 && cam.top===1 && cam.bottom===-1 && cam.position.lengthSq()<.001;
                 const score = n * 10 + Math.log2(1+vertices) + (c.raw ? 2 : 0) +
-                    (!screenPass && visibleGeometry && c.lastScreen!=null && performance.now()-c.lastScreen<1200?100000:0) +
+                    (!screenPass && (cam.isPerspectiveCamera||cam.isOrthographicCamera) && visibleGeometry && c.lastScreen!=null && performance.now()-c.lastScreen<1200?100000:0) +
                     (visibleGeometry&&!screenPass?1000000:0) - (screenPass?1000000:0);
                 if (n && score > largest) {
                     largest = score; best = c; hasContent=visibleGeometry && !screenPass;
@@ -674,6 +879,34 @@
             const lastResource = assets.reduce((t,r)=>Math.max(t,r.responseEnd),0);
             if(now-started<42000&&window.__threeUnityLoading())return;
             if(awaitingMaps&&now-started<15000)return;
+            // Some full-screen applications already render complex geometry
+            // under their start overlay. Only follow declared entry gestures.
+            if((best?.camera||gpuCanvases.size)&&!plan.steps?.length&&
+               !activatedControl&&document.readyState==='complete'&&now-started>3200&&now-lastResource>400){
+                if(exploring||now-entryTime<2100)return;
+                if(now-entryCheck>850||now-changed>2800){
+                    entryCheck=now;exploring=true;
+                    try{
+                        const {nextGesture,triggerGesture,pendingEntry}=await import('/__three_unity__/capture/native-entry-flow.mjs');
+                        const choice=window.__threeUnityKeyboard?nextGesture(activationSteps):null;
+                        if(!choice&&!activationSteps.length&&pendingEntry()){
+                            if(!waitingForEntry){
+                                waitingForEntry=now;
+                                note('正在等待可见的启动提示和程序初始化完成').catch(()=>{});
+                            }
+                            if(now-waitingForEntry<72000&&now-started<112000)return;
+                        }else waitingForEntry=0;
+                        if(choice){
+                            activationSteps.push(choice.record);entryTime=changed=now;
+                            note('正在验证入口操作 '+activationSteps.length+' / '+choice.record.code).catch(()=>{});
+                            triggerGesture(choice);
+                            return;
+                        }
+                    }finally{exploring=false;}
+                }
+            }
+            if(waitingForEntry&&now-waitingForEntry<72000&&now-started<112000)return;
+            if(activationSteps.length&&(now-entryTime<4900||now-started<7000))return;
             // A self-contained HTML interface can be an entry point in its own
             // right. Keep the same editable UI pipeline as multipage menus.
             // Do not turn a missing or still-loading 3D app into a false success.
@@ -741,11 +974,28 @@
                     if(!lib)lib=await import('/__three_unity__/three/build/three.module.js');
                 }
                 await window.__THREE_UNITY_CAPTURE__({THREE:lib, scene:best.scene, camera:best.raw?.camera || best.camera,
-                    raw:best.raw, renderer:best.renderer, compiledUniforms, customMaterials, activatedLabel, activatedControl,
+                    raw:best.raw, renderer:best.renderer, singleSample:best.singleSample===true, compiledUniforms, customMaterials, activatedLabel, activatedControl, activationSteps,
                     initialUI,initialSceneVisibility,initialProbeControl,revision:sourceRevision});
             } else if (now - started > 125000) {
                 clearInterval(scan); await fail('等待源码完成构建时未获取稳定的 Three.js 场景和相机。');
             }
         } catch (e) { clearInterval(scan); await fail(e); }
     }, 500);
+    // No synthetic clock on the real page. Keep only handles for delayed
+    // application work, never invoke callbacks out of order on this page.
+    const delayed=new Set();
+    const scheduleOnce=window.setTimeout.bind(window),scheduleAgain=window.setInterval.bind(window);
+    const clear=window.clearTimeout.bind(window);
+    window.setTimeout=function(fn,ms,...args){
+        if(typeof fn!=='function'||!(ms>=500&&ms<=228000)||delayed.size>=4096)return scheduleOnce(fn,ms,...args);
+        const id=scheduleOnce(function(...values){delayed.delete(id);return fn.apply(this,values);},ms,...args);
+        delayed.add(id);return id;
+    };
+    window.setInterval=function(fn,ms,...args){
+        const id=scheduleAgain(fn,ms,...args);
+        if(typeof fn==='function'&&ms>=500&&ms<=228000&&delayed.size<4096)delayed.add(id);
+        return id;
+    };
+    window.clearTimeout=window.clearInterval=function(id){delayed.delete(Number(id));clear(id);};
+    window.__threeUnityPendingAnimationTimer=()=>delayed.size>0;
 })();

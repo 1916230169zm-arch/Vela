@@ -16,7 +16,7 @@ namespace ThreeToUnity
     internal sealed class CaptureViewport : IDisposable
     {
         readonly ClientWebSocket socket = new ClientWebSocket();
-        readonly JavaScriptSerializer json = new JavaScriptSerializer();
+        readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 };
         int sequence;
 
         internal CaptureViewport(string profile, string entry, int width, int height)
@@ -62,6 +62,17 @@ namespace ThreeToUnity
             throw new TimeoutException("没有取得后台采集页面。");
         }
 
+        // Export the composited browser surface, even when WebGL discards the
+        // drawing buffer after each frame. This is never imported into Unity.
+        internal byte[] ReadSourceFrame()
+        {
+            using(var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(18))){
+                var result=Send("Page.captureScreenshot",new {format="png", fromSurface=true,
+                    captureBeyondViewport=false},timeout.Token);
+                return Convert.FromBase64String((string)result["data"]);
+            }
+        }
+
         Dictionary<string,object> Send(string method,object args,CancellationToken cancel)
         {
             int id=++sequence;
@@ -74,7 +85,8 @@ namespace ThreeToUnity
                     reply=socket.ReceiveAsync(new ArraySegment<byte>(buffer),cancel).GetAwaiter().GetResult();
                     if(reply.MessageType==WebSocketMessageType.Close)throw new IOException("采集页面提前断开。");
                     message.Write(buffer,0,reply.Count);
-                    if(message.Length>1024*1024)throw new IOException("采集页面回执过大。");
+                    long limit=method=="Page.captureScreenshot"?32*1024*1024:1024*1024;
+                    if(message.Length>limit)throw new IOException("采集页面回执过大。");
                 } while(!reply.EndOfMessage);
                 var obj=json.Deserialize<Dictionary<string,object>>(Encoding.UTF8.GetString(message.ToArray()));
                 object value;
@@ -84,6 +96,15 @@ namespace ThreeToUnity
             }
         }
 
-        public void Dispose(){socket.Dispose();}
+        public void Dispose(){
+            // This socket belongs to a dedicated random capture profile only.
+            // Give Chromium a chance to flush files before falling back to
+            // the host's process-tree cleanup.
+            if(socket.State==WebSocketState.Open)try{
+                using(var timeout=new CancellationTokenSource(1500))
+                    Send("Browser.close",new {},timeout.Token);
+            }catch(Exception){}
+            socket.Dispose();
+        }
     }
 }

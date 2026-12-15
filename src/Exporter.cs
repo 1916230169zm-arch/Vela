@@ -99,7 +99,7 @@ namespace ThreeToUnity
             var first=entries[0];string title=first.title;
             var stats=first.stats;
             bool hasControls=entries.Any(e=>Rows(e.ui,"elements").Length>0 || Rows(e.ui,"audio").Length>0);
-            int audioCount=CopySourceAudio(root,capture);
+            int audioCount=CopySourceAudio(root,capture,warnings);
             if(entries.Any(e=>Rows(e.ui,"faces").Length>0)){
                 int licenses=0;
                 foreach(string file in WebProjectPackage.Files(root)){
@@ -142,7 +142,7 @@ namespace ThreeToUnity
             report.AppendLine(t.T("viewport")+"  "+Count(stats,"viewportWidth")+" × "+Count(stats,"viewportHeight")+" CSS px");
             report.AppendLine(t.T("resolution")+"  "+size+"    "+t.T("dimensions"));
             if(convertedPrograms>0)report.AppendLine(t.T("shaders")+"  "+convertedPrograms+"    "+t.T("edit"));
-            if(File.Exists(Path.Combine(capture,"native-workers.json")))report.AppendLine(t.T("worker"));
+            if(entries.Any(e=>File.Exists(Path.Combine(package,e.folder+"Capture/native-workers.json"))))report.AppendLine(t.T("worker"));
             report.AppendLine(t.T("native"));
             if(audioCount>0)report.AppendLine(t.T("audio")+"  "+audioCount+"    Capture/AudioAssets");
             foreach(var entry in entries){
@@ -159,7 +159,7 @@ namespace ThreeToUnity
                 DescribeBehaviours(Path.Combine(package,entry.folder+"Capture"),work,json,entry.stats,entry.ui,report,warnings,sceneInputs,language);
             }
             var distinct=warnings.Where(s=>!String.IsNullOrWhiteSpace(s)).Distinct().ToArray();
-            int issues=Math.Max(distinct.Length,Count(stats,"warnings"));
+            int issues=Math.Max(distinct.Length,entries.Max(e=>Count(e.stats,"warnings")));
             if(issues>0)report.AppendLine(t.T("review"));
             foreach(string warning in distinct)report.AppendLine("• "+t.Warning(warning));
             report.AppendLine(t.T("stats"));
@@ -169,7 +169,7 @@ namespace ThreeToUnity
                 var fields=entry.stats;
                 report.AppendLine();
                 report.AppendLine(t.T("scene")+"    Generated/"+entry.output+".unity");
-                foreach(string key in new[]{"nodes","geometries","materials","textures","instances","triangles","shadowLights","observedChannels","sampledLoops"})
+                foreach(string key in new[]{"nodes","geometries","materials","textures","instances","triangles","shadowLights","shadowResponseMeshes","litShaderPatches","observedChannels","rateChannels","periodicChannels","finiteChannels","sampledLoops","motionKeys","uv1Geometries","uvSlots"})
                     if(fields.ContainsKey(key))report.AppendLine(t.T(key=="geometries"?"meshes":key)+"  "+Count(fields,key));
                 report.AppendLine(t.T("raw")+"    "+entry.folder+"Capture/stats.json");
             }
@@ -190,24 +190,51 @@ namespace ThreeToUnity
                 OutputDescription=recoveryNote!=null?"已按包内模型生成原生场景":issues>0?"已生成原生场景，请查看转换差异":"已生成原生场景"};
         }
 
-        private static int CopySourceAudio(string root,string capture)
+        private static bool CompletePcm(string file)
+        {
+            if(!File.Exists(file))return false;
+            using(var input=File.OpenRead(file)){
+                byte[] header=new byte[44];
+                return input.Read(header,0,44)==44 && input.Length>44 &&
+                    Encoding.ASCII.GetString(header,0,4)=="RIFF" && Encoding.ASCII.GetString(header,8,8)=="WAVEfmt " &&
+                    BitConverter.ToUInt32(header,4)==input.Length-8 && BitConverter.ToUInt32(header,40)==input.Length-44;
+            }
+        }
+        private static int CopySourceAudio(string root,string capture,List<string> warnings)
         {
             var extensions=new HashSet<string>(new[]{".wav",".ogg",".mp3",".aif",".aiff"},StringComparer.OrdinalIgnoreCase);
             string output=Path.Combine(capture,"AudioAssets");
             var visited=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            int count=0;
+            int count=0,opaque=0;
             foreach(string file in WebProjectPackage.Files(root).Where(f=>extensions.Contains(Path.GetExtension(f)))){
                 string rel=WebProjectPackage.Relative(root,file);
                 if(rel.StartsWith("public/",StringComparison.OrdinalIgnoreCase) && File.Exists(Path.Combine(root,rel.Substring(7))))
                     continue;
-                WebProjectPackage.Copy(file,Path.Combine(output,rel));
-                count++;
+                string target=Path.Combine(output,rel);
+                if(CaptureHost.IsOggOpus(file)){
+                    string hash;
+                    using(var input=File.OpenRead(file))
+                    using(var sha=System.Security.Cryptography.SHA256.Create())
+                        hash=BitConverter.ToString(sha.ComputeHash(input)).Replace("-","").ToLowerInvariant();
+                    string wav=Path.Combine(output,"opus-"+hash+".wav");
+                    if(CompletePcm(wav))count++;
+                    else{
+                        if(File.Exists(wav))File.Move(wav,wav+".bytes");
+                        WebProjectPackage.Copy(file,target+".bytes");
+                        opaque++;
+                    }
+                }else{
+                    if(File.Exists(target))target=Path.Combine(output,"source-"+Guid.NewGuid().ToString("N")+Path.GetExtension(file));
+                    WebProjectPackage.Copy(file,target);
+                    count++;
+                }
                 string dir=Path.GetDirectoryName(file);
                 if(visited.Add(dir))foreach(string item in Directory.EnumerateFiles(dir)){
                     if(System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(item),@"^(?:licen[cs]e|copying)(?:\.txt|\.md)?$",System.Text.RegularExpressions.RegexOptions.IgnoreCase)
                         && !WebProjectPackage.HasLink(root,item))WebProjectPackage.Copy(item,Path.Combine(output,WebProjectPackage.Relative(root,item)));
                 }
             }
+            if(opaque>0)warnings.Add(opaque+" 个 Ogg Opus 音频超出解码预算或未能解码，原始数据已保存为 .ogg.bytes，未作为 Unity AudioClip 导入。");
             return count;
         }
 
@@ -329,8 +356,8 @@ namespace ThreeToUnity
                 object bindings;
                 if(data!=null && data.TryGetValue("controls",out bindings)){
                     var names=(bindings as object[]??new object[0]).OfType<string>().Distinct();
-                    var mode=data.ContainsKey("direct")?bt.Get("Direct"):bt.Get("Duration",Field(data,"seconds"));
-                    report.AppendLine(bt.Get("Playback",mode,Field(data,"tracks"),bt.Join(names)));
+                    var mode=data.ContainsKey("direct")||data.ContainsKey("character")?bt.Get("Direct"):bt.Get("Duration",Field(data,"seconds"));
+                    report.AppendLine(bt.Motion(String.Equals(Field(data,"freeCamera"),"true",StringComparison.OrdinalIgnoreCase),data.ContainsKey("character"),mode,Field(data,"tracks"),bt.Join(names)));
                 }
             }
             if(controls.Length>0)report.AppendLine(bt.Get("Elements",controls.Length));
