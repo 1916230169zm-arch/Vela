@@ -2,15 +2,19 @@
 
 [English](README.md) · 简体中文 · [日本語](README_JA.md)
 
+**Vela 0.8** 改进了动画循环、角色移动、材质转换、光照和 GPU 实例绘制。[查看自 v0.7.4 以来的更新](docs/release-0.8_CN.md)。
+
 把 Three.js 项目拖进 Vela，在 Unity 里打开生成的 `.unity` 场景，即可单独编辑网格、材质和相机。**场景运行时无需浏览器。**
 
-[**下载 Windows x64 版**](../../releases/latest)　·　[**看 26 秒演示**](../../raw/main/images/aoba-demo.mp4)　·　[**下载示例 ZIP**](../../raw/main/examples/Gull-Point-Harbor.zip)
+[**下载 Windows x64 版**](../../releases/latest)　·　[**早期演示（26 秒）**](../../raw/main/images/aoba-demo.mp4)
 
-[![《青葉》相同视角对比，左侧为 Three.js 原版，右侧为导入的 Unity 原生场景。](images/aoba-comparison.png)](../../raw/main/images/aoba-demo.mp4)
+| 《青葉》Three.js 原版 | Unity · Vela 0.8 |
+| :---: | :---: |
+| [![Three.js 原版的青葉街角](images/aoba-three.png)](images/aoba-three.png) | [![Vela 0.8 转换后在 Unity 播放模式下的青葉街角](images/aoba-unity-08.png)](images/aoba-unity-08.png) |
 
-**从 HTML 到 Unity 的《青葉》街角**。预览版导入了 124 个网格和 126 个材质，生成了 24 个 Unity 着色器。可查看 1920 × 1080 的 [Three.js 原图](images/aoba-three.png)和 [Unity 原图](images/aoba-unity.png)。视频用相同的相机路径展示两个场景，转换过程和运镜均经过剪辑。
+**《青葉》同视角对比**。点击图片可查看 1920 × 1080 原图。右图来自本次在 Unity 2022.3.55f1c1 内置管线中新建的工程，共导入 124 个网格、126 个材质。在播放模式下通过相机控制器验证了旋转、缩放、平移和复位。部分材质仍使用烘焙贴图，采样动画可能停顿或跳帧。
 
-演示采用 Unity 2022.3.55f1c1 内置渲染管线。Unity 中的咖啡店偏暗，部分光照烘焙到了顶点色，采样动画可能停顿或跳帧。演示展示了 Vela 0.7.4 中的改动。可下载的[开源示例](examples/harbor)是另一个体积较小的港湾场景。
+[26 秒视频](../../raw/main/images/aoba-demo.mp4)来自早期预览版，已调整播放节奏。
 
 <details>
 <summary>查看软件界面和支持的项目类型</summary>
@@ -23,7 +27,7 @@
 
 ## 第一次转换
 
-Vela 0.7.4 适用于 Windows x64，需要 .NET Framework 4.8，以及本机已安装并激活的 Unity 编辑器 2022.2 或更高版本。采集运行中的网页还需要 Microsoft Edge 或 Google Chrome。
+Vela 0.8 适用于 Windows x64，需要 .NET Framework 4.8，以及本机已安装并激活的 Unity 编辑器 2022.2 或更高版本。采集运行中的网页还需要 Microsoft Edge 或 Google Chrome。
 
 **只转换来源可信的项目和依赖。** Vela 会在采集时运行网页代码，并向目标工程写入脚本。导入已有工程前，请先保存当前工作并备份工程。
 

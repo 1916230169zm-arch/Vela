@@ -2,15 +2,19 @@
 
 English · [简体中文](README_CN.md) · [日本語](README_JA.md)
 
+**Vela 0.8** improves animation loops, character movement, material conversion, lighting and GPU instancing. [See what changed since v0.7.4](docs/release-0.8.md).
+
 Drop a Three.js project into Vela and open the resulting `.unity` file. Edit individual meshes, materials and cameras in the Unity Editor. **The scene runs without a browser.**
 
-[**Download for Windows x64**](../../releases/latest)　·　[**Watch the 26-second demo**](../../raw/main/images/aoba-demo.mp4)　·　[**Try a sample ZIP**](../../raw/main/examples/Gull-Point-Harbor.zip)
+[**Download for Windows x64**](../../releases/latest)　·　[**Earlier demo (26 s)**](../../raw/main/images/aoba-demo.mp4)
 
-[![Aoba at the same camera angle in Three.js on the left and the native Unity scene on the right.](images/aoba-comparison.png)](../../raw/main/images/aoba-demo.mp4)
+| Three.js · Aoba | Unity · Vela 0.8 |
+| :---: | :---: |
+| [![Aoba in Three.js](images/aoba-three.png)](images/aoba-three.png) | [![Aoba converted with Vela 0.8 in Unity Play mode](images/aoba-unity-08.png)](images/aoba-unity-08.png) |
 
-**Aoba, from HTML to Unity.** The preview build imported 124 meshes and 126 materials and generated 24 Unity shaders. Compare the [Three.js render](images/aoba-three.png) with the [Unity render](images/aoba-unity.png) at 1920 × 1080. The video follows the same camera path in both scenes. Conversion and camera movement are shown at an edited pace.
+**Aoba at 1920 × 1080.** Open either image at full size. The Unity view comes from a fresh import into Unity 2022.3.55f1c1 with the Built-in pipeline. Vela imported 124 meshes and 126 materials. We checked rotation, zoom, pan and reset through the camera controller in Play mode. Some materials use baked textures. Sampled motion may still stop or jump.
 
-This preview uses Unity 2022.3.55f1c1 and the Built-in pipeline. The café is darker in Unity, some lighting is baked into vertex colors, and sampled animations may pause or jump. The preview shows the changes included in Vela 0.7.4. The [downloadable example](examples/harbor) is a separate, smaller scene with source code.
+The [26-second video](../../raw/main/images/aoba-demo.mp4) shows an earlier preview with edited timing.
 
 <details>
 <summary>See the Windows app and what it can import</summary>
@@ -23,7 +27,7 @@ Start a new Built-in, URP or HDRP project, or import into an existing project. V
 
 ## First conversion
 
-For Vela 0.7.4, use Windows x64 with .NET Framework 4.8, a licensed local installation of the Unity Editor 2022.2 or later, and Microsoft Edge or Google Chrome for scene capture.
+For Vela 0.8, use Windows x64 with .NET Framework 4.8, a licensed local installation of the Unity Editor 2022.2 or later, and Microsoft Edge or Google Chrome for scene capture.
 
 **Only convert projects and dependencies you trust.** Vela runs web code during capture and adds scripts to the destination project. Save your work and back up an existing project first.
 
