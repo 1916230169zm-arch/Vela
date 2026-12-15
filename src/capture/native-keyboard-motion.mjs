@@ -15,18 +15,68 @@ const snapshot=o=>({p:o.position.clone(),q:o.quaternion.clone()});
 const stationary=(a,b)=>length(rate(a,b,1))<1e-7;
 const codes=[...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'].map(v=>'Key'+v).concat(['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Space']);
 
+// A source handler can contain both statically understood view assignments
+// and a continuous camera controller. Supersede a static assignment only when
+// the stepped controller reproduces that same unconditional key-down pose.
+export function uncoveredActions(actions,node,views){
+  const keep=[];
+  for(const a of actions){
+    if(a.node!==node){keep.push(a);continue;}
+    const view=views.find(v=>v.code===a.input);
+    if(!view||a.trigger!=='keydown'||a.operation!=='set'||a.expression?.length||
+       a.condition?.length||!Number.isFinite(a.value)||!['x','y','z'].includes(a.axis))return;
+    if(a.property==='position'){
+      const expected=a.axis==='z'?-view.z:view[a.axis];
+      if(!(Math.abs(a.value-expected)<.005))return;
+    }else if(a.property==='rotation'&&a.order==='YXZ'){
+      const difference=a.value+(a.axis==='x'?view.pitch:a.axis==='y'?view.yaw:0);
+      if(!(Math.abs(Math.atan2(Math.sin(difference),Math.cos(difference)))<.002))return;
+    }else return;
+  }
+  return keep;
+}
+
 // Some applications read an ordinary closure over a key set. There is no
 // controller object to introspect. Verify motion with the real event listeners
 // in a disposable, stepped document, independently of the implementation.
 export async function keyboardMotion(writer,scene,camera,observed){
   if(!window.__threeUnityKeyboard&&!window.onkeydown&&!document.onkeydown)return;
-  if(writer.objects.size>2500||writer.hasOrbit||writer.actions.length)return;
+  if(writer.hasOrbit)return;
+  const cameraNode=writer.objects.get(camera);
+  const canLook=cameraNode&&camera?.isPerspectiveCamera&&(!camera.parent||camera.parent.isScene)&&
+    !writer.authoredClipProperties?.has(camera);
+  if(!canLook&&(writer.objects.size>2500||writer.actions.length))return;
   const restore=preserveProbeStorage();
   let probe;
   try{
-    probe=await openControlProbe(scene,'canvas',null,[],45,true,true);
+    probe=await openControlProbe(scene,'canvas',null,[],180,true,true,true);
     const {app,win}=probe,view=app.renderer.domElement;
     if(!view?.isConnected)return;
+    if(canLook&&app.camera?.isPerspectiveCamera){
+      const {probeFreeCamera}=await import('./native-free-camera.mjs');
+      const free=await probeFreeCamera(probe,cameraNode,camera,writer.options.liveControls);
+      const remaining=free&&uncoveredActions(writer.actions,cameraNode,free.views);
+      if(remaining){
+        const inputs=[...free.keys,...free.views,...free.modifiers,...free.overlays,
+          ...(free.scales||[]),...(free.fullscreen||[])].map(k=>k.code);
+        if(free.route?.code)inputs.push(free.route.code);
+        await writer.options.write('native-motion.json',JSON.stringify({version:1,step:free.step,
+          duration:0,wrap:'hold',tracks:[],controls:[],freeCamera:free}));
+        if(remaining.length!==writer.actions.length&&writer.cameraStartMatrix){
+          const row=writer.nodes.find(n=>n.id===cameraNode);
+          if(row)row.matrix=writer.cameraStartMatrix;
+        }
+        writer.actions=remaining;
+        writer.warn('自由相机通过隔离页面实测生成。按键、视点、拖动和移动响应可编辑。'+(free.walkArea?
+          '已实测 '+free.walkArea.sections.length+' 个行走截面和 '+free.walkArea.obstacles.length+' 个内部障碍。仅约束已核实的静态边界。':
+          '未核实行走边界，保留自由移动。')+(free.walkArea?.surface?
+          '已用双向行走采样验证 '+free.walkArea.surface.faces.length+' 个地面三角形，按实测视高、坡度和台阶移动。':'')+
+          '动态避障、步态及未验证的手势需另行核对。');
+        return {cameraNode,tracks:1,seconds:free.route?.frames?.length*free.step||0,controls:[...new Set(inputs)],
+          freeCamera:true,views:free.views.length,lookButtons:free.buttons};
+      }
+    }
+    if(writer.objects.size>2500||writer.actions.length)return;
     const excluded=new Set([...observed,...(observed.extended||[])].map(t=>t.node));
     const objects=new Map([...writer.objects].map(([o,id])=>[id,o]));
     const matches=matchNodes(writer,scene,camera,app).filter(([o,id])=>{
@@ -35,7 +85,7 @@ export async function keyboardMotion(writer,scene,camera,observed){
         &&src?.position.distanceTo(o.position)<.0001&&src.quaternion.angleTo(o.quaternion)<.0001;
     });
     if(!matches.length)return;
-    let now=0;
+    let now=win.performance.now();
     function step(count,ms){
       for(let i=0;i<count;i++)if(!win.__threeUnityStep(now+=ms))throw Error('源渲染循环已停止');
     }

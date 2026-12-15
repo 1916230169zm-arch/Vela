@@ -1,4 +1,5 @@
 import {openControlProbe,closeControlProbe,preserveProbeStorage,domPath} from './native-control-effects.mjs';
+import {probeKeyCodes,eventKey} from './native-probe-keys.mjs';
 import {probeRules} from './native-rules.mjs';
 
 // Probe the author's own callbacks in a disposable document. Labels, button
@@ -55,7 +56,8 @@ export async function panelController(writer,scene,camera,navigation){
         const tick=()=>win.__threeUnityStep(time+=25);
         const step=n=>{for(let j=0;j<n;j++)tick();};
         const frame=app.renderer.domElement;
-        const input=(code,on)=>frame.dispatchEvent(new win.KeyboardEvent(on?'keydown':'keyup',{bubbles:true,cancelable:true,code,key:code.startsWith('Key')?code.slice(3).toLowerCase():code}));
+        const keys=await probeKeyCodes(win);
+        const input=(code,on)=>frame.dispatchEvent(new win.KeyboardEvent(on?'keydown':'keyup',{bubbles:true,cancelable:true,code,key:eventKey(code)}));
         const active=snapshot();
         const initialText=controls.map(c=>live(c)?.textContent??'');
         // Measure reflow with each HTML details element in its other state.
@@ -109,8 +111,12 @@ export async function panelController(writer,scene,camera,navigation){
           }
         }
         if(ui.pause){
-          input('Escape',true);input('Escape',false);
-          if(shown(el)){ui.pauseKey='Escape';el.click();}
+          for(const code of keys.filter(k=>!profile.keys.some(b=>b.source===k)).slice(0,16)){
+            input(code,true);input(code,false);
+            if(shown(el)&&read(el)===paused?.[index(find(el))]?.text){
+              ui.pauseKey=code;el.click();break;
+            }
+          }
           // Blur is opt-in. Detect the same panel transition in the disposable
           // probe without shifting desktop focus.
           if(!shown(el)){
@@ -121,7 +127,7 @@ export async function panelController(writer,scene,camera,navigation){
             }
           }
         }
-        controller.finish('__tu_title__','__tu_body__');
+        controller.finish?.('__tu_title__','__tu_body__');
         const finish=snapshot();
         ui.title=select('__tu_title__')?.r.key;ui.body=select('__tu_body__')?.r.key;
         const detail=live(select('__tu_body__')),title=live(select('__tu_title__'));
@@ -200,8 +206,11 @@ export async function panelController(writer,scene,camera,navigation){
           if(await replacement(controller)){
             const current=win.__tuController;
             for(let i=0;i<80&&(!shown(live(find(frame)))||live(controls.find(c=>c.r.id===ui.pause))?.disabled);i++){tick();await wait(40);}
-            input('KeyR',true);input('KeyR',false);
-            if(await replacement(current))ui.resetKey='R';
+            for(const code of keys.filter(k=>k!==ui.pauseKey&&!profile.keys.some(b=>b.source===k)).slice(0,12)){
+              input(code,true);input(code,false);
+              for(let i=0;i<6&&win.__tuController===current;i++)await wait(30);
+              if(win.__tuController!==current){ui.resetKey=code;break;}
+            }
           }
         }
         profile.rules.ui=ui;

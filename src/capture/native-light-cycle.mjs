@@ -2,6 +2,39 @@ import {domPath,closeControlProbe,preserveProbeStorage} from './native-control-e
 import {emissionOf} from './native-uniform-effects.mjs';
 import {pixelImage} from './native-interactions.mjs';
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
+// An arbitrary projector can also be a shadow or refraction map. Require a
+// color target with an observed reflected camera, or a matching pinhole from
+// its projection matrix. Only accept a single unambiguous planar surface.
+export function cycleReflection(writer,obj){
+  const {compiledUniforms,camera,offscreenViews}=writer.options.context||{};
+  if(!camera||!obj?.isMesh||obj.isInstancedMesh||obj.isSkinnedMesh||
+     !obj.material?.isMeshStandardMaterial||obj.material.transparent)return;
+  const inputs=Object.values(compiledUniforms?.get(obj.material)||{}).map(v=>v?.value);
+  const textures=inputs.filter(t=>t?.isRenderTargetTexture&&!t.isDepthTexture&&!t.isCubeTexture);
+  const matrices=inputs.filter(v=>v?.isMatrix4&&v.determinant());
+  if(textures.length!==1||!matrices.length||!(textures[0].image?.width>0))return;
+  const g=obj.geometry,T=writer.T;
+  if(!g.boundingBox)g.computeBoundingBox();
+  const box=g.boundingBox,size=box.getSize(new T.Vector3()).toArray();
+  const axis=size.indexOf(Math.min(...size)),epsilon=Math.max(...size)*1e-5;
+  if(axis<0||size[axis]>epsilon||size.filter(n=>n>epsilon).length!==2)return;
+  const center=box.getCenter(new T.Vector3()),local=new T.Vector3().setComponent(axis,1);
+  const normal=local.clone().applyNormalMatrix(new T.Matrix3().getNormalMatrix(obj.matrixWorld));
+  const point=center.clone().applyMatrix4(obj.matrixWorld),eye=camera.getWorldPosition(new T.Vector3());
+  const reflected=eye.clone().addScaledVector(normal,-2*normal.dot(eye.clone().sub(point)));
+  const tolerance=1e-4*Math.max(1,eye.distanceTo(point));
+  if(reflected.distanceTo(eye)<tolerance)return;
+  const pass=offscreenViews?.get(textures[0]);
+  if(pass?.world){
+    if(pass.camera===camera||new T.Vector3().setFromMatrixPosition(pass.world).distanceTo(reflected)>tolerance)return;
+  }else if(!camera.isPerspectiveCamera||!matrices.some(matrix=>{
+    const p=new T.Vector4(0,0,1,0).applyMatrix4(matrix.clone().invert());
+    if(Math.abs(p.w)<1e-8)return false;
+    const q=new T.Vector3(p.x,p.y,p.z).divideScalar(p.w);
+    return q.distanceTo(reflected)<=tolerance||q.applyMatrix4(obj.matrixWorld).distanceTo(reflected)<=tolerance;
+  }))return;
+  return {plane:[local.x,local.y,-local.z,-local.dot(center)],width:textures[0].image.width};
+}
 function minutes(text){
   const m=/^([01]?\d|2[0-3]):([0-5]\d)$/.exec(text.trim());
   return m?Number(m[1])*60+Number(m[2]):NaN;
@@ -175,20 +208,12 @@ export async function lightCycle(writer,scene,rows,states,match){
           // a control lowers the surface roughness. Require both the shader
           // evidence and a single flat, opaque source mesh.
           for(const u of alt.uniforms){
-            if(u.property!=='_Roughness'||Math.min(...u.values)>.4)continue;
+            if(u.property!=='_Roughness')continue;
             const obj=[...writer.objects].find(([,node])=>u.node===node)?.[0];
-            if(!obj?.isMesh||obj.isInstancedMesh||!obj.material?.isMeshStandardMaterial||obj.material.transparent)continue;
-            const uniforms=Object.entries(writer.options.context?.compiledUniforms?.get(obj.material)||{});
-            const textures=uniforms.filter(([,v])=>v?.value?.isRenderTargetTexture);
-            if(textures.length!==1||!/mirror|reflect/i.test(textures[0][0])||!uniforms.some(([,v])=>v?.value?.isMatrix4))continue;
-            const g=obj.geometry;
-            if(!g.boundingBox)g.computeBoundingBox();
-            const box=g.boundingBox,size=box.max.clone().sub(box.min).toArray();
-            const axis=size.indexOf(Math.min(...size));
-            if(axis<0||size[axis]>.001||size.filter(n=>n>.001).length!==2)continue;
-            u.plane=[0,0,0,-box.getCenter(box.min.clone()).toArray()[axis]];
-            u.plane[axis]=axis===2?-1:1;
-            u.scale=(textures[0][1].value.image?.width||innerWidth*.5)/innerWidth;
+            const reflection=cycleReflection(writer,obj);
+            if(!reflection)continue;
+            u.plane=reflection.plane;
+            u.scale=reflection.width/innerWidth;
             break;
           }
           cycle.alternate=alt;

@@ -97,6 +97,10 @@ async function renderLoop(input,filters){
   }
   node.connect(offline.destination);src.start();
   const rendered=await offline.startRendering();
+  return pcmWave(rendered,length);
+}
+async function pcmWave(rendered,start=0){
+  const {numberOfChannels:channels,sampleRate:rate}=rendered,length=rendered.length-start;
   const size=length*channels*2,bytes=new ArrayBuffer(44+size),v=new DataView(bytes);
   const str=(at,text)=>[...text].forEach((c,j)=>v.setUint8(at+j,c.charCodeAt(0)));
   const word=(at,x)=>v.setUint16(at,x,true),dword=(at,x)=>v.setUint32(at,x,true);
@@ -104,10 +108,50 @@ async function renderLoop(input,filters){
   dword(24,rate);dword(28,rate*channels*2);word(32,channels*2);word(34,16);str(36,'data');dword(40,size);
   for(let c=0;c<channels;c++){
     const pcm=rendered.getChannelData(c);
-    for(let i=0;i<length;i++)v.setInt16(44+2*(i*channels+c),Math.round(Math.min(1,Math.max(-1,pcm[length+i]))*32767),true);
+    for(let i=0;i<length;i++)v.setInt16(44+2*(i*channels+c),Math.round(Math.min(1,Math.max(-1,pcm[start+i]))*32767),true);
   }
   const hash=new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));
   return {bytes,sha256:[...hash].map(x=>x.toString(16).padStart(2,'0')).join('')};
+}
+// Bound decoded memory using Ogg page granule positions before decoding.
+export function opusSize(input){
+  const b=new Uint8Array(input),v=new DataView(input),channels=b[27+b[26]+9];
+  if(channels!==1&&channels!==2)return Infinity;
+  let end=0;
+  for(let i=0;i<b.length;){
+    if(i+27>b.length||v.getUint32(i)!==0x4f676753||(i&&(b[i+5]&2)))return Infinity;
+    const n=b[i+26];let next=i+27+n;
+    for(let k=0;k<n;k++)next+=b[i+27+k];
+    if(!(next<=b.length))return Infinity;
+    if(b[i+5]&4){
+      if(next!==b.length||v.getUint32(i+10,true)!==0)return Infinity;
+      end=v.getUint32(i+6,true);
+    }
+    i=next;
+  }
+  return end?end*channels*2:Infinity;
+}
+export async function convertOpus(paths,write){
+  const hashes=new Map();
+  let offline,budget=192*1024*1024;
+  for(const path of paths){
+    try{
+      const response=await fetch(path,{cache:'force-cache'});
+      if(!response.ok||Number(response.headers.get('content-length'))>12*1024*1024)continue;
+      const input=await response.arrayBuffer(),limit=Math.min(budget,48*1024*1024);
+      if(input.byteLength>12*1024*1024||opusSize(input)>limit)continue;
+      const sourceHash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',input)),v=>v.toString(16).padStart(2,'0')).join('');
+      if(hashes.has(sourceHash))continue;
+      offline??=new OfflineAudioContext(1,1,48000);
+      const audio=await offline.decodeAudioData(input);
+      if(audio.numberOfChannels>2||!audio.length||audio.length*audio.numberOfChannels*2>limit)continue;
+      const {bytes,sha256}=await pcmWave(audio);
+      await write('AudioAssets/opus-'+sourceHash+'.wav',bytes);
+      hashes.set(sourceHash,sha256);
+      budget-=bytes.byteLength;
+    }catch{/* Exporter retains the original data and reports unconverted tracks. */}
+  }
+  return hashes;
 }
 export async function captureMediaControls(base){
   const frame=await loadProbe();

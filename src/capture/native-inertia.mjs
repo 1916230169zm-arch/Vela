@@ -41,19 +41,26 @@ function pulse(nodes,step,elapsed){
   }
 }
 
-function measure({body,pivot,input,step,reset,refs,radius}){
+function measure({body,pivot,input,step,reset,resetCode,refs,radius,candidates,movement}){
   const start=body.position.clone();
   const state=refs.filter(v=>near(v.x,start.x)&&near(v.y,start.z));
   const idle=refs.filter(v=>!v.x&&!v.y);
   requireTest(state.length&&idle.length>=2,'没有独立的平面状态');
-  function move(code,n=1,brake=false){
-    if(brake)input('Space',true);
+  function move(code,n=1,brake=''){
+    if(brake)input(brake,true);
     input(code,true);
-    try{step(n);}finally{input(code,false);if(brake)input('Space',false);}
+    try{step(n);}finally{input(code,false);if(brake)input(brake,false);}
   }
+  // Derive the calibration axis from the measured displacement.
+  const positive=movement.find(code=>{
+    reset();move(code);
+    return body.position.x>start.x+1e-7&&near(body.position.z,start.z)&&pivot.rotation.z<0;
+  });
+  requireTest(positive,'未找到正向水平输入');
+  reset();
   function sample(){
     const x=body.position.x;
-    move('KeyD');
+    move(positive);
     return {d:body.position.x-x,a:-pivot.rotation.z};
   }
   const first=sample(),v=first.d/dt;
@@ -66,7 +73,7 @@ function measure({body,pivot,input,step,reset,refs,radius}){
   const at=(x,z,vx=0,vz=0)=>{point.set(x,z);speed.set(vx,vz);tilt.set(0,0);step(1);};
   const origin=()=>at(start.x,start.z);
   const keys=[];
-  for(const code of ['KeyW','KeyS','KeyA','KeyD','ArrowUp','ArrowLeft','ArrowDown','ArrowRight']){
+  for(const code of movement){
     origin();
     const initial=body.quaternion.clone();
     move(code);
@@ -79,13 +86,19 @@ function measure({body,pivot,input,step,reset,refs,radius}){
     keys.push({code:code.replace('Key',''),right,forward});
   }
   requireTest(new Set(keys.map(k=>[k.right,k.forward].join())).size===4,'缺少双向按键');
-  origin();move('KeyD',1,true);
-  const stopDamp=speed.x/v*damp;
+  const key=k=>k.code.length===1?'Key'+k.code:k.code;
+  const axis=(x,z)=>key(keys.find(k=>k.right===x&&k.forward===-z));
+  let stopDamp=damp,brakeCode='';
+  for(const code of candidates.filter(c=>c!==resetCode&&!keys.some(k=>key(k)===c)).slice(0,12)){
+    origin();move(positive,1,code);
+    const measured=speed.x/v*damp;
+    if(measured>0&&measured<damp-1e-6){stopDamp=measured;brakeCode=code;break;}
+  }
   requireTest(stopDamp>0&&stopDamp<=damp+1e-6,'阻尼测量失败');
   origin();
   let x=start.x,z=start.z,vx=0,vz=0,tx=0,tz=0;
   for(const [a,b,brake,n] of [[1,-1,false,9],[0,0,true,5],[-1,1,true,7],[0,0,false,12]]){
-    const held=[a===1?'KeyD':a===-1?'KeyA':'',b===1?'KeyS':b===-1?'KeyW':'',brake?'Space':''].filter(Boolean);
+    const held=[a&&axis(a,0),b&&axis(0,b),brake&&brakeCode].filter(Boolean);
     try{
       for(const code of held)input(code,true);
       for(let i=0;i<n;i++){
@@ -99,7 +112,7 @@ function measure({body,pivot,input,step,reset,refs,radius}){
   }
   reset();
   requireTest(body.position.distanceTo(start)<1e-6&&!speed.length()&&!tilt.length(),'复位行为不一致');
-  return {at,damp,point,speed,keys,model:{rate,angle,radius,reset:'R',brake:near(stopDamp,damp)?'':'Space',
+  return {at,damp,point,speed,keys,model:{rate,angle,radius,reset:resetCode,brake:brakeCode,
     smoothing:round(-Math.log(q)*rate),acceleration,damping:round(-Math.log(damp)*rate),braking:round(-Math.log(stopDamp)*rate)}};
 }
 
@@ -152,19 +165,25 @@ async function appendStages(writer,camera,stages,snapshots,pivotNode,materials){
 
 // Classify by verified motion and physical responses. No title, DOM class,
 // asset name, level count, key path through a level or source text is required.
-export async function probeInertia({writer,scene,camera,app,eye,profile,shownNow,read,live,input,step,tick,controls,shown,win}){
+export async function probeInertia({writer,scene,camera,app,eye,profile,shownNow,read,live,input,step,tick,controls,shown,win,candidates,movement}){
   const pairs=matchNodes(writer,scene,camera,app).filter(([o])=>o);
   const ids=new Map(pairs);
-  const candidates=pairs.filter(([o])=>o.isGroup&&o.parent?.isGroup&&o.position.y>0&&
+  const bodies=pairs.filter(([o])=>o.isGroup&&o.parent?.isGroup&&o.position.y>0&&
     o.children.some(m=>m.geometry?.type==='SphereGeometry'&&m.position.length()<1e-6&&near(m.geometry.parameters.radius,o.position.y)));
-  if(candidates.length!==1)return;
-  const [body,node]=candidates[0],pivot=body.parent,radius=body.position.y;
+  if(bodies.length!==1)return;
+  const [body,node]=bodies[0],pivot=body.parent,radius=body.position.y;
   const vector=pairs.map(([o])=>o.material?.normalScale||o.material?.map?.offset||o.shadow?.mapSize).find(v=>v?.isVector2);
   const groups=pivot.children.filter(g=>g!==body&&g.isGroup&&g.children.length&&ids.has(g));
   if(!vector||!ids.has(pivot)||groups.length<2||!near(pivot.quaternion.w,1))return;
   const children=groups.map(g=>g.children.slice()),start=pos(body.position),rotation=rot(body.quaternion);
-  const reset=()=>{input('KeyR',true);input('KeyR',false);};
-  const refs=bindReset(vector,reset);
+  let refs=[];
+  const tap=code=>{input(code,true);input(code,false);};
+  const resetCode=candidates.filter(c=>!movement.includes(c)).slice(0,16).find(code=>{
+    refs=bindReset(vector,()=>tap(code));
+    return refs.length>=3&&groups.some((g,i)=>g.children.length&&g.children.every((m,j)=>m!==children[i][j]));
+  });
+  requireTest(resetCode,'未验证重建及状态复位快捷键');
+  const reset=()=>tap(resetCode);
   const tables=groups.filter((g,i)=>g.children.length===children[i].length&&g.children.every((m,j)=>m.isMesh&&m!==children[i][j]));
   requireTest(tables.length===1&&tables[0].position.length()<1e-6&&near(tables[0].quaternion.w,1),'无法唯一识别重建的平面');
   const table=tables[0],initial=children[groups.indexOf(table)];
@@ -177,7 +196,7 @@ export async function probeInertia({writer,scene,camera,app,eye,profile,shownNow
   const goals=groups.filter(g=>g!==table&&Math.abs(g.position.y)<radius&&g.children.some(m=>m.geometry?.parameters?.radius));
   requireTest(goals.length===1,'目标不唯一');
   const goal=goals[0],pulseData=pulse(pairs,step,5);
-  const {at,damp,speed,keys,model}=measure({body,pivot,input,step,reset,refs,radius});
+  const {at,damp,speed,keys,model}=measure({body,pivot,input,step,reset,resetCode,refs,radius,candidates,movement});
   Object.assign(model,pulseData,{pivotNode:ids.get(pivot),goalNode:ids.get(goal),stages:[]});
   const labels=shownNow.filter(x=>x.r.kind==='label'&&read(live(x)));
   const buttons=controls.filter(x=>x.r.kind==='button'&&!shown(live(x)));

@@ -23,30 +23,31 @@ function fresnelResponse(fragment,sample) {
   const a=Number(term[1]),b=Number(term[2]),e=Number(term[4]);
   if(Number.isFinite(a+b+e) && a>=0 && b>0 && a+b<=1.001 && e>0)return [a,b,e];
 }
-// An orthographic projector has no recoverable pinhole. Instead require the
-// actual draw's view-projection and a reflected pose. The reflecting plane
-// can sit below the receiving geometry (e.g. several layers of wet ground).
+// The source can keep rendering while the async capture pipeline loads.
+// Match a complete live or recorded projector pair, never a mixture of frames.
 export function orthographicMirror(writer,object) {
   const {camera,offscreenViews}=writer.options.context||{}, T=writer.T,m=object.material;
-  if(!camera?.isOrthographicCamera||!m?.isShaderMaterial||!object.isMesh||object.isInstancedMesh||object.isSkinnedMesh)return;
+  if(!(camera?.isOrthographicCamera||camera?.isPerspectiveCamera)||!m?.isShaderMaterial||!object.isMesh||object.isInstancedMesh||object.isSkinnedMesh)return;
   const same=(a,b)=>a.elements.every((x,i)=>Math.abs(x-b.elements[i])<1e-5);
   const params=Object.entries(m.uniforms||{}).filter(([k,v])=>v&&/^[a-zA-Z_]\w*$/.test(k));
   for(const [sampler,{value:texture}] of params){
     if(!texture?.isRenderTargetTexture||texture.isDepthTexture)continue;
     const pass=offscreenViews?.get(texture);
-    if(!pass?.camera.isOrthographicCamera||pass.camera===camera||!same(pass.projection,camera.projectionMatrix))continue;
-    const vp=pass.projection.clone().multiply(pass.world.clone().invert());
+    if(!pass||pass.camera===camera||pass.camera.type!==camera.type)continue;
+    for(const {world,projection} of [{world:pass.camera.matrixWorld,projection:pass.camera.projectionMatrix},pass]){
+    if(!world||!projection||!same(projection,camera.projectionMatrix))continue;
+    const vp=projection.clone().multiply(world.clone().invert());
     const projectorName=params.find(([name,{value}])=>value?.isMatrix4&&same(value,vp)&&
-      new RegExp('\\b'+name+'\\s*\\*').test(m.vertexShader))?.[0];
-    if(!projectorName||!new RegExp('\\btexture(?:2D)?\\s*\\(\\s*'+sampler+'\\s*,').test(m.fragmentShader))continue;
+      new RegExp('\\b'+name+'\\s*\\*').test(m.vertexShader+'\n'+m.fragmentShader))?.[0];
+    if(!projectorName||!new RegExp('\\btexture(?:2D|Lod|Grad)?\\s*\\(\\s*'+sampler+'\\s*,').test(m.fragmentShader))continue;
     const eye=new T.Vector3().setFromMatrixPosition(camera.matrixWorld);
-    const other=new T.Vector3().setFromMatrixPosition(pass.world);
+    const other=new T.Vector3().setFromMatrixPosition(world);
     if(eye.distanceTo(other)<.001)continue;
     const normal=eye.clone().sub(other).normalize();
     let reflected=true,flipVertical=false;
     for(let i=0;i<3;i++){
       const a=new T.Vector3().setFromMatrixColumn(camera.matrixWorld,i).normalize().reflect(normal);
-      const b=new T.Vector3().setFromMatrixColumn(pass.world,i).normalize();
+      const b=new T.Vector3().setFromMatrixColumn(world,i).normalize();
       if(i===1)flipVertical=a.dot(b)<0;
       if((i===2?a.dot(b):Math.abs(a.dot(b)))<.99999)reflected=false;
     }
@@ -58,6 +59,7 @@ export function orthographicMirror(writer,object) {
     if(!ids.has(texture))ids.set(texture,'rt'+ids.size);
     return {sampler,texture,projectorName,rawProjection:true,flipVertical,sharedTarget:ids.get(texture),
       root:writer.objects.get(pass.root),plane:[n.x,n.y,-n.z,plane.constant]};
+    }
   }
 }
 

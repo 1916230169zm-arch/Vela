@@ -328,9 +328,107 @@ function volumeSource(pass){
 }
 
 // Sample the color response separately from the spatial passes.
+// A presentation can read both a sharp image and its filtered copy.
+// The latter may receive additive highlights after the colour write. A
+// second opaque or unknown producer invalidates the earlier relationship.
+export function linkedColorKeys(root,pass){
+  const {colorKey}=pass,keys=new Set([colorKey]);
+  if(!root?.output||!pass?.inputs||!pass?.passes)return keys;
+  const source=pass.material.fragmentShader.replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g,' ');
+  if(!/^\w+$/.test(colorKey))return keys;
+  const sampleName=k=>source.match(new RegExp('\\bvec4\\s+(\\w+)\\s*=\\s*texture(?:2D|Lod)?\\s*\\(\\s*'+k+'\\s*,'))?.[1];
+  const a=sampleName(colorKey);
+  if(!a||!source.includes(a+'.a'))return keys;
+  for(const {key,texture} of pass.inputs){
+    if(keys.has(key)||!/^\w+$/.test(key))continue;
+    const writes=pass.passes.filter(stage=>stage.output===texture);
+    let index=writes.length-1;
+    while(index>0&&writes[index].material?.transparent&&writes[index].material?.blending===2)index--;
+    const base=writes[index];
+    if(!base||base.inputs.length!==1||base.inputs[0].texture!==root.output)continue;
+    const b=sampleName(key);
+    if(b&&source.includes(b+'.a')&&new RegExp('\\bmix\\s*\\([^;]*?\\b'+b+'\\.rgb\\s*,').test(source))keys.add(key);
+  }
+  return keys;
+}
+// Measure only the response to two flat achromatic fields. Reject varying
+// colour casts and brightness-dependent ratios, which cannot use a scalar gain.
+export function fitScreenGain(probes){
+  if(probes.length!==2||probes.some(a=>a.length!==16*9*3))return;
+  const fields=probes.map(a=>{
+    const center=[0,1,2].map(c=>(a[71*3+c]+a[72*3+c])*.5);
+    if(center.some(v=>v<32||v>247))return;
+    return a.map((v,i)=>v/center[i%3]);
+  });
+  if(fields.some(a=>!a))return;
+  const values=[];
+  for(let j=0;j<144;j++){
+    const s=fields.flatMap(a=>a.slice(3*j,3*j+3));
+    if(Math.max(...s)-Math.min(...s)>.08||!s.every(v=>v>.35&&v<1.08))return;
+    values.push(s.reduce((a,b)=>a+b)/6);
+  }
+  return Math.min(...values)<.97?values:undefined;
+}
+// Read only active, scalar controls on the final display pass. The chart
+// measures a constant field, so it cannot encode neighbouring texels or
+// sub-pixel operations. Exclude declarations and inactive/invalid knobs.
+export function spatialControls(pass){
+  const src=(pass?.material?.fragmentShader||'').replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*|\buniform\b[^;]*;/g,'');
+  const controls={};
+  const params=pass?.uniforms??pass?.material?.uniforms??{};
+  for(const [key,entry] of Object.entries(params)){
+    if(!/^\w+$/.test(key))continue;
+    const amount=entry?.value??entry;
+    if(!Number.isFinite(amount)||amount<=0)continue;
+    const token=new RegExp('\\b'+key+'\\b');
+    const expressions=src.split(';').filter(e=>token.test(e));
+    if(!expressions.length)continue;
+    const expr=expressions.join(' ');
+    const id=key.replace(/^(?:u_|u(?=[A-Z]))/,'').replace(/_/g,'').toLowerCase();
+    if(/^(?:sharpen|sharpness|sharpenstrength)$/.test(id)&&amount<=2&&
+      /-\s*\w+(?:\.\w+)?\s*(?:\*\s*0?\.25|\/\s*4\b)/.test(expr)&&/texture(?:2D)?\s*\(/.test(src))controls.sharpen=amount;
+    if(/^(?:grain|grainamount|filmgrain)$/.test(id)&&amount<=.25&&/\bgl_FragCoord\b/.test(expr)&&/\b(?:hash\w*|rand\w*|noise\w*)\s*\(/i.test(expr))controls.grain=amount;
+    if(/^(?:levels|colorlevels|quantizationlevels)$/.test(id)&&Number.isInteger(amount)&&amount>=4&&amount<=512&&
+      new RegExp('floor\\s*\\([^;]*\\*\\s*'+key+'\\b[^;]*\\)\\s*\\/\\s*'+key+'\\b').test(expr))controls.levels=amount;
+    if(/^(?:dither|ditheramount)$/.test(id)&&amount<=2&&/\bbayer\w*\s*\(/i.test(expr))controls.dither=amount;
+    if(/^(?:ca|aberration|chromaticaberration)$/.test(id)&&amount<=6&&/\bdot\s*\(/.test(expr)&&/\/\s*\w+\.x\b/.test(expr)&&
+      /\btexture(?:2D)?\s*\([^;]+?\+[^;]*\)\.r\b/.test(src)&&/\btexture(?:2D)?\s*\([^;]+?-[^;]*\)\.b\b/.test(src))controls.fringe=amount;
+  }
+  if(!controls.levels)delete controls.dither;
+  return Object.keys(controls).length?controls:undefined;
+}
+
+// Reconstruct a depth-aware ambient term only for a verified AO pass.
+// The shader source and radius are both required. Never enable it from a
+// file name, a general-purpose depth texture or a generic slider alone.
+export function ambientControls(post){
+  if(!post||post.enabled===false)return;
+  const scalar=v=>v?.value??v;
+  const passes=[post.aoPass,post.gtao,post.ssao,post.ambientOcclusion,...(Array.isArray(post.passes)?post.passes:[])];
+  for(const pass of passes){
+    if(!pass||pass.enabled===false||pass.active===false)continue;
+    const stage=pass._pass??pass.pass??pass;
+    const src=stage.source??stage.code??stage.material?.fragmentShader??pass.fragmentShader;
+    if(typeof src!=='string'||src.length>2e6||stage.enabled===false)continue;
+    const code=src.replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g,'');
+    if(!/depth/i.test(code)||!/(?:horizon|occlusion|gtao|ssao)/i.test(code)||!/(?:texture(?:Load|Sample|2D)?\s*\(|texelFetch\s*\()/i.test(code))continue;
+    const values=pass.uniforms??pass;
+    const radius=scalar(pass.radius??values.radius??values.kernelRadius);
+    const strength=scalar(post.params?.aoStrength??pass.intensity??values.intensity??pass.strength??1);
+    const thickness=scalar(pass.thickness??values.thickness??radius);
+    if(![radius,strength,thickness].every(Number.isFinite)||radius<=0||radius>1000||strength<=0||strength>8||thickness<=0)continue;
+    return {radius,strength,thickness:Math.min(thickness,4*radius)};
+  }
+}
 export function measureComposite(writer){
-  const ctx=writer.options.context,T=writer.T,renderer=ctx?.renderer,pass=ctx?.colorComposite;
-  if(!pass || !renderer?.isWebGLRenderer || !renderer.capabilities.isWebGL2)return;
+  const ctx=writer.options.context,T=writer.T,renderer=ctx?.renderer,root=ctx?.colorComposite;
+  if(!root || !renderer?.isWebGLRenderer || !renderer.capabilities.isWebGL2)return;
+  // Follow a measured linear intermediate to the actual screen pass.
+  // Some final shaders blend a sharp input with a second focus-filtered
+  // copy. A constant chart must be fed to both, not blended with black.
+  const linearMid=root.output?.type!=null&&(root.output.type===T.HalfFloatType||root.output.type===T.FloatType);
+  const linkedFinal=(ctx.linearTarget||linearMid)&&root.output&&root.display&&!root.display.output;
+  const pass=linkedFinal?root.display:root;
   const {material:original,colorKey}=pass;
   const source=original.fragmentShader;
   // Accept display-encoded composite output only when the author applies an
@@ -341,7 +439,8 @@ export function measureComposite(writer){
   const displayChunk=!pass.output&&ctx.srgbTarget&&renderer.outputColorSpace==='srgb'&&
     /#include\s*<(?:colorspace_fragment|encodings_fragment)>/.test(source)&&
     /\bvec4\s+sRGBTransferOETF\s*\(/.test(T.ShaderChunk?.colorspace_pars_fragment||'');
-  if(!displayChunk&&!/\b(?:linearToOutputTexel|LinearTosRGB|sRGBTransferOETF|toSRGB)\s*\(/i.test(source))return;
+  const gamma=!pass.output&&ctx.linearTarget&&/\bpow\s*\([^;]*\b1\.?0*\s*\/\s*2\.2\b/.test(source);
+  if(!gamma&&!displayChunk&&!/\b(?:linearToOutputTexel|LinearTosRGB|sRGBTransferOETF|toSRGB)\s*\(/i.test(source))return;
   const variables=Object.entries(original.uniforms);
   const side=25,width=side*side,count=side**3,range=4;
   // Repeated samples of the SAME color let us reject authored spatial
@@ -357,11 +456,13 @@ export function measureComposite(writer){
   }
   // Render the authored shader with each color fetched at a constant UV so that
   // screen offsets such as chromatic aberration never select a neighboring color.
-  const calls=new RegExp('\\b(?:texture2D|texture)\\s*\\(\\s*'+colorKey+'\\s*,','g');
+  const keys=linkedFinal?linkedColorKeys(root,pass):new Set([colorKey]);
+  if(ctx.displayProbe)ctx.displayProbe.colorInputs=keys.size;
+  const calls=new RegExp('\\b(?:texture2D|textureLod|texture)\\s*\\(\\s*(?:'+[...keys].join('|')+')\\s*,','g');
   if(!calls.test(source)){material.dispose();return;}
   material.fragmentShader=source.replace(calls,'threeUnityColor(');
   if(displayChunk)material.fragmentShader=material.fragmentShader.replace(outputChunk,'gl_FragColor=sRGBTransferOETF(gl_FragColor);');
-  material.fragmentShader='uniform sampler2D threeUnityChart;\nvec4 threeUnityColor(vec2 ignored){return texelFetch(threeUnityChart,ivec2(int(gl_FragCoord.x),int(gl_FragCoord.y)%'+side+'),0);}\n'+material.fragmentShader;
+  material.fragmentShader='uniform sampler2D threeUnityChart;\nvec4 threeUnityColor(vec2 ignored){return texelFetch(threeUnityChart,ivec2(int(gl_FragCoord.x),int(gl_FragCoord.y)%'+side+'),0);}\nvec4 threeUnityColor(vec2 p,float lod){return threeUnityColor(p);}\n'+material.fragmentShader;
   const color=new Float32Array(count*4);
   for(let i=0;i<count;i++){
     for(let c=0;c<3;c++){const v=Math.floor(i/side**c)%side/(side-1);color[4*i+c]=range*v*v*v;}
@@ -370,7 +471,7 @@ export function measureComposite(writer){
   material.uniforms.threeUnityChart={value:texture(color,width,side,T.FloatType)};
   for(const [key,current] of variables){
     const u=pass.uniforms?{value:pass.uniforms[key]}:current;
-    if(key===colorKey){material.uniforms[key]={value:null};continue;}
+    if(keys.has(key)){material.uniforms[key]={value:null};continue;}
     if(!u.value?.isTexture){material.uniforms[key]=u;continue;}
     if(u.value.isDepthTexture){
       // Keep shadow samplers intact, but probe ordinary depth reads at a flat
@@ -381,7 +482,7 @@ export function measureComposite(writer){
     if(!u.value.isRenderTargetTexture){material.uniforms[key]=u;continue;}
     const occlusion=/^(?:t|u|map)?(?:ao|occlusion|ambientocclusion)(?:map|tex|texture)?$/i.test(key);
     const neutral=occlusion?255:0;
-    material.uniforms[key]={value:texture(new Uint8Array([neutral,neutral,neutral,255]),1,1,T.UnsignedByteType)};
+    material.uniforms[key]={value:texture(new Uint8Array([neutral,neutral,neutral,linkedFinal&&!occlusion?0:255]),1,1,T.UnsignedByteType)};
   }
   // Accept authored fullscreen UV names. A neutral depth prevents the LUT from
   // including the current background or edge shading at the probe coordinate.
@@ -408,8 +509,18 @@ export function measureComposite(writer){
       }
       return averaged;
     }
-    const bytes=drawGrade();if(failed)return;
-    if(Math.max(...[0,1,2].map(c=>Math.abs(bytes[4*count-4+c]-bytes[c])))<64)return;
+    let bytes=drawGrade();if(failed){writer.warn('全屏调色探针编译失败，保留原材质输出。');return;}
+    const span=()=>Math.max(...[0,1,2].map(c=>Math.abs(bytes[4*count-4+c]-bytes[c])));
+    // A focus or depth gate can completely remove the main colour at
+    // the default alpha. Try interior values without changing the source.
+    if(linkedFinal&&span()<64&&new RegExp('\\b'+colorKey+'\\b').test(source)){
+      for(const alpha of [.5,0,4,16,64]){
+        for(let j=3;j<color.length;j+=4)color[j]=alpha;
+        material.uniforms.threeUnityChart.value.needsUpdate=true;
+        bytes=drawGrade();if(failed||span()>=64)break;
+      }
+    }
+    if(failed||span()<64){writer.warn('全屏调色探针动态范围不足，保留原材质输出。');return;}
     let bloom,volume;
     try{bloom=measureBloom(T,renderer,pass,material,bytes,drawGrade,range,texture,made);}
     catch{bloom=undefined;}
@@ -422,7 +533,32 @@ export function measureComposite(writer){
         writer.volumePass={stage:linked.stage,volume,cameraWorld:ctx.camera?.matrixWorld?.clone(),invProjection:ctx.camera?.projectionMatrixInverse?.clone()};
       }
     }
-    const result={side,range,samples:writer.bin.array(bytes),bloom,volume};
+    const result={side,range,samples:writer.bin.array(bytes),bloom,volume,mode:linkedFinal?'linkedDisplay':gamma?'displayGamma':'display'};
+    if(!pass.output)result.spatial=spatialControls(pass);
+    if(linkedFinal&&!volume){
+      writer.preDisplayStage=true;
+      if(uv.length===1){
+        try{
+          const grid=new T.WebGLRenderTarget(256,144,{type:T.UnsignedByteType,depthBuffer:false});
+          made.push(grid);
+          material.vertexShader=material.vertexShader.replace('=vec2(.5);','=uv;');
+          material.needsUpdate=true;
+          const probes=[.18,.5].map(grey=>{
+            for(let i=0;i<color.length;i+=4)color[i]=color[i+1]=color[i+2]=grey;
+            material.uniforms.threeUnityChart.value.needsUpdate=true;
+            renderer.setRenderTarget(grid);renderer.render(scene,eye);
+            const pixels=new Uint8Array(256*144*4),sums=Array(16*9*3).fill(0);
+            renderer.readRenderTargetPixels(grid,0,0,256,144,pixels);
+            for(let y=0;y<144;y++)for(let x=0;x<256;x++){
+              const j=3*((y>>4)*16+(x>>4));
+              for(let c=0;c<3;c++)sums[j+c]+=pixels[4*(y*256+x)+c]/256;
+            }
+            return sums;
+          });
+          if(!failed)result.screenGain=fitScreenGain(probes);
+        }catch{writer.warn('屏幕亮度分布测量失败，保留全局调色。');}
+      }
+    }
     // Retain the spatial stage only if each input is backed by a known pass.
     // The measured grade remains available if native shader compilation fails.
     if(!volume&&!pass.output&&uv.length===1&&ctx.camera?.isOrthographicCamera&&pass.uniforms){

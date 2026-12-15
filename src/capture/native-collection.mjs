@@ -56,7 +56,7 @@ function gate(rows){
 }
 export async function probeCollection(env){
   const {profile,eye,app,layer,button,trigger,triggerKey,slot,siblings,step,tick,clock,hold,drag,
-    live,read,shown,controls,initialText,matches,byX,lockText,projected,writer}=env;
+    live,read,shown,controls,initialText,matches,byX,lockText,projected,writer,commands}=env;
   const {aim}=profile, c=aim.capture,d=profile.drag;
   if(c.amount>64||siblings.length>32||siblings.length<3||byX.length<2)return;
   const focusIndex=lockText.findIndex(s=>s.includes(slot.r.label));
@@ -107,7 +107,7 @@ export async function probeCollection(env){
     position:[eye.position.x,eye.position.y,-eye.position.z],yaw:eye.rotation.y,pitch:eye.rotation.x,
     background:world.background?.isColor?world.background.toArray():null,
     fog:world.fog?.color?.toArray(),density:world.fog?.density,amount:slots.length?status()[c.cost]:c.amount});
-  for(let si=0;si<8;si++){
+  for(let si=0;si<siblings.length;si++){
     const stage=sceneState();
     if(!si){stage.yaw=profile.yaw;stage.pitch=profile.pitch;}
     if(si){
@@ -135,7 +135,7 @@ export async function probeCollection(env){
           clocks.push({node:u.node,property:u.property,rate:rates[i],initial:u.x});
       });
       if(hint)stage.hint=read(live(hint));
-      hold('Key'+aim.code,5);
+      hold(aim.code,5);
       if(!shown(layer))throw Error('未能重新取景');
     }else if(hint)stage.hint=initialText.get(hint);
     step(110);
@@ -195,13 +195,16 @@ export async function probeCollection(env){
     stage.next=read(action);stage.doneHint=hint&&read(live(hint));
     const hidden=matches.filter(([o])=>o.isGroup&&o.parent===group.parent&&!o.visible);
     const start=clock();
-    hold('Enter',0);
-    if(group.visible)step(1);
+    const advance=commands.find(code=>{
+      if([aim.code,aim.zoomIn,aim.zoomOut,c.code].includes(code))return false;
+      hold(code,0);if(group.visible)step(1);return !group.visible;
+    });
+    if(!advance){action.click();step(1);}
     if(hint)entry={intro:feedback(),start};
     if(group.visible)throw Error('未确认键盘切换');
     const active=hidden.filter(([o])=>o.visible);
     if(active.length!==1||status()[c.gain]!==slots.length||!status()[c.cost])throw Error('未确认互斥场景切换');
-    group=active[0][0];stage.key='Return';
+    group=active[0][0];stage.key=advance||'';
     members=matches.filter(([o])=>o.isGroup&&!o.isScene&&o.parent===group&&o.visible&&o.children.length>1)
       .map(([o,id])=>({o,id,v:projected(o)})).filter(t=>t.v.z>=-1&&t.v.z<=1).sort((a,b)=>a.v.x-b.v.x);
     if(!members.length||slots.length+members.length>siblings.length)throw Error('后续目标数量不符');
@@ -217,7 +220,7 @@ export async function probeCollection(env){
   // result or extrapolate an unconfirmed retry command.
   live(replay).click();step(4);
   if(shown(live(replay))||status()[c.gain]!==0||status()[c.cost]!==c.amount||current().length)throw Error('重新开始未复位');
-  hold('Key'+aim.code,5);
+  hold(aim.code,5);
   for(let j=0;j<c.amount&&!shown(live(replay));j++)hold(c.code,5);
   if(!shown(live(replay))||status()[c.cost]!==0||current().length!==1)throw Error('未验证次数耗尽的分支');
   flow.loss=panelData(live(replay),read,slots,1);
@@ -225,7 +228,7 @@ export async function probeCollection(env){
   const missing=flow.loss.pictures.find(p=>!p.image&&p.title?.text.includes(slots[p.slot].label));
   if(missing)flow.missing=missing.title.text.replace(slots[missing.slot].label,'{target}');
   if(hint&&c.amount>=3)try{
-    live(replay).click();step(4);hold('Key'+aim.code,5);
+    live(replay).click();step(4);hold(aim.code,5);
     drag(d.button,Math.PI/d.x,0);step(4);
     const prior=status(),before=feedback();
     hold(c.code,2);

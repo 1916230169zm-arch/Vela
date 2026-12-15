@@ -1,5 +1,6 @@
 import {openControlProbe,closeControlProbe,preserveProbeStorage,domPath,matchNodes} from './native-control-effects.mjs';
 import {observeAutonomousMotion} from './native-autonomous-motion.mjs';
+import {probeKeyCodes,eventKey,motionCodes,nativeKey} from './native-probe-keys.mjs';
 
 // Emulate only layout in this document. Browser fullscreen would also resize
 // the user's host window. Keep fixed-size controls fixed in the expanded HUD.
@@ -75,7 +76,7 @@ export async function restartCamera(writer,scene,camera,navigation){
   const link=navigation?.links?.find(x=>x.target===navigation.key);
   if(!link||!camera.isPerspectiveCamera||writer.hasOrbit||!writer.options.liveControls)return;
   const restore=preserveProbeStorage();
-  let probe;
+  let probe,restoreDraw;
   try{
     probe=await openControlProbe(scene,link.selector,null,[],100,true,true);
     const {win,el}=probe,doc=win.document;
@@ -100,12 +101,13 @@ export async function restartCamera(writer,scene,camera,navigation){
     const eye=app.camera,view=app.renderer.domElement;
     const render=app.renderer.render;
     app.renderer.render=()=>{};
-    sampleShadows=writer.options.renderExtras?.measureManualShadows?.(app.scene,writer);
+    sampleShadows=writer.options.renderExtras?.measureManualShadows?.(app.scene,writer,app.renderer);
     const step=n=>{for(let i=0;i<n;i++)tick();};
     const begin=eye.position.clone(),yaw=eye.rotation.y,pitch=eye.rotation.x;
     const input=(code,on)=>view.dispatchEvent(new win.KeyboardEvent(on?'keydown':'keyup',{bubbles:true,cancelable:true,
-      key:code==='Space'?' ':code.startsWith('Key')?code.slice(3).toLowerCase():code,code}));
+      key:eventKey(code),code}));
     function hold(code,n){input(code,true);step(n);input(code,false);}
+    const candidates=await probeKeyCodes(win),movement=motionCodes(win,candidates);
     if(!win.__tuController)step(5);
     if(!win.__tuController&&eye.position.distanceTo(begin)>1e-5)return;
     const shownNow=hidden.filter(x=>shown(live(x)));
@@ -136,8 +138,8 @@ export async function restartCamera(writer,scene,camera,navigation){
         const next=startAgain();
         if(!next)return;
         step(5);
-        sampleShadows=writer.options.renderExtras?.measureManualShadows?.(next.scene,writer);
-        return probeActor({writer,scene,camera,app:next,eye:next.camera,profile,shownNow,read,live,input,step,fresh,controls,shown});
+        sampleShadows=writer.options.renderExtras?.measureManualShadows?.(next.scene,writer,next.renderer);
+        return probeActor({writer,scene,camera,app:next,eye:next.camera,profile,shownNow,read,live,input,step,fresh,controls,shown,candidates,movement});
       }
       function startAgain(){
         const index=win.__threeUnityScenes.length;
@@ -147,18 +149,18 @@ export async function restartCamera(writer,scene,camera,navigation){
       }
       const {probeInertia}=await import('./native-inertia.mjs');
       try{
-        const result=await probeInertia({writer,scene,camera,app,eye,profile,shownNow,read,live,input,step,tick,controls,shown,win});
+        const result=await probeInertia({writer,scene,camera,app,eye,profile,shownNow,read,live,input,step,tick,controls,shown,win,candidates,movement});
         if(result)return result;
       }catch(e){
         if(e.committing)throw e;
         writer.warn('惯性运动未通过验证。'+e.message);
         return actorMode(true);
       }
-      return probeActor({writer,scene,camera,app,eye,profile,shownNow,read,live,input,step,fresh,controls,shown});
+      return probeActor({writer,scene,camera,app,eye,profile,shownNow,read,live,input,step,fresh,controls,shown,candidates,movement});
     }
     if(eye.rotation.order!=='YXZ'||Math.abs(eye.rotation.z)>.0001||
        Math.abs(eye.fov-camera.fov)>.01||eye.position.distanceTo(camera.position)>.001)return await actorMode();
-    for(const code of ['KeyW','KeyS','KeyA','KeyD','ArrowLeft','ArrowRight','ArrowUp','ArrowDown']){
+    for(const code of movement){
       const p=eye.position.clone(),a=eye.rotation.clone();hold(code,8);
       const v=eye.position.clone().sub(p).multiplyScalar(5);
       const dy=(eye.rotation.y-a.y)*5,dx=(eye.rotation.x-a.x)*5;
@@ -172,16 +174,16 @@ export async function restartCamera(writer,scene,camera,navigation){
     if(!fw||!profile.keys.some(k=>k.yaw)||eye.position.distanceTo(begin)>.02||Math.abs(eye.rotation.y-yaw)>.001||Math.abs(eye.rotation.x-pitch)>.001)return;
     // Sample post-start transforms separately from the static preview.
     const matches=matchNodes(writer,scene,camera,app);
-    const candidates=[];
+    const measuredClocks=[];
     for(const [o,node,uniforms] of matches)for(const u of uniforms||[]){
       const value=o.material?.uniforms?.[u.label];
       if(u.size===1&&value&&Number.isFinite(value.value))
-        candidates.push({node,property:u.property,value,initial:value.value});
+        measuredClocks.push({node,property:u.property,value,initial:value.value});
     }
     step(8);
-    for(const c of candidates)c.rate=(c.value.value-c.initial)/.2;
+    for(const c of measuredClocks)c.rate=(c.value.value-c.initial)/.2;
     step(16);
-    profile.clocks=candidates.filter(c=>Math.abs(c.rate)>.001&&Math.abs(c.value.value-c.initial-.6*c.rate)<.00001)
+    profile.clocks=measuredClocks.filter(c=>Math.abs(c.rate)>.001&&Math.abs(c.value.value-c.initial-.6*c.rate)<.00001)
       .map(c=>({node:c.node,property:c.property,rate:c.rate,initial:c.initial-c.rate*(time-600)/1000}));
     const objects=new Map(matches.filter(([o])=>o.isGroup||o.isMesh).slice(0,512));
     const motion=await observeAutonomousMotion({objects,options:{},warn:m=>writer.warn(m)},()=>time/1000,async()=>tick(1000/30));
@@ -207,7 +209,8 @@ export async function restartCamera(writer,scene,camera,navigation){
     // Confirm a reversible viewfinder and a discrete focal-length ladder.
     const hiddenLayers=Array.from(doc.querySelectorAll('div,section,aside')).filter(o=>!shown(o));
     const changed=()=>buttons.findIndex((b,i)=>read(live(b))!==buttonsBefore[i]);
-    for(const code of ['KeyF','KeyV']){
+    const commands=candidates.filter(code=>!profile.keys.some(k=>k.code===nativeKey(code))).slice(0,20);
+    for(const code of commands){
       hold(code,3);
       const ix=changed();
       const layer=hiddenLayers.find(o=>{const r=o.getBoundingClientRect();return r.width>box.width*.25&&r.width<box.width&&r.height>box.height*.25&&r.height<box.height&&o.getElementsByTagName('button').length===0;});
@@ -215,20 +218,32 @@ export async function restartCamera(writer,scene,camera,navigation){
       const button=buttons[ix],r=layer.getBoundingClientRect();
       const active=read(live(button));
       const fovs=[baseFov];
-      for(let i=0;i<10;i++){
-        hold('KeyZ',2);if(Math.abs(eye.fov-fovs.at(-1))<.001)break;
+      // Find both halves of a reversible ladder by their effect on FOV.
+      const zoomIn=commands.find(c=>{
+        if(c===code)return false;
+        hold(c,2);
+        return eye.fov>0&&eye.fov<baseFov-.001;
+      });
+      if(!zoomIn)break;
+      fovs.push(eye.fov);
+      for(let i=1;i<32;i++){
+        hold(zoomIn,2);if(eye.fov>=fovs.at(-1)-.001)break;
         fovs.push(eye.fov);
       }
-      if(fovs.length<2)break;
-      for(let j=fovs.length-2;j>=0;j--){hold('KeyX',2);if(Math.abs(eye.fov-fovs[j])>.001)break;}
+      const zoomOut=commands.find(c=>{
+        if(c===code||c===zoomIn)return false;
+        hold(c,2);return Math.abs(eye.fov-fovs.at(-2))<.001;
+      });
+      if(!zoomOut)break;
+      for(let j=fovs.length-3;j>=0;j--){hold(zoomOut,2);if(Math.abs(eye.fov-fovs[j])>.001)break;}
       if(Math.abs(eye.fov-baseFov)>.001)break;
       live(button).click();step(2);
       if(shown(layer)||changed()>=0)break;
       live(button).click();step(5);
       if(!shown(layer))break;
-      const aim=profile.aim={code:code.slice(3),control:button.r.id,key:button.r.key,off:buttonsBefore[ix],on:active,fovs,
+      const aim=profile.aim={code,control:button.r.id,key:button.r.key,off:buttonsBefore[ix],on:active,fovs,
         x:(r.left-box.left)/box.width,y:(r.top-box.top)/box.height,w:r.width/box.width,h:r.height/box.height,
-        zoomIn:'Z',zoomOut:'X',tap:-1};
+        zoomIn,zoomOut,tap:-1};
       if(profile.drag){
         let b=profile.drag.button;
         pointer('pointerdown',b);pointer('pointerup',b);step(2);
@@ -239,13 +254,17 @@ export async function restartCamera(writer,scene,camera,navigation){
       const before=labels.map(x=>read(live(x)));
       const old=new Set(doc.querySelectorAll('canvas'));
       const crops=[],proto=win.CanvasRenderingContext2D.prototype,draw=proto.drawImage;
+      restoreDraw=()=>{proto.drawImage=draw;};
       proto.drawImage=function(src,...p){
         if(src===view&&p.length===8)crops.push({target:this.canvas,p});
         return draw.call(this,src,...p);
       };
-      const fire=()=>hold('Space',5);
       const lockText=Array.from(layer.children).map(read);
-      fire();
+      const captureCode=commands.find(c=>{
+        if([code,zoomIn,zoomOut].includes(c))return false;
+        hold(c,5);return crops.some(x=>!old.has(x.target)&&x.target.isConnected);
+      });
+      if(!captureCode)break;
       const after=labels.map(x=>read(live(x)));
       const thumb=crops.find(c=>!old.has(c.target)&&c.target.isConnected);
       const slot=thumb&&controls.find(x=>live(x)===thumb.target.parentElement);
@@ -285,14 +304,14 @@ export async function restartCamera(writer,scene,camera,navigation){
       const zero=siblings.indexOf(slot)-byX.indexOf(root);
       if(zero<0||zero+byX.length>siblings.length){writer.warn('目标投影顺序不明确。');break;}
       const header=Array.from(layer.children).map(read).find(t=>t.includes(slot.r.label));
-      aim.capture={button:fireByButton.r.id,code:'Space',mouse,countKey:triggerKey.r.key,format:before[countIndex],cost,gain,
+      aim.capture={button:fireByButton.r.id,code:captureCode,mouse,countKey:triggerKey.r.key,format:before[countIndex],cost,gain,
         amount:values[cost],size:crop[2]/view.width,caption:header||'',
         slots:byX.map(({id},i)=>({node:id,key:siblings[i+zero].r.key,label:siblings[i+zero].r.label}))};
       proto.drawImage=draw;
       if(aim.capture.slots.length<siblings.length&&profile.drag)try{
         const {probeCollection}=await import('./native-collection.mjs');
         const result=await probeCollection({profile,eye,app,layer,buttons,button,trigger,triggerKey,slot,siblings,
-          step,tick,clock:()=>time/1000,hold,drag,live,read,shown,controls,initialText,matches,byX,lockText,projected,writer});
+          step,tick,clock:()=>time/1000,hold,drag,live,read,shown,controls,initialText,matches,byX,lockText,projected,writer,commands});
         if(result){
           profile.collection=result.flow;
           aim.capture.slots=result.slots;
@@ -305,5 +324,5 @@ export async function restartCamera(writer,scene,camera,navigation){
       break;
     }
     return {profile,motion};
-  }finally{if(probe)closeControlProbe(probe.frame);restore();}
+  }finally{restoreDraw?.();if(probe)closeControlProbe(probe.frame);restore();}
 }

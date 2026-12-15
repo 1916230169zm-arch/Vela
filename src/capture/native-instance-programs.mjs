@@ -1,6 +1,8 @@
 // Retain source vertex/fragment calculations. The capture endpoint accepts
 // intermediate data only. ShaderLab is emitted by the desktop importer.
 import {orthographicMirror,planarProbe} from './native-planar.mjs';
+import {compilePostPasses} from './native-post-chain.mjs';
+import {lambertPatch,chunkLightingPatch,standardMapPatch,proceduralLayout} from './native-lambert-patch.mjs';
 const types={float:1,int:1,bool:1,vec2:2,vec3:3,vec4:4,mat3:9,mat4:16};
 const builtins={position:'(tuPosition*vec3(1.,1.,-1.))',normal:'(tuNormal*vec3(1.,1.,-1.))',uv:'tuUV',color:'tuColor',
   viewMatrix:'tuBlock.tuView',projectionMatrix:'tuBlock.tuProjection',modelMatrix:'tuBlock.tuModel',
@@ -8,13 +10,12 @@ const builtins={position:'(tuPosition*vec3(1.,1.,-1.))',normal:'(tuNormal*vec3(1
   cameraPosition:'tuBlock.tuEye.xyz'};
 const tuple=v=>Array.from(v?.toArray?.()??(v?.x!=null?[v.x,v.y,v.z,v.w]:ArrayBuffer.isView(v)||Array.isArray(v)?v:[v]));
 const number=x=>Number.isFinite(+x)?String(+x):'0';
-const timeName=/^(?:u_?|i_?)?(?:time|elapsedTime|clock|seconds)$/i;
+const timeName=/^(?:u_?|i_?)?(?:time|elapsedTime|clock|seconds|now)$/i;
 function dynamicSurface(obj) {
   const material=obj.material;
   if(!obj.isMesh||obj.isInstancedMesh||obj.isSkinnedMesh||obj.morphTargetInfluences?.length||
      !material?.isShaderMaterial||material.lights||material.fog||material.isRawShaderMaterial||
-     material.wireframe||material.clippingPlanes?.length||material.extensions?.clipCullDistance||
-     Object.values(material.uniforms||{}).some(u=>u?.value?.isRenderTargetTexture))return false;
+     material.wireframe||material.clippingPlanes?.length||material.extensions?.clipCullDistance)return false;
   const source=material.vertexShader+'\n'+material.fragmentShader;
   if(/#include\s*<(?!common>|tonemapping_fragment>|colorspace_fragment>|encodings_fragment>|logdepthbuf_(?:pars_)?(?:vertex|fragment)>)/.test(source))return false;
   // A UV bake cannot reproduce a parameterized shader after its uniforms,
@@ -191,14 +192,14 @@ function base64(words){
 function extract(src,vertex,attributes,uniforms,varyings) {
   // Match complete global declarations, never function 'in'/'out' parameters.
   return src.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*|^\s*#version[^\n]*|\bprecision\s+\w+\s+\w+\s*;/gm,' ')
-    .replace(/\b(attribute|uniform|varying|in|out)\s+(?:(?:lowp|mediump|highp)\s+)?(\w+)\s+(\w+(?:\s*\[\d+\])?(?:\s*,\s*\w+(?:\s*\[\d+\])?)*)\s*;/g,
-    (_,kind,type,list)=>{
+    .replace(/\b(flat\s+)?(attribute|uniform|varying|in|out)\s+(?:(?:lowp|mediump|highp)\s+)?(\w+)\s+(\w+(?:\s*\[\d+\])?(?:\s*,\s*\w+(?:\s*\[\d+\])?)*)\s*;/g,
+    (_,flat,kind,type,list)=>{
       const table=kind==='uniform'?uniforms:kind==='attribute'||vertex&&kind==='in'?attributes:varyings;
       if(!vertex&&kind==='out')return '\n#define '+list+' tuResult\n';
       for(const token of list.split(',')){
         const [,name,len]=/(\w+)(?:\s*\[(\d+)\])?/.exec(token);
         if(table.has(name)&&table.get(name).type!==type)throw Error('声明类型不一致 '+name);
-        table.set(name,{type,length:Number(len)||0});
+        table.set(name,{type,length:Number(len)||0,flat:!!flat||table.get(name)?.flat});
       }
       return '';
     }).replace(/\btexture2D\s*\(/g,'texture(').replace(/\bgl_FragColor\b/g,'tuResult');
@@ -254,21 +255,80 @@ export function shadowSnapshot(writer,tex) {
   }
 }
 
+function samplerSettings(t){
+  return {linear:t?.colorSpace!=='srgb',nearest:t?.magFilter===1003,wrapS:t?.wrapS,wrapT:t?.wrapT,wrapR:t?.wrapR,
+    minFilter:t?.minFilter,mipmaps:!!(t?.generateMipmaps||t?.mipmaps?.length),anisotropy:t?.anisotropy||1};
+}
+
+// Offscreen color attachments are often lookup tables, light atlases or
+// prefiltered environment maps. Preserve the actual texels once per GPU
+// resource. Known live views and depth sources have separate bindings.
+function captureAttachment(writer,t,cube){
+  const cache=writer.programAttachments??=new WeakMap();
+  if(cache.has(t))return cache.get(t);
+  const r=writer.options.context?.renderer,T=writer.T;
+  const device=r?.properties?.get(t)?.__webglTexture,gl=r?.getContext();
+  const img=cube?t.image?.[0]:t.image;
+  const width=img?.width,height=img?.height,faces=cube?6:1;
+  const red=!cube&&t.format===T.RedFormat;
+  const half=t.type===T.HalfFloatType,byte=t.type===T.UnsignedByteType;
+  const components=red?1:4;
+  const count=width*height*faces*components;
+  const ArrayType=byte?Uint8Array:half?Uint16Array:Float32Array;
+  if(!device||!gl?.READ_FRAMEBUFFER||!Number.isSafeInteger(count)||width<1||height<1||
+     width>16384||height>16384||cube&&width!==height||count*ArrayType.BYTES_PER_ELEMENT>256*1024*1024||
+     !byte&&!half&&t.type!==T.FloatType||half&&!T.DataUtils?.toHalfFloat)
+    throw Error('离屏纹理格式或尺寸不受支持');
+  const pixels=new ArrayType(Math.ceil(count*ArrayType.BYTES_PER_ELEMENT/4)*4/ArrayType.BYTES_PER_ELEMENT);
+  const rows=Math.min(height,256);
+  const chunk=byte?new Uint8Array(width*rows*4):new Float32Array(width*rows*4);
+  const old=gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
+  const bind=gl.createFramebuffer();
+  if(!bind)throw Error('无法分配纹理读取缓冲');
+  try{
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER,bind);
+    for(let f=0;f<faces;f++){
+      gl.framebufferTexture2D(gl.READ_FRAMEBUFFER,gl.COLOR_ATTACHMENT0,cube?gl.TEXTURE_CUBE_MAP_POSITIVE_X+f:gl.TEXTURE_2D,device,0);
+      if(gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)throw Error('无法读取颜色附件');
+      for(let y=0;y<height;y+=rows){
+        const n=Math.min(height-y,rows),offset=(f*height+y)*width*components;
+        gl.readPixels(0,y,width,n,gl.RGBA,byte?gl.UNSIGNED_BYTE:gl.FLOAT,chunk);
+        if(gl.getError()!==gl.NO_ERROR)throw Error('读取颜色附件失败');
+        const size=width*n*components;
+        if(!half&&!red)pixels.set(chunk.subarray(0,size),offset);
+        else for(let j=0;j<size;j++){
+          const v=chunk[red?4*j:j];
+          pixels[offset+j]=half?T.DataUtils.toHalfFloat(Math.min(65504,Math.max(-65504,v))):v;
+        }
+      }
+    }
+  }finally{
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER,old);gl.deleteFramebuffer(bind);
+  }
+  const format=(red?'r':'rgba')+(byte?'8':half?'16f':'32f');
+  const info={...samplerSettings(t),width,height,dimension:cube?'Cube':'2D',format,
+    pixels:writer.bin.array(new Uint32Array(pixels.buffer))};
+  cache.set(t,info);
+  writer.warn('未关联实时相机或渲染通道的离屏颜色纹理已保存为 Unity 纹理资源，内容保留采集时的状态。');
+  return info;
+}
+
 function textureValue(writer,t){
   const img=t?.image;
-  const info={linear:t?.colorSpace!=='srgb',nearest:t?.magFilter===1003,wrapS:t?.wrapS,wrapT:t?.wrapT,
-    minFilter:t?.minFilter,mipmaps:!!(t?.generateMipmaps||t?.mipmaps?.length),anisotropy:t?.anisotropy||1};
-  if(!t?.isDataTexture||!img?.data)return {...info,texture:writer.texture(t)};
+  const info=samplerSettings(t);
+  if(t?.isRenderTargetTexture||t?.isCubeTexture)return captureAttachment(writer,t,!!t.isCubeTexture);
+  if(!(t?.isDataTexture||t?.isData3DTexture)||!img?.data)return {...info,texture:writer.texture(t)};
   const {width,height,data}=img,T=writer.T;
-  const channels=data.length/(width*height);
-  if(![1,2,3,4].includes(channels)||width>16384||height>16384)
+  const layers=t.isData3DTexture?img.depth:1,dimension=t.isData3DTexture?'3D':'2D';
+  const channels=data.length/(width*height*layers);
+  if(![1,2,3,4].includes(channels)||width>16384||height>16384||!Number.isInteger(layers)||layers<1||layers>2048)
     throw Error('数据贴图的通道数或尺寸无效');
   // Multiple materials often share a large HDR environment. Copy a single
   // snapshot per source layout, with independent sampler state on each use.
   const cache=writer.programDataTextures??=new WeakMap();
   let layouts=cache.get(data);
   if(!layouts)cache.set(data,layouts=new Map());
-  const key=[width,height,t.type,t.format,t.flipY,t.version].join('/');
+  const key=[width,height,layers,dimension,t.type,t.format,t.flipY,t.version].join('/');
   if(!layouts.has(key)){
     const byte=t.type===T.UnsignedByteType,half=t.type===T.HalfFloatType;
     const ArrayType=byte?Uint8Array:half?Uint16Array:Float32Array;
@@ -277,12 +337,12 @@ function textureValue(writer,t){
     let rgba;
     if(channels===4&&data instanceof ArrayType&&!t.flipY&&data.byteOffset%4===0)rgba=data;
     else{
-      if(width*height*4*ArrayType.BYTES_PER_ELEMENT>512*1024*1024)throw Error('数据贴图超过 512 MiB');
-      rgba=new ArrayType(width*height*4);
+      if(width*height*layers*4*ArrayType.BYTES_PER_ELEMENT>512*1024*1024)throw Error('数据贴图超过 512 MiB');
+      rgba=new ArrayType(width*height*layers*4);
       const signed=t.type===T.ByteType||t.type===T.ShortType||t.type===T.IntType;
       const scale=byte||half||t.type===T.FloatType?1:2**(data.BYTES_PER_ELEMENT*8-(signed?1:0))-1;
-      for(let y=0;y<height;y++){
-        const start=(t.flipY?height-y-1:y)*width*channels;
+      for(let y=0;y<height*layers;y++){
+        const start=(t.flipY?y+height-1-2*(y%height):y)*width*channels;
         if(channels===4&&scale===1){rgba.set(data.subarray(start,start+width*4),y*width*4);continue;}
         for(let x=0;x<width;x++){
           const i=start+x*channels,j=(y*width+x)*4;
@@ -299,7 +359,7 @@ function textureValue(writer,t){
     // CSpan counts 32-bit words. Preserve raw bytes including half floats
     // and flip the rows once, so texelFetch, textureLod and texture agree.
     const words=new Uint32Array(rgba.buffer,rgba.byteOffset,rgba.byteLength/4);
-    layouts.set(key,{width,height,format,pixels:writer.bin.array(words)});
+    layouts.set(key,{width,height,layers,dimension,format,pixels:writer.bin.array(words)});
   }
   return {...info,...layouts.get(key)};
 }
@@ -315,18 +375,51 @@ function screenBackground(obj){
     !/\b(?:projectionMatrix|modelViewMatrix|viewMatrix|modelMatrix|project_vertex)\b/.test(source);
 }
 
-export function buildInstanceProgram(compiler,writer,obj,g,camera,floats,composite,rates) {
+// Stages often repeat even across materials with different render states.
+// Scope the cache to this export and bound retained GLSL + base64 strings.
+function compileStage(compiler,cache,stage,source){
+  const entries=cache?.[stage];
+  if(entries?.has(source))return entries.get(source);
+  const result=base64(compiler.compileGLSL(source,stage,true,'1.0'));
+  const cost=2*(source.length+result.length);
+  if(entries&&cost<=cache.remaining){
+    entries.set(source,result);
+    cache.remaining-=cost;
+  }
+  return result;
+}
+
+// Compare the complete serialized shader manifest excluding only its ID.
+// Each node still owns its uniforms, textures, mesh streams and animation
+// references. Never share a material instance or fold unrelated post passes.
+export function materialPrograms(programs){
+  const paths=new Map();
+  const stages={vertex:new Map(),fragment:new Map(),remaining:32*1024*1024};
+  return {stages,register(id,program,uniforms){
+    const spec={...program,uniforms:uniforms.map(({property,label,size,depth,dimension,shadowLight,shadowSlot,buffer})=>
+      ({property,label,size,depth,dimension,shadowLight,shadowSlot,buffer}))};
+    const key=JSON.stringify(spec);
+    if(paths.has(key))return paths.get(key);
+    const path='Programs/'+id+'.shader';
+    paths.set(key,path);
+    programs.push({id,...spec});
+    return path;
+  }};
+}
+
+export function buildInstanceProgram(compiler,writer,obj,g,camera,floats,composite,rates,stages) {
   const m=obj.material, streams=[],uniforms=[], attrs=new Map(),params=new Map(),varyings=new Map();
   const screenBackdrop=screenBackground(obj);
   const inverse=screenBackdrop && camera?.projectionMatrixInverse &&
     camera.matrixWorld.clone().multiply(camera.projectionMatrixInverse);
-  if(!obj.display&&!obj.fullscreenVolume&&writer.options.context?.srgbTarget)composite=true;
+  if(!obj.display&&!obj.fullscreenVolume&&(writer.options.context?.srgbTarget||writer.options.context?.linearTarget))composite=true;
   const mirror=writer.liveMirrors?.get(obj);
   // Unity supplies its own depth convention. The stock projector includes
   // common and optional logarithmic depth chunks even for a basic plane.
   // Any unresolved helper still fails compilation and retains the UV bake.
   const source=s=>s.replace(/#include\s*<logdepthbuf_(?:pars_)?(?:vertex|fragment)>/g,'')
     .replace(/#include\s*<common>/g,()=>'\n'+(writer.T.ShaderChunk?.common?.split('struct IncidentLight')[0]||'')+'\n')
+    .replace(/\btextureCube\s*\(/g,'texture(')
     .replace(/\btexture2DProj\s*\(/g,'textureProj(');
   let vert=extract(source(m.vertexShader),true,attrs,params,varyings);
   let frag=extract(source(m.fragmentShader),false,attrs,params,varyings);
@@ -349,7 +442,9 @@ export function buildInstanceProgram(compiler,writer,obj,g,camera,floats,composi
   }
   let block='mat4 tuProjection; mat4 tuView; mat4 tuModel; vec4 tuEye; vec4 tuScreen; vec4 tuZ; float tuTime;\n';
   if(obj.fullscreenVolume)block+='mat4 tuInvProjection; mat4 tuCamWorld;\n';
+  if(obj.postGraph)block+='float tuDeltaTime;\n';
   if(inverse)block+='mat4 tuInverseVP;\n';
+  if(obj.litPatch)block+='vec4 tuSunVector; vec4 tuSunColor; float tuAttenuation;\n';
   if(mirror){
     mirror.link=referenceFrame(writer,mirror,m);
     block+='mat4 tuMirror;\n';
@@ -360,7 +455,16 @@ export function buildInstanceProgram(compiler,writer,obj,g,camera,floats,composi
   const timeLabels=[];
   const define=(k,v)=>{macros+='#define '+k+' '+v+'\n';};
   for(const [name,val] of Object.entries(m.defines||{}))if(/^\w+$/.test(name)&&val!==false)define(name,val===true?'1':val);
-  for(const [name,val] of Object.entries(builtins)){
+  let transforms=builtins;
+  const foreground=writer.foregroundProjections?.get(obj);
+  if(foreground&&/\bmodelViewMatrix\b/.test(vert)&&/\bprojectionMatrix\b/.test(vert)&&
+     !/\b(?:modelMatrix|viewMatrix|cameraPosition)\b/.test(vert+frag)){
+    const {x,y}=foreground;
+    const scale=(a,b)=>literal('mat4',[a,0,0,0,0,b,0,0,0,0,1,0,0,0,0,1]);
+    transforms={...builtins,modelViewMatrix:'('+scale(1/x,1/y)+'*tuBlock.tuView*tuBlock.tuModel)',
+      projectionMatrix:'(tuBlock.tuProjection*'+scale(x,y)+')'};
+  }
+  for(const [name,val] of Object.entries(transforms)){
     if(name==='color'&&params.has(name))continue;
     // A local variable can legally shadow an unused Three attribute.
     if(new RegExp('\\b(?:vec[234]|float)\\s+'+name+'\\s*[=;]').test(vert))continue;
@@ -419,7 +523,10 @@ export function buildInstanceProgram(compiler,writer,obj,g,camera,floats,composi
   }
   const stride=48+16*streams.length;
   const bytes=pointQuads?(stride+16)*4*g.position.count/3+24*g.index.count:stride*g.position.count/3+4*g.index.count;
-  if(bytes*g.customInstances>256*1024*1024)
+  const expandedLimit=bytes*g.customInstances>256*1024*1024;
+  const layout=obj.litPatch&&obj.geometry.isInstancedBufferGeometry&&!pointQuads?
+    proceduralLayout(streams,g.customInstances,g.position.count/3):undefined;
+  if(expandedLimit&&!layout)
     throw Error('实例展开超过 256 MiB');
   // A comparison sampler is live only when its texture belongs to an exported
   // light and the shader also consumes that light's actual world-to-shadow map.
@@ -462,6 +569,40 @@ export function buildInstanceProgram(compiler,writer,obj,g,camera,floats,composi
     }
     if(obj.display){
       const d=obj.display;
+      if(obj.postGraph){
+        if(d.view&&!length){
+          const world=d.view.world,projection=d.view.projection;
+          if(type==='mat4'&&value?.isMatrix4){
+            const matches=matrix=>value.elements.every((v,j)=>Math.abs(v-matrix.elements[j])<1e-5);
+            if(matches(projection.clone().invert())){define(name,'tuBlock.tuInvProjection');continue;}
+            if(matches(world)){define(name,'tuBlock.tuCamWorld');continue;}
+          }
+          if(type==='vec3'&&value?.isVector3&&value.lengthSq()>1e-8&&
+             [value.x,value.y,value.z].every((v,j)=>Math.abs(v-world.elements[12+j])<1e-5)){
+            define(name,'tuBlock.tuCamWorld[3].xyz');continue;
+          }
+        }
+        if(type==='float'&&/^(?:u_?)?(?:dt|deltaTime|timeDelta)$/i.test(name)&&value>=0&&value<1){
+          define(name,'tuBlock.tuDeltaTime');continue;
+        }
+        if(type==='vec2'&&value?.isVector2&&Math.abs(value.x-1/camera.projectionMatrix.elements[0])<1e-5&&Math.abs(value.y-1/d.viewScale)<1e-5){
+          define(name,'vec2(tuBlock.tuInvProjection[0][0],tuBlock.tuInvProjection[1][1])');continue;
+        }
+        if(type==='sampler2D'){
+          const buffer=obj.postGraph.get(value);
+          if(!buffer)throw Error('无法确定全屏采样器来源 '+name);
+          const depth=buffer==='depth',sampler='tuTex'+i;
+          uniforms.push({property:'_Tex'+i,label:name,size:0,depth,buffer});
+          textures+='layout(set=0,binding='+(i+1)+') uniform sampler2D '+sampler+';\n';
+          if(depth){
+            textures+='vec4 tuReadZ'+i+'(vec2 p,float l){float z=textureLod('+sampler+',p,l).r;return vec4(tuBlock.tuZ.x>0.?1.-z:z);}\n'+
+              'vec4 tuReadZ'+i+'(vec2 p){return tuReadZ'+i+'(p,0.);}\n';
+            frag=frag.replace(new RegExp('\\btexture(?:Lod)?\\s*\\(\\s*'+name+'\\s*,','g'),'tuReadZ'+i+'(');
+            needsDepth=true;
+          }
+          define(name,sampler);continue;
+        }
+      }
       if(type==='float'&&/^(?:u_?)?(?:view|ortho|frustum)height$/i.test(name)&&
          Math.abs(value-2/d.viewScale)<1e-4){
         define(name,'(2.*tuBlock.tuInvProjection[1][1])');continue;
@@ -523,6 +664,16 @@ export function buildInstanceProgram(compiler,writer,obj,g,camera,floats,composi
       vert=vert.replace(call,'tuCompare'+name+'(');frag=frag.replace(call,'tuCompare'+name+'(');
       continue;
     }
+    if(type==='sampler3D'||type==='samplerCube'){
+      const dimension=type==='sampler3D'?'3D':'Cube';
+      // Optional samplers can be declared inside inactive preprocessor
+      // branches. GLSL removes the unused binding without needing a texture.
+      const info=value?textureValue(writer,value):{dimension};
+      if(info.dimension!==dimension)throw Error('纹理维数不匹配 '+name);
+      uniforms.push({...info,property:'_Tex'+i,label:name,size:0});
+      textures+='layout(set=0,binding='+(i+1)+') uniform '+type+' tuTex'+i+';\n';
+      define(name,'tuTex'+i);continue;
+    }
     if(type==='sampler2D'){
       const pass=value?.isDepthTexture&&writer.options.context?.offscreenViews?.get(value);
       if(pass&&pass.camera!==camera&&!obj.fullscreenVolume){
@@ -553,9 +704,7 @@ export function buildInstanceProgram(compiler,writer,obj,g,camera,floats,composi
         if(!projector)writer.warn('该离屏深度相机无法从导入层级重建，使用采集时的遮挡图。');
         continue;
       }
-      const depth=!!(value?.isRenderTargetTexture||value?.isDepthTexture);
-      if(depth&&!value.isDepthTexture&&!new RegExp('texture\\(\\s*'+name+'\\s*,[^;]*?\\)\\s*\\.a\\b').test(vert+frag))
-        throw Error('动态颜色缓冲 '+name);
+      const depth=!!value?.isDepthTexture;
       const info=depth?{}:textureValue(writer,value);
       uniforms.push({...info,property:'_Tex'+i,label:name,size:0,depth});
       textures+='layout(set=0,binding='+(i+1)+') uniform sampler2D tuTex'+i+';\n';
@@ -581,9 +730,13 @@ export function buildInstanceProgram(compiler,writer,obj,g,camera,floats,composi
       const rate=rates?.get(m)?.get(name)??1;
       timeLabels.push(name);
       define(name,rate===1?'tuBlock.tuTime':'(tuBlock.tuTime*float('+number(rate)+'))');animated=true;
-    }else if(type==='vec3'&&/^(?:u_?)?(?:cam|eye|camera)(?:Pos|Position)?$/i.test(name)){
+    }else if(type==='vec3'&&value?.isVector3&&camera?.matrixWorld&&
+        (value===camera.position||value.lengthSq()>1e-10&&
+         value.toArray().every((x,j)=>Math.abs(x-camera.matrixWorld.elements[12+j])<1e-5))){
       define(name,'tuBlock.tuEye.xyz');
-    }else if(type==='vec2'&&/^(?:u_?|i_?)?(?:res|resolution|screenSize)$/i.test(name))define(name,'tuBlock.tuScreen.xy');
+    }else if(type==='vec2'&&value?.isVector2&&value.x>1&&value.y>1&&
+             value.x===writer.options.context?.renderer?.domElement?.width&&
+             value.y===writer.options.context?.renderer?.domElement?.height)define(name,'tuBlock.tuScreen.xy');
     else{
       const arr=tuple(value);
       uniforms.push({property:'_U'+i,label:name,size,value:Array.from({length:size},(_,j)=>+number(arr[j]))});
@@ -615,14 +768,15 @@ export function buildInstanceProgram(compiler,writer,obj,g,camera,floats,composi
       'vec2 q=vec2(pow(clamp(y/8.,0.,1.),1./3.),clamp(tuResult.a,0.,1.));'+
       'tuResult.a=texture(tuTex'+i+',(q*63.+.5)/64.).r;}\n';
   }
+  if(expandedLimit&&needsDepth)throw Error('深度采样实例展开超过 256 MiB');
   const header='#version 450\nlayout(set=0,binding=0) uniform TuInputs {\n'+block+'} tuBlock;\n'+textures+macros;
-  const io=kind=>Array.from(varyings,([name,{type}],i)=>'layout(location='+i+') '+kind+' '+type+' '+name+';\n').join('');
-  const vertex=base64(compiler.compileGLSL(header+inputs+io('out')+vert,'vertex',true,'1.0'));
+  const io=kind=>Array.from(varyings,([name,{type,flat}],i)=>'layout(location='+i+') '+(flat?'flat ':'')+kind+' '+type+' '+name+';\n').join('');
+  const vertex=compileStage(compiler,stages,'vertex',header+inputs+io('out')+vert);
   // Vertex attribute aliases are invalid in the fragment stage and can
   // collide with local variables, function arguments or struct fields.
   const fragmentHeader=header.replace(/^#define (?:position|normal|uv|color) tu(?:Color|UV)\s*$/gm,'')
     .replace(/^#define (?:position|normal) \(tu(?:Position|Normal).*$/gm,'');
-  const fragment=base64(compiler.compileGLSL(fragmentHeader+io('in')+'layout(location=0) out vec4 tuResult;\n'+frag,'fragment',true,'1.0'));
+  const fragment=compileStage(compiler,stages,'fragment',fragmentHeader+io('in')+'layout(location=0) out vec4 tuResult;\n'+frag);
   return {streams,uniforms,animated,timeLabels,needsDepth,pointQuads,cornerChannel,vertex,fragment,composite,screenBackdrop,side:pointQuads||screenBackdrop?2:m.side,depthWrite:m.depthWrite,
     depthTest:m.depthTest,noColorWrite:m.colorWrite===false,transparent:m.transparent,additive:m.blending===2,renderOrder:obj.renderOrder||0};
 }
@@ -637,16 +791,21 @@ export function buildVolumeProgram(compiler,writer,camera,floats,record){
   const varying=frag.match(/\b(?:varying|in)\s+vec2\s+(\w+)\s*;/)?.[1];
   if(!varying)throw Error('缺少屏幕坐标');
   const matrices=Object.entries(uniforms).filter(([,u])=>u.value?.isMatrix4);
-  const select=(pattern,reference)=>matrices.find(([k])=>pattern.test(k))||
-    matrices.find(([,u])=>reference&&u.value.elements.every((x,i)=>Math.abs(x-reference.elements[i])<1e-5));
-  const inv=select(/^(?:u_?)?(?:inv(?:erse)?Proj(?:ection)?|proj(?:ection)?Inv(?:erse)?)(?:Matrix)?$/i,invProjection);
-  const world=select(/^(?:u_?)?(?:cam(?:era)?World|viewInv(?:erse)?|inv(?:erse)?View)(?:Matrix)?$/i,cameraWorld);
+  const select=reference=>{
+    const matches=matrices.filter(([,u])=>reference&&u.value.elements.every((x,i)=>Math.abs(x-reference.elements[i])<1e-5));
+    return matches.length===1?matches[0]:undefined;
+  };
+  const inv=select(invProjection),world=select(cameraWorld);
   if(!inv||!world||inv===world)throw Error('缺少相机矩阵');
   const shadow=Object.entries(uniforms).find(([k,u])=>u.value?.isDepthTexture&&new RegExp('sampler2DShadow\\s+'+k+'\\b').test(frag));
   const light=shadow&&Array.from(writer.objects.keys()).find(o=>o.castShadow&&o.shadow?.map?.depthTexture===shadow[1].value);
   if(!light)throw Error('投影灯光未在场景内找到');
   // A moving sun can advance between the fullscreen draw and mesh capture.
-  const projection=select(/shadow(?:Matrix|VP|Projection)/i,light.shadow.matrix);
+  // If the light moved between snapshots, accept only a unique remaining
+  // matrix that actually participates in the authored fragment program.
+  const candidates=matrices.filter(entry=>entry!==inv&&entry!==world&&
+    new RegExp('\\b'+entry[0]+'\\b').test(frag.slice(frag.search(/\bvoid\s+main\s*\(/))));
+  const projection=select(light.shadow.matrix)||(candidates.length===1?candidates[0]:undefined);
   if(!projection||projection===world||projection===inv)throw Error('缺少阴影矩阵');
   uniforms[projection[0]].value=light.shadow.matrix;
   for(const [entry,field] of [[inv,'tuInvProjection'],[world,'tuCamWorld']]){
@@ -688,23 +847,44 @@ function buildDisplayProgram(compiler,writer,camera,floats,record){
   const id='n9999999998';
   display.shader='Programs/'+id+'.shader';
   display.uniforms=program.uniforms;
-  return {id,...program,uniforms:program.uniforms.map(({property,label,size,depth})=>({property,label,size,depth}))};
+  return {id,...program,uniforms:program.uniforms.map(({property,label,size,depth,dimension})=>({property,label,size,depth,dimension}))};
 }
 
 export async function captureInstancePrograms(writer,camera,floats,composite,rates){
   const programs=[];
+  const materials=materialPrograms(programs);
   if(writer.liveMirrors)try{await probeContacts(writer);}catch(e){writer.warn('动态平面交点测量失败：'+e.message);}
   let compiler;
+  if(writer.options.context?.colorComposite&&!writer.displayPass&&!writer.volumePass){
+    try{
+      compiler=(await import('/__three_unity__/capture/glslang.mjs')).default();
+      programs.push(...compilePostPasses(await compiler,writer,camera,floats,buildInstanceProgram));
+      if(programs.length)composite=true;
+    }catch(e){writer.warn('多遍合成程序未转换：'+String(e.message).slice(0,240));}
+  }
   for(const [obj,id] of writer.objects){
     const mirror=writer.liveMirrors?.get(obj);
     const surface=dynamicSurface(obj);
-    const backdrop=screenBackground(obj)||obj.isMesh&&obj.material?.isShaderMaterial&&!obj.material.depthWrite&&
+    const farBackdrop=obj.isMesh&&!obj.isInstancedMesh&&!obj.isSkinnedMesh&&obj.material?.isShaderMaterial&&
+      obj.material.side===1&&!obj.material.depthWrite&&!obj.material.transparent&&
+      /\bgl_Position\s*=\s*\w+\.xyww\s*;/.test(obj.material.vertexShader);
+    const backdrop=farBackdrop||screenBackground(obj)||obj.isMesh&&obj.material?.isShaderMaterial&&!obj.material.depthWrite&&
       obj.renderOrder<0&&!obj.material.transparent&&!obj.isInstancedMesh&&
       (obj.material.side===1&&(!obj.material.depthTest||surface)||writer.timeline&&(obj.material.side===1||!obj.material.depthTest));
-    if(!eligible(obj)&&!mirror&&!backdrop)continue;
+    let patched;
+    if(obj.material?.isMeshStandardMaterial&&Object.hasOwn(obj.material,'onBeforeCompile')){
+      try{patched=standardMapPatch(writer,obj);}catch{/* Keep the measured surface. */}
+    }
+    if(obj.material?.isMeshLambertMaterial&&writer.bakedVertexColors?.get(obj.material)?.has(obj.geometry)){
+      try{patched=lambertPatch(writer,obj);}catch{/* Keep the measured surface. */}
+    }
+    if(!patched&&obj.material?.isMeshLambertMaterial&&Object.hasOwn(obj.material,'onBeforeCompile')){
+      try{patched=chunkLightingPatch(writer,obj);}catch{/* Unrecognized patch, preserve the bake. */}
+    }
+    if(!patched&&!eligible(obj)&&!mirror&&!backdrop)continue;
     const row=writer.nodes[+id.slice(1)],geometry=writer.geometries[+row.geometry?.slice(1)];
     if(!geometry)continue;
-    if(!mirror&&!backdrop&&writer.materials[+row.materials[0]?.slice(1)]?.bakedSurface&&!surface)continue;
+    if(!patched&&!mirror&&!backdrop&&writer.materials[+row.materials[0]?.slice(1)]?.bakedSurface&&!surface)continue;
     // A chart may change the vertex count. Reusing the original attribute
     // indices on the expanded mesh would corrupt the shader inputs.
     if(writer.chartGeometries?.get(obj.material)?.has(obj.geometry))continue;
@@ -712,13 +892,34 @@ export async function captureInstancePrograms(writer,camera,floats,composite,rat
     const g=obj.isInstancedMesh?{...geometry,customInstances:obj.count}:instanced?geometry:{...geometry,customInstances:1};
     if(g.customInstances===0){row.visible=false;continue;}
     try{
-      if(!g.customInstances||!(obj.isMesh||obj.isPoints||obj.isLine)||!obj.material?.isShaderMaterial)throw Error('未识别逐实例着色器或实例属性');
+      if(!g.customInstances||!(obj.isMesh||obj.isPoints||obj.isLine)||(!patched&&!obj.material?.isShaderMaterial))throw Error('未识别逐实例着色器或实例属性');
       if(!compiler){
         const url='/__three_unity__/capture/glslang.mjs';
         compiler=(await import(url)).default();
       }
-      const {streams,uniforms,animated,needsDepth,pointQuads,cornerChannel,...program}=buildInstanceProgram(await compiler,writer,obj,g,camera,floats,composite,rates);
-      row.program={shader:'Programs/'+id+'.shader',count:g.customInstances,streams,uniforms,animated,timeLabels:program.timeLabels,needsDepth,pointQuads,cornerChannel};
+      const draw=patched?{isMesh:true,isInstancedMesh:obj.isInstancedMesh,instanceMatrix:obj.instanceMatrix,
+        litPatch:true,material:patched,geometry:obj.geometry,renderOrder:obj.renderOrder}:obj;
+      const {streams,uniforms,animated,needsDepth,pointQuads,cornerChannel,...program}=buildInstanceProgram(await compiler,writer,draw,g,camera,floats,composite,rates,materials.stages);
+      row.program={count:g.customInstances,streams,uniforms,animated,timeLabels:program.timeLabels,needsDepth,pointQuads,cornerChannel};
+      if(patched){
+        program.litPatch=row.program.litPatch=true;
+        program.composite=true;
+        program.receiveShadow=!!obj.receiveShadow;
+        if(instanced&&!pointQuads&&!needsDepth){
+          const layout=proceduralLayout(streams,g.customInstances,g.position.count/3);
+          if(layout){
+            program.gpuLayout=row.program.gpuLayout=layout;
+            program.gpuCaster=!!obj.castShadow;
+            if(program.gpuCaster&&patched.depthBoundary)program.depthBoundary=patched.depthBoundary;
+            // Opaque random-access attributes can be clustered for texture
+            // locality. Never reorder blending, index-driven or stencil draws.
+            row.program.clustered=layout==='4'&&g.customInstances>=32768&&
+              obj.material.depthTest&&obj.material.depthWrite&&obj.material.colorWrite&&
+              !obj.material.transparent&&!obj.material.stencilWrite&&!obj.material.alphaHash&&
+              !/\bgl_InstanceID\b/.test(patched.vertexShader);
+          }
+        }
+      }
       // The imported base mesh still carries the bake for fallback. Restore
       // only authored inputs on the mesh used by the translated program.
       const {uv,color}=obj.geometry.attributes;
@@ -732,10 +933,12 @@ export async function captureInstancePrograms(writer,camera,floats,composite,rat
       }
       if(backdrop){
         row.program.backdrop=true;
+        if(farBackdrop)program.farBackdrop=true;
         if(!obj.material.depthTest&&!/\b(?:projectionMatrix|modelViewMatrix|viewMatrix)\b/.test(obj.material.vertexShader))program.side=2;
       }
       if(mirror){
         const w=writer.options.context.renderer.getDrawingBufferSize(new writer.T.Vector2()).x;
+        row.program.mirrorMips=!!mirror.texture?.generateMipmaps;
         row.program.planar={plane:mirror.plane,scale:Math.min(1,(mirror.texture.image?.width||w)/w),signs:mirror.signs,anchor:mirror.link?.node,packed:!!mirror.link?.packed};
         if(mirror.rawProjection)Object.assign(row.program.planar,{rawProjection:true,flipVertical:mirror.flipVertical,sharedTarget:mirror.sharedTarget,root:mirror.root});
         if(mirror.localProjection)row.program.planar.localProjection=true;
@@ -752,7 +955,7 @@ export async function captureInstancePrograms(writer,camera,floats,composite,rat
         program.planar=true;program.composite=true;
         program.opaqueMirror=!!((mirror.rawProjection||mirror.localProjection&&!mirror.scene)&&program.depthWrite&&!program.transparent);
       }
-      programs.push({id,...program,uniforms:uniforms.map(({property,label,size,depth,shadowLight,shadowSlot,buffer})=>({property,label,size,depth,shadowLight,shadowSlot,buffer}))});
+      row.program.shader=materials.register(id,program,uniforms);
       if(!obj.isInstancedMesh){
         if(instanced)writer.instances+=g.customInstances;
         writer.triangles+=pointQuads?2*g.index.count*g.customInstances:Math.floor(g.index.count/3)*(g.customInstances-1);

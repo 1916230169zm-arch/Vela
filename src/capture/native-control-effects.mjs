@@ -50,17 +50,25 @@ function close(frame){
   for(const obj of new Set((frame.contentWindow?.__threeUnityScenes||[]).map(c=>c.renderer)))try{obj?.forceContextLoss?.();}catch{}
   frame.remove();
 }
-async function open(source,selector,activation,unlock=[],attempts=120,stepped=false,allowAsyncChildren=false){
+async function open(source,selector,activation,unlock=[],attempts=120,stepped=false,allowAsyncChildren=false,continuous=false){
   const frame=document.createElement('iframe');frame.name=stepped?'three-native-motion-probe':'three-native-control-probe';
   frame.setAttribute('sandbox','allow-scripts allow-same-origin');frame.setAttribute('aria-hidden','true');
   frame.style.cssText='position:fixed;inset:0;border:0;z-index:-2147483647;pointer-events:none;width:'+innerWidth+'px;height:'+innerHeight+'px';
   frame.src=location.href;document.body.append(frame);
   try{
-    let activated=false,replayed=false;
+    let activated=false,replayed=false,activeFrames=0,lastEye;
     for(let i=0;i<attempts;i++){
       const w=frame.contentWindow;
-      if(stepped)w.__threeUnityStep?.(0);
+      const advanced=stepped&&w.__threeUnityStep?.(0);
       const app=candidate(w,source),el=w.document.querySelector(selector);
+      if(continuous){
+        // A loading pass can draw the complete scene with an auxiliary camera.
+        // Yield between callbacks so promise continuations can queue the next
+        // RAF, then require the same camera on consecutive rendered frames.
+        activeFrames=advanced&&app?.camera&&lastEye===app.camera?activeFrames+1:0;
+        lastEye=app?.camera;
+        if(activeFrames<2){await wait(80);continue;}
+      }
       // Some renderers paint a placeholder with the final camera before loading
       // the models. Sampling that draw loses all controls installed after load.
       if(app&&el&&(!w.__threeUnityLoading?.()||i>=attempts-3)&&(!stepped||app.scene.children.length===source.children.length||allowAsyncChildren&&i>=12)){
@@ -300,10 +308,23 @@ function matchNodes(writer,scene,cam,app){
   return matches;
 }
 function changedLight(a,b,c){
-  const delta=(l,r)=>Math.max(diff(l.color,r.color),diff(l.ground,r.ground),diff(l.direction,r.direction),diff(l.position,r.position)/(1+Math.hypot(...l.position)),Math.abs(l.intensity-r.intensity)/(1+Math.abs(l.intensity)));
-  return delta(b,c)>Math.max(.028,7*delta(a,b));
+  if(!a||!b)return null;
+  // Compare each channel against its own background motion. An animated lamp
+  // must not lose its path when the user only changes its brightness.
+  const changed=delta=>delta(b,c)>Math.max(.028,7*delta(a,b));
+  const setColor=changed((l,r)=>Math.max(diff(l.color,r.color),diff(l.ground,r.ground)));
+  const setDirection=changed((l,r)=>diff(l.direction,r.direction));
+  const setPosition=changed((l,r)=>diff(l.position,r.position)/(1+Math.hypot(...l.position)));
+  const setIntensity=changed((l,r)=>Math.abs(l.intensity-r.intensity)/(1+Math.abs(l.intensity)));
+  return setColor||setDirection||setPosition||setIntensity?{...c,setColor,setDirection,setPosition,setIntensity}:null;
 }
-function observe(base,before,after,last){
+function rotationDistance(a,b){
+  if(!a?.q||!b?.q)return 0;
+  // Opposite quaternion signs encode exactly the same orientation.
+  const dot=a.q.reduce((sum,v,i)=>sum+v*b.q[i],0);
+  return 2*Math.acos(Math.min(1,Math.abs(dot)));
+}
+export function observeControlChanges(base,before,after,last){
   const changes=[],lights=[],jumps=[];
   for(const [key,c] of after.ui){
     const a=before.ui.get(key), stable=base.ui.get(key);
@@ -313,16 +334,22 @@ function observe(base,before,after,last){
     if(c.visible!==a.visible||opacity||text||setValue)changes.push({setValue,value:c.value,target:key,setVisible:c.visible!==a.visible,visible:c.visible,
       setOpacity:opacity,opacity:c.opacity,setText:text,text:text?c.text:''});
   }
-  for(const [id,c] of after.lights){if(changedLight(base.lights.get(id),before.lights.get(id),c))lights.push(c);}
+  for(const [id,c] of after.lights){
+    const light=changedLight(base.lights.get(id),before.lights.get(id),c);
+    if(light)lights.push(light);
+  }
   const ambient=l=>l.type==='AmbientLight'||l.type==='HemisphereLight';
-  if(lights.some(ambient))for(const l of after.lights.values())if(ambient(l)&&!lights.includes(l))lights.push(l);
+  if(lights.some(ambient))for(const l of after.lights.values())if(ambient(l)&&!lights.some(item=>item.node===l.node))lights.push(l);
   const moving=[];
   for(const [id,c] of after.poses){
     const natural=rate(base,before,id), during=poseDistance(before.poses.get(id),c);
     if(natural>.025)moving.push(id);
-    if(during>Math.max(.2,natural*(after.time-before.time)/1000*5+.12)){
+    const setPosition=during>Math.max(.2,natural*(after.time-before.time)/1000*5+.12);
+    const prior=before.poses.get(id),angularRate=rotationDistance(base.poses.get(id),prior)/Math.max(1,before.time-base.time);
+    const setRotation=rotationDistance(prior,c)>Math.max(.02,angularRate*(after.time-before.time)*5+.005);
+    if(setPosition||setRotation){
       const dest=last.poses.get(id)||c;
-      jumps.push({node:id,p:[dest.p[0],dest.p[1],-dest.p[2]],q:[-dest.q[0],-dest.q[1],dest.q[2],dest.q[3]]});
+      jumps.push({node:id,setPosition,setRotation,p:[dest.p[0],dest.p[1],-dest.p[2]],q:[-dest.q[0],-dest.q[1],dest.q[2],dest.q[3]]});
     }
   }
   const stopped=moving.filter(id=>rate(after,last,id)<.07*rate(base,before,id));
@@ -348,6 +375,21 @@ export async function captureControlEffects(writer,scene,camera,options){
   const panels=new DynamicPanels(writer,camera,readControlStyle);
   const activation=options.context?.activatedControl;
   const activatedSelector=activation?.isConnected?domPath(activation):null;
+  let clipCommands=[],morphCommands=[];
+  if(writer.clipIndex?.length||writer.morphs?.size){
+    let probe;const restore=preserveProbeStorage();
+    try{
+      const {observeClipCommands}=await import('./native-clip-controls.mjs');
+      probe=await open(scene,'body',activatedSelector,[],90);
+      const {win,app}=probe;
+      for(let i=0;i<25&&app.scene.children.length!==scene.children.length;i++)await wait(100);
+      const widgets=[...rows].filter(([el])=>el.isConnected)
+        .map(([el,row])=>[win.document.querySelector(domPath(el)),row]).filter(([el])=>el);
+      const result=observeClipCommands(writer,win,matchNodes(writer,scene,camera,app),widgets);
+      clipCommands=result.commands;morphCommands=result.weights;
+    }catch(e){writer.warn('动作控制复测未完成。'+e.message);}
+    finally{if(probe)close(probe.frame);restore();}
+  }
   const unlockPaths=new Map(),aliases=new Map(),viewChoices=[];
   controls.sort(([a],[b])=>Number(!a.getClientRects().length)-Number(!b.getClientRects().length));
   for(const [el,row] of rows){if(el.localName!=='button')continue;for(const key of Object.keys(el.dataset)){const token=key+'\0'+el.dataset[key];if(!aliases.has(token))aliases.set(token,[]);aliases.get(token).push([el,row]);}}
@@ -469,7 +511,7 @@ export async function captureControlEffects(writer,scene,camera,options){
           states.push({control:row.id,press:1,value:'',framePreview:preview,changes:[],lights:[],visibility:[],jumps:[],uniforms:[],wire:[]});
           break;
         }
-        const delta=(l,r)=>poseDistance(l.poses.get(cameraId),r.poses.get(cameraId))+diff(l.target,r.target)+Math.abs(l.zoom-r.zoom)+diff(l.poses.get(cameraId)?.q,r.poses.get(cameraId)?.q);
+        const delta=(l,r)=>poseDistance(l.poses.get(cameraId),r.poses.get(cameraId))+diff(l.target,r.target)+Math.abs(l.zoom-r.zoom)+rotationDistance(l.poses.get(cameraId),r.poses.get(cameraId));
         const changed=delta(b,d)>Math.max(.002,delta(a,b)*5);
         let duration=0;
         if(changed&&delta(c,d)>.002){
@@ -479,14 +521,18 @@ export async function captureControlEffects(writer,scene,camera,options){
           }
           duration=Math.min(2,(d.time-b.time-120)*.001);
         }
-        const effect=observe(a,b,c,d);
+        const effect=observeControlChanges(a,b,c,d);
         // If a subtree has a different structure after refresh, do not turn
         // the old labels into a permanent hide operation on the next selection.
         const detached=new Set(widgets.filter(([element])=>!element.isConnected).map(([,widget])=>widget.key));
         if(detached.size)effect.changes=effect.changes.filter(change=>!detached.has(change.target));
         if(changed&&cameraId&&d.poses.has(cameraId)){
           const dest=d.poses.get(cameraId);
-          if(!effect.jumps.some(j=>j.node===cameraId))effect.jumps.push({node:cameraId,p:[dest.p[0],dest.p[1],-dest.p[2]],q:[-dest.q[0],-dest.q[1],dest.q[2],dest.q[3]]});
+          // A view preset owns its complete final pose, including small changes
+          // that fall below the generic jump thresholds.
+          const preset=effect.jumps.find(j=>j.node===cameraId);
+          if(preset)preset.setPosition=preset.setRotation=true;
+          else effect.jumps.push({node:cameraId,p:[dest.p[0],dest.p[1],-dest.p[2]],q:[-dest.q[0],-dest.q[1],dest.q[2],dest.q[3]]});
           if(options.projectedLabels)
             for(const change of effect.changes)if(options.projectedLabels.has(change.target))change.setVisible=false;
         }
@@ -648,15 +694,23 @@ export async function captureControlEffects(writer,scene,camera,options){
         const related=states.filter(r=>r.control===row.id);
         const initialQuality=quality?.finish(related);
         const defaults=completeOptions(related,start);
-        const ids=new Set(related.flatMap(r=>r.lights.map(l=>l.node)));
+        // Every selector option restores all channels changed by any option,
+        // without taking over independent channels on that same light.
+        const channels=new Map();
+        for(const light of related.flatMap(r=>r.lights)){
+          const fields=channels.get(light.node)||{};
+          for(const key of ['setPosition','setDirection','setIntensity','setColor'])if(light[key])fields[key]=true;
+          channels.set(light.node,fields);
+        }
+        const snapshotLights=snapshot=>Array.from(channels,([id,fields])=>({...snapshot.lights.get(id),...fields}));
         const changes=new Map(related.flatMap(r=>backupUI(start,r)).map(c=>[c.target,c]));
         const skies=related.some(r=>r.sky);
         for(const state of related){
-          state.lights=[...ids].map(id=>state.snapshot.lights.get(id));
+          state.lights=snapshotLights(state.snapshot);
           if(skies&&!state.sky)state.sky=writer.nativeSky?.map;
           delete state.snapshot;
         }
-        states.push({...defaults,restoreLighting:true,control:row.id,value:originalValue,press:0,changes:[...changes.values()],lights:[...ids].map(id=>start.lights.get(id)),
+        states.push({...defaults,restoreLighting:true,control:row.id,value:originalValue,press:0,changes:[...changes.values()],lights:snapshotLights(start),
           scale:related.some(r=>r.scale>0)?1:0,...initialQuality,sky:related.some(r=>r.sky)?writer.nativeSky?.map:null});
       }
       if(first&&replaced.length)try{await panels.capture(replaced,widgets,row,app,win);}
@@ -730,7 +784,8 @@ export async function captureControlEffects(writer,scene,camera,options){
   }catch(e){writer.warn('日照周期未能验证：'+e.message);}
   const initialPlanes=readClipPlanes(options.context?.renderer);
   if(meshControls.length)panelData.meshControls=meshControls;
-  if(actions.length||initialPlanes.length)await options.write('native-control-effects.json',JSON.stringify({states:actions,initialPlanes,...panelData}));
+  if(actions.length||initialPlanes.length||clipCommands.length||morphCommands.length)
+    await options.write('native-control-effects.json',JSON.stringify({states:actions,initialPlanes,clipCommands,morphCommands,...panelData}));
   return actions.filter(isEffect).length;
 }
 export {open as openControlProbe,close as closeControlProbe,domPath,matchNodes};

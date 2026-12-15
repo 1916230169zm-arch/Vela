@@ -1,3 +1,4 @@
+import {bindEntryOverlay,captureTutorial} from './native-entry-flow.mjs';
 const text = value => String(value ?? '').replace(/\s+/g,' ').trim().slice(0,2048);
 const clear={r:0,g:0,b:0,a:0}, white={r:1,g:1,b:1,a:1};
 function rgba(css,fallback=clear) {
@@ -70,24 +71,37 @@ function borderData(st){
   return edges.map(side=>({size:parseFloat(st?.['border'+side+'Width'])||0,color:rgba(st?.['border'+side+'Color'])}));
 }
 function decoration(st){
-  return st&&(rgba(st.backgroundColor).a>0||st.backgroundImage?.startsWith('linear-gradient(')||borderData(st).some(b=>b.size>0&&b.color.a>0));
+  return st&&(rgba(st.backgroundColor).a>0||/^(linear|radial)-gradient\(/.test(st.backgroundImage)||borderData(st).some(b=>b.size>0&&b.color.a>0));
 }
-// Retain a CSS gradient as a small transparent image on its own element.
-// No scene pixels, text or descendants are included in this layer.
-async function linearBackground(doc,el,e,rect,write){
-  const st=doc.defaultView.getComputedStyle(el);
-  const match=/^linear-gradient\((.*)\)$/.exec(st.backgroundImage);
-  if(!match||!rect.width||!rect.height||st.backgroundClip==='text')return;
-  const args=match[1].split(/,\s*(?![^(]*\))/);
-  let angle=180;
-  if(/^-?[\d.]+deg$/.test(args[0]))angle=parseFloat(args.shift());
-  else if(['to right','to left','to top','to bottom'].includes(args[0]))
-    angle={'to right':90,'to left':270,'to top':0,'to bottom':180}[args.shift()];
-  const stops=args.map(s=>{
-    const stop=/^(rgba?\([^)]+\))(?:\s+([\d.]+)%)?$/.exec(s);
-    return stop?{color:rgba(stop[1]),p:stop[2]==null?null:Math.min(1,+stop[2]/100)}:null;
-  });
-  if(stops.length<2||stops.length>32||stops.some(s=>!s))return;
+
+// Repeated labels in a hidden settings tree must not push an active
+// overlay or its ancestors out of the capture budget. Preserve DOM paint
+// order even when reserving slots for visible controls near the end.
+export function prioritizeInterface(rows,priority,limit){
+  if(rows.length<=limit)return rows;
+  const eligible=new Set(rows.map(([el])=>el)),keep=new Set();
+  for(const [el,kind] of rows){
+    if(keep.size>=limit)break;
+    if(!priority(el,kind))continue;
+    const chain=[];
+    for(let n=el;n&&!keep.has(n);n=n.parentElement)if(eligible.has(n))chain.push(n);
+    if(keep.size+chain.length<=limit)for(const n of chain)keep.add(n);
+  }
+  for(const [el] of rows){if(keep.size>=limit)break;keep.add(el);}
+  return rows.filter(([el])=>keep.has(el));
+}
+
+export function gradientStops(args){
+  const stops=[];
+  for(const s of args){
+    // CSS allows two positions per colour, equivalent to repeating a
+    // stop. Browsers may serialize a zero as either 0%, 0 or 0px.
+    const stop=/^(rgba?\([^)]+\))((?:\s+(?:-?[\d.]+%|0(?:px)?)){0,2})$/.exec(s.trim());
+    if(!stop)return;
+    const positions=stop[2].trim().split(/\s+/);
+    for(const pos of positions)stops.push({color:rgba(stop[1]),p:pos?Math.max(0,Math.min(1,parseFloat(pos)/100)):null});
+  }
+  if(stops.length<2||stops.length>64)return;
   stops[0].p??=0;stops.at(-1).p??=1;
   for(let last=0,i=1;i<stops.length;i++){
     if(stops[i].p==null)continue;
@@ -95,14 +109,44 @@ async function linearBackground(doc,el,e,rect,write){
     for(let j=last+1;j<i;j++)stops[j].p=stops[last].p+(stops[i].p-stops[last].p)*(j-last)/(i-last);
     last=i;
   }
+  return stops;
+}
+// Retain a CSS gradient as a small transparent image on its own element.
+// No scene pixels, text or descendants are included in this layer.
+export function radialLayout(descriptor,w,h){
+  const m=/^(?:(circle|ellipse)\s*)?(?:(\d*\.?\d+)(%|px)\s*(?:(\d*\.?\d+)(%|px))?\s*)?(?:at\s+(\d*\.?\d+)%\s+(\d*\.?\d+)%)?$/.exec(descriptor);
+  if(!m)return;
+  const x=m[6]!=null?+m[6]/100:.5,y=m[7]!=null?+m[7]/100:.5;
+  let rx=m[2]?+m[2]/(m[3]==='%'?100:w):0,ry=m[4]?+m[4]/(m[5]==='%'?100:h):0;
+  if(!m[2]){
+    const a=Math.max(x,1-x),b=Math.max(y,1-y);
+    if(m[1]==='circle'){rx=Math.hypot(a*w,b*h)/w;ry=rx*w/h;}
+    else {rx=a*Math.SQRT2;ry=b*Math.SQRT2;}
+  }else if(!m[4])ry=rx*w/h;
+  if(rx>0&&ry>0)return {x,y,rx,ry};
+}
+async function gradientBackground(doc,el,e,rect,write){
+  const st=doc.defaultView.getComputedStyle(el);
+  const match=/^(linear|radial)-gradient\((.*)\)$/.exec(st.backgroundImage);
+  if(!match||!rect.width||!rect.height||st.backgroundClip==='text')return;
+  const args=match[2].split(/,\s*(?![^(]*\))/);
+  let angle=180,radial;
+  if(match[1]==='radial'){
+    radial=radialLayout(args[0].startsWith('rgb')?'':args.shift(),rect.width,rect.height);
+    if(!radial)return;
+  }else if(/^-?[\d.]+deg$/.test(args[0]))angle=parseFloat(args.shift());
+  else if(['to right','to left','to top','to bottom'].includes(args[0]))
+    angle={'to right':90,'to left':270,'to top':0,'to bottom':180}[args.shift()];
+  const stops=gradientStops(args);if(!stops)return;
   const x=Math.sin(angle*Math.PI/180),y=-Math.cos(angle*Math.PI/180);
   const canvas=doc.createElement('canvas'),scale=Math.min(1,512/Math.max(rect.width,rect.height));
-  const w=canvas.width=Math.abs(x)<1e-5?2:Math.max(2,Math.ceil(rect.width*scale));
-  const h=canvas.height=Math.abs(y)<1e-5?2:Math.max(2,Math.ceil(rect.height*scale));
+  const w=canvas.width=!radial&&Math.abs(x)<1e-5?2:Math.max(2,Math.ceil(rect.width*scale));
+  const h=canvas.height=!radial&&Math.abs(y)<1e-5?2:Math.max(2,Math.ceil(rect.height*scale));
   const ctx=canvas.getContext('2d'),img=ctx.createImageData(w,h);
   const span=Math.abs(w*x)+Math.abs(h*y);
   for(let j=0,k=0;j<h;j++)for(let i=0;i<w;i++){
-    const p=.5+((i+.5-w/2)*x+(j+.5-h/2)*y)/span;
+    const p=radial?Math.hypot(((i+.5)/w-radial.x)/radial.rx,((j+.5)/h-radial.y)/radial.ry):
+      .5+((i+.5-w/2)*x+(j+.5-h/2)*y)/span;
     let a=0;while(a<stops.length-2&&p>=stops[a+1].p)a++;
     const from=stops[a],to=stops[a+1];
     const t=Math.min(1,Math.max(0,(p-from.p)/Math.max(1e-6,to.p-from.p)));
@@ -323,15 +367,29 @@ export async function extractPage(doc,base,live,warnings,options,pageIndex) {
   const entries=[],byNode=new Map(),used=new Set(),kinds=new Map();
   for(const el of candidates){
     if(el.parentElement?.closest('select,textarea')&&!forced.has(el))continue;
-    const kind=el===mainCanvas?'viewport':controlKind(el,forced.has(el),rules.has(el));if(!kind)continue;
+    let kind=el===mainCanvas?'viewport':controlKind(el,forced.has(el),rules.has(el));
+    // Empty inline children can be the entire fill of a CSS meter.
+    // Their selector can be inherited from the container's class.
+    if(!kind&&live&&!el.children.length&&el.namespaceURI==='http://www.w3.org/1999/xhtml'&&
+       !el.matches('input,source,option,br,wbr,audio,video,iframe,link,meta')&&
+       decoration(doc.defaultView.getComputedStyle(el)))kind='panel';
+    if(!kind)continue;
     kinds.set(el,kind);
     if(kind==='panel'&&!el.childElementCount&&live&&decoration(doc.defaultView.getComputedStyle(el)))forced.add(el);
     if(kind!=='panel'||forced.has(el)||rules.has(el)||[...el.childNodes].some(n=>n.nodeType===3&&text(n.nodeValue)))
       for(let parent=el;parent&&parent!==doc.body;parent=parent.parentElement)forced.add(parent);
   }
-  for(const [el,kind] of kinds){
-    if(kind==='panel'&&!forced.has(el))continue;
-    if(entries.length>=500){warnings.add('单页超过 500 个可转换的 UI 元素，后续元素未导入。');break;}
+  const eligible=[...kinds].filter(([el,kind])=>kind!=='panel'||forced.has(el));
+  const priority=(el,kind)=>{
+    if(kind==='viewport'||targetSet.has(el))return true;
+    if(!live)return false;
+    if(el.checkVisibility&&!el.checkVisibility({opacityProperty:true,visibilityProperty:true}))return false;
+    const r=el.getBoundingClientRect();
+    return r.width>0&&r.height>0&&r.right>0&&r.bottom>0&&r.left<width&&r.top<height;
+  };
+  const selected=prioritizeInterface(eligible,priority,live&&!scope?1200:500);
+  if(selected.length<eligible.length)warnings.add('页面超过原生控件上限，优先保留可见区域和关联控件。');
+  for(const [el,kind] of selected){
     let id=el.id||el.getAttribute('name')||el.getAttribute('data-action')||'element-'+entries.length;
     if(used.has(id))id+=(('-'+entries.length));used.add(id);
     const key='ui-'+pageIndex+'-'+entries.length;
@@ -352,10 +410,11 @@ export async function extractPage(doc,base,live,warnings,options,pageIndex) {
       italic:st?.fontStyle==='italic',wrap:!['nowrap','pre'].includes(st?.whiteSpace),fit:st?.objectFit||'fill',
       nativeRange:kind==='slider'&&st&&st.appearance!=='none',accent:rgba(st?.accentColor),
       visible:!displayHidden,hiddenAttr:el.hidden,cssHidden:!el.hidden&&!closed&&displayHidden,visibility:st?.visibility||'visible',
-      opacity:st?parseFloat(st.opacity):1,disabled:el.disabled||el.getAttribute('aria-disabled')==='true',
+      opacity:st?parseFloat(st.opacity):1,passThrough:st?.pointerEvents==='none',disabled:el.disabled||el.getAttribute('aria-disabled')==='true',
       flow:!live||!r.width||!r.height,x:0,y:0,w:0,h:0,
       fontSize:parseFloat(st?.fontSize)||14,fontFamily:st?.fontFamily||'',color:rgba(st?.color,white),background:rgba(st?.backgroundColor),
-      border:rgba(st?.borderTopColor),borderWidth:parseFloat(st?.borderTopWidth)||0,radius:parseFloat(st?.borderTopLeftRadius)||0,
+      border:rgba(st?.borderTopColor),borderWidth:parseFloat(st?.borderTopWidth)||0,
+      radius:(parseFloat(st?.borderTopLeftRadius)||0)*(st?.borderTopLeftRadius?.endsWith('%')?Math.min(r.width,r.height)/100:1),
       bold:parseInt(st?.fontWeight)>=600,fontWeight:parseInt(st?.fontWeight)||400,align:st?.textAlign||'',
       min:kind==='slider'?Number(el.min||0):0,max:kind==='slider'?Number(el.max||100):0,
       value:kind==='slider'?Number(el.value):0,step:kind==='slider'?Number(el.step||1)||0:0,
@@ -462,7 +521,7 @@ export async function extractPage(doc,base,live,warnings,options,pageIndex) {
         catch{warnings.add(e.id+' · 源图像像素无法读取。');}
       }
       if(live&&!options.skipImages&&!e.image&&['panel','label','button'].includes(e.kind)){
-        try{await linearBackground(doc,el,e,r,options.write);}
+        try{await gradientBackground(doc,el,e,r,options.write);}
         catch{warnings.add(e.id+' · 界面渐变背景未能生成。');}
       }
       if(!['label','panel','button'].includes(e.kind))continue;
@@ -494,6 +553,7 @@ export async function extractPage(doc,base,live,warnings,options,pageIndex) {
       }
     }
   }finally{mirror?.dispose();}
+  if(live&&!scope&&mainCanvas)bindEntryOverlay(doc,byNode,mainCanvas);
   for(const el of candidates)if(!scope&&el.matches('canvas,video,iframe,textarea,input[type=file]')){
     if(el.localName==='canvas' && live){if(el!==mainCanvas)warnings.add('附加画布已采集初始像素。后续绘制与指针逻辑的支持情况请核对行为报告。');}
     else if(!byNode.has(el))warnings.add('存在未转换的 DOM 媒体、嵌入页或文件选择控件。');
@@ -506,6 +566,22 @@ export async function extractPage(doc,base,live,warnings,options,pageIndex) {
       entries.unshift({id:key,key,kind:'panel',page:path,visible:true,visibility:'visible',opacity:1,zIndex:-100000,
         x:r.left/width,y:r.top/height,w:r.width/width,h:r.height/height,background:body,border:clear,borders:[],rules:[]});
     }
+  }
+  // A custom dropdown often overlays a transparent select on an equally
+  // positioned text preview. Replace the matched pair with one native field
+  // so keyboard and pointer changes always display the current value.
+  for(const [el,field] of byNode){
+    if(field.kind!=='select'||field.opacity!==0||field.disabled||!live||!field.visible||field.w<=0)continue;
+    const label=field.choices[field.selected]?.label;
+    if(!label)continue;
+    const previews=[...el.parentElement.children].map(n=>byNode.get(n)).filter(p=>
+      p?.kind==='label'&&p.parent===field.parent&&p.visible&&p.opacity>0&&
+      p.label===label&&!p.rules?.length&&p.x>=field.x-.02&&p.x+p.w<=field.x+field.w+.02&&
+      Math.abs((p.y+p.h/2)-(field.y+field.h/2))<field.h*.25);
+    if(previews.length!==1)continue;
+    const preview=previews[0];
+    field.opacity=preview.opacity;field.background=preview.background;field.color=preview.color;
+    preview.visible=false;preview.cssHidden=true;
   }
   return {entries,media,pageLayout,nodeEntries:byNode,anchors:[...hashes].filter(el=>byNode.has(el)).map(el=>({route:path+'#'+encodeURIComponent(el.id),page:path,target:byNode.get(el).key})),
     mainCanvasKey:byNode.get(mainCanvas)?.key||'',pages:[path]};
@@ -554,18 +630,34 @@ export async function writeNativeInteractions(three,options,nodeIds,scene,camera
       }
     }else result=await extractPage(doc,base,live,warnings,options,i);
     if(live)options.liveControls=result.nodeEntries;
-    if(live){
+    // Each of these auxiliary probes opens another instance of the entire
+    // page. Respect the shared, single-world budget here as well as in the
+    // controller probes. Plain DOM bindings and live modal probes still run.
+    const allowReload=live&&!options.context?.singleWorldProbe;
+    if(allowReload){
       const {captureBufferControls}=await import('./native-media-controls.mjs');
       try{await captureBufferControls(result,options,warnings);}catch(error){warnings.add('Web Audio 采集未完成：'+error.message);}
     }
-    if(live && result.media?.length){
+    if(allowReload && result.media?.length){
       const {captureMediaControls}=await import('./native-media-controls.mjs');
       try{await captureMediaControls(result);}catch(error){warnings.add('音频控件运行采集未完成：'+error.message);}
     }
-    if(live && (window.__threeUnitySetsPageLanguage || doc.querySelector('dialog'))){
+    if(allowReload && (window.__threeUnitySetsPageLanguage || doc.querySelector('dialog'))){
       const {writePresentationStates}=await import('./native-ui-states.mjs');
       try { await writePresentationStates(result,options,extractPage,warnings); }
       catch(error){warnings.add('原作的界面语言状态未能导出：'+error.message);}
+    }
+    if(live&&!initial&&result.mainCanvasKey){
+      try{
+        const cards=await captureTutorial(doc,result,options,extractPage,warnings);
+        if(cards)await options.progress?.('已采集可交互的说明页 '+cards+' 页');
+      }
+      catch{warnings.add('说明对话框的交互未能确认。');}
+    }
+    // Resolve only after all DOM probes have matched the original audio URLs.
+    for(const a of result.media)if(options.opusHashes?.has(a.sha256)){
+      a.path='opus-'+a.sha256+'.wav';
+      a.sha256=options.opusHashes.get(a.sha256);
     }
     result.pages.forEach(p=>pages.add(p));elements.push(...result.entries);audio.push(...result.media);
     pageLayouts.push(result.pageLayout);anchors.push(...result.anchors);if(result.mainCanvasKey)mainCanvasKey=result.mainCanvasKey;

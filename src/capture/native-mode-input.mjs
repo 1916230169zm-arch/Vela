@@ -1,4 +1,5 @@
 // Probe motion only in the isolated page, after a native orbit-mode change.
+import {probeKeyCodes,eventKey} from './native-probe-keys.mjs';
 // A key is exported only for a sustained, equal translation of eye and target.
 export function orbitState(orbit){
   if(!orbit)return;
@@ -23,8 +24,12 @@ export async function probeModeInput(win,app){
   const restore=()=>{cam.position.copy(eye);o.target.copy(target);o.update();};
   await frame();await frame();
   if(cam.position.distanceTo(eye)>1e-4||o.target.distanceTo(target)>1e-4)return [];
-  for(const key of ['w','a','s','d','ArrowUp','ArrowLeft','ArrowDown','ArrowRight']){
-    const arrow=key.startsWith('Arrow'),code=arrow?key:'Key'+key.toUpperCase();
+  const candidates=await probeKeyCodes(win);
+  const letters=candidates.filter(code=>/^(Key[A-Z]|Arrow\w+)$/.test(code));
+  const physical=letters.length?letters:[...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'].map(v=>'Key'+v)
+    .concat(['ArrowUp','ArrowLeft','ArrowDown','ArrowRight']);
+  for(const code of physical){
+    const key=eventKey(code);
     let elapsed=0;
     try{
       restore();await frame();
@@ -46,7 +51,7 @@ export async function probeModeInput(win,app){
       const speed=active[Math.floor(active.length/2)];
       if(active.filter(x=>Math.abs(x-speed)<.18*speed).length<Math.ceil(active.length*.5))continue;
       const direction=delta.normalize(),x=right.dot(direction),z=front.dot(direction);
-      keys.push({key:arrow?key.slice(5)+'Arrow':key.toUpperCase(),x,z,speed});
+      keys.push({key:code,x,z,speed});
     }finally{send('keyup',key,code);restore();}
   }
   return keys;

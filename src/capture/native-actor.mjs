@@ -62,7 +62,7 @@ function lineFlow(job){
 
 // Confirm reversible, constant-speed movement on a single transform under
 // a fixed post-start camera. Reject autonomous objects, drift and inertia.
-export function probeActor({writer,scene,camera,app,eye,profile,shownNow,read,live,input,step,fresh,controls,shown}){
+export function probeActor({writer,scene,camera,app,eye,profile,shownNow,read,live,input,step,fresh,controls,shown,candidates,movement}){
   const matches=matchNodes(writer,scene,camera,app);
   const nodes=matches.filter(([o])=>!o.isCamera&&!o.isLight&&!o.isScene&&o.visible&&o.parent?.visible).slice(0,1024);
   if(nodes.length===0)return;
@@ -96,7 +96,7 @@ export function probeActor({writer,scene,camera,app,eye,profile,shownNow,read,li
   const first=snapshot();
   const tracks=nodes.map(([o,node],i)=>({o,node,i,keys:[],origin:first[i],rotation:rot(o.quaternion),
     stable:first[i].distanceTo(a[i])<1e-6}));
-  for(const code of ['KeyW','KeyS','KeyD','KeyA','ArrowUp','ArrowDown','ArrowRight','ArrowLeft']){
+  for(const code of movement){
     const pre=snapshot();
     input(code,true);run(3);const mid=snapshot();run(3);const last=snapshot();input(code,false);
     const headings=nodes.map(([o])=>rot(o.quaternion));
@@ -231,11 +231,11 @@ export function probeActor({writer,scene,camera,app,eye,profile,shownNow,read,li
     }
     // A key tap can cause a bounded burst in the last walking direction.
     // Require constant speed, a stop, and reproducible retrigger time.
-    const burst=k=>{
+    const burst=(k,code)=>{
       const target=reset(),axis=k.right?'x':'z', speed=k.right||-k.forward;
       const key=keyOf(k);
       input(key,true);step(1);input(key,false);
-      const tap=()=>{input('Space',true);input('Space',false);};
+      const tap=()=>{input(code,true);input(code,false);};
       const advance=()=>{
         const p=target.position.clone();
         step(1);
@@ -258,14 +258,18 @@ export function probeActor({writer,scene,camera,app,eye,profile,shownNow,read,li
       input(keyOf(opposite),true);step(1);input(keyOf(opposite),false);
       for(let j=length+3;j<=160;j++){
         tap();const v=advance();
-        if(Math.abs(v+rate)<1e-4)return {code:'Space',rate,duration:length*dts,cooldown:j*dts};
+        if(Math.abs(v+rate)<1e-4)return {code,rate,duration:length*dts,cooldown:j*dts};
         if(Math.abs(v)>1e-5)return;
       }
     };
     if(directions.length===4){
-      const first=burst(directions[0]);
+      let first;
+      for(const code of candidates.filter(c=>!keys.some(k=>keyOf(k)===c)).slice(0,12)){
+        first=burst(directions[0],code);
+        if(first)break;
+      }
       if(first){
-        const other=burst(directions.find(k=>!!k.right!==!!directions[0].right));
+        const other=burst(directions.find(k=>!!k.right!==!!directions[0].right),first.code);
         if(other&&Math.abs(first.rate-other.rate)<1e-4&&first.cooldown===other.cooldown&&first.duration===other.duration){
           const p=reset();
           input(first.code,true);input(first.code,false);step(2);

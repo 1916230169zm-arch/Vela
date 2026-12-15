@@ -161,7 +161,13 @@ function serialize(writer,scene,camera,app,win,source,find){
   for(const b of bindings)if(b.index!==undefined){values.push(ref(b.index));delete b.index;}
   if(source.graphics&&typeof source.graphics.requestShadow==='function'){
     vars.push('graphics');
-    values.push(value({'#requestShadow':false,tier:source.graphics.tier,reflectionStride:source.graphics.reflectionStride}));
+    // Mirror the primitive options actually read by the expression graph.
+    const settings={'#requestShadow':false};
+    for(const k of accesses){
+      const descriptor=Object.getOwnPropertyDescriptor(source.graphics,k);
+      if(descriptor&&['boolean','number','string'].includes(typeof descriptor.value))settings[k]=descriptor.value;
+    }
+    values.push(value(settings));
   }
   if(missing)writer.warn('控制器中有 '+missing+' 个外部回调不在可转换表达式子集中。');
   const events=[];

@@ -1,6 +1,7 @@
 // Observe only real responses of an isolated copy to camera controls. Never
 // dispatch input into the document whose authored assets are being exported.
 import {openControlProbe,closeControlProbe,domPath,preserveProbeStorage} from './native-control-effects.mjs';
+import {probeKeyCodes,eventKey} from './native-probe-keys.mjs';
 const axis=p=>({x:p.x,y:p.y,z:-p.z});
 export async function measureOrbitExtras(scene,camera,canvas,settings){
   if(!canvas?.isConnected||!camera.isPerspectiveCamera||settings.autoRotate||!settings.active)return;
@@ -35,7 +36,12 @@ export async function measureOrbitExtras(scene,camera,canvas,settings){
     };
     settings.homeKey=reset(()=>keys('Home','Home'));
     settings.zeroKey=reset(()=>keys('0','Digit0'));
-    if(reset(()=>keys('r','KeyR')))settings.resetKey='R';
+    const possible=await probeKeyCodes(win);
+    const candidates=possible.filter(code=>/^Key[A-Z]$/.test(code));
+    for(const code of candidates.length?candidates:[...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'].map(k=>'Key'+k)){
+      const trial=()=>keys(eventKey(code),code);
+      if(reset(trial)&&reset(trial)){settings.resetKey=code;break;}
+    }
     for(const [key,code,name] of [['=','Equal','equalZoom'],['+','Equal','plusZoom'],['-','Minus','minusZoom']]){
       restorePose();keys(key,code);const p=read(),factor=p.radius/home.radius;
       if(p.center.distanceTo(home.center)<eps&&p.dir.distanceTo(home.dir)<1e-5&&factor>.1&&factor<10&&

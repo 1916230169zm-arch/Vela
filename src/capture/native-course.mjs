@@ -57,7 +57,7 @@ export function probeCourse({actor,shownNow,read,live,input,step,fresh,controls,
   if(streams.length!==1||actor.timers.length!==1||!actor.min)return;
   const s=streams[0],timer=actor.timers[0],state=phases(s),n=s.count;
   const fields=digits(timer.format);
-  if(fields.length!==2||timer.amount>120)return;
+  if(fields.length!==2||timer.amount*40>24000)return;
   const lifeIndex=1-timer.index,initialLife=fields[lifeIndex];
   if(initialLife<2||initialLife>12)return;
   const labels=shownNow.filter(x=>x.r.kind==='label'&&x.r.key!==timer.key&&read(live(x)));

@@ -1,3 +1,4 @@
+import {probeKeyCodes,eventKey,nativeKey} from './native-probe-keys.mjs';
 import {topology,pathsFor,requireShape as check} from './connector-graph.mjs';
 import {panelData} from './native-collection.mjs';
 import {progressData} from './native-course.mjs';
@@ -108,7 +109,7 @@ export async function probeConnectors(ctx){
     if(!groups.has(x.r.parent))groups.set(x.r.parent,[]);
     groups.get(x.r.parent).push(x);
   }
-  const buttons=[...groups.values()].find(g=>g.length>=4&&g.some(x=>/^\d+\s/.test(read(live(x)))));
+  const buttons=[...groups.values()].find(g=>g.length>=4&&g.some(x=>/^[[(]?\d(?=\s|$|[\])])/.test(live(x).getAttribute('aria-keyshortcuts')||read(live(x)))));
   if(!buttons)return;
   const host=live(buttons[0]).parentElement;
   const all=()=>Array.from(host.children).filter(b=>b.tagName==='BUTTON');
@@ -123,16 +124,24 @@ export async function probeConnectors(ctx){
   if(!label||!value||!hint)return;
   const text=()=>read(live(hint)),score=()=>numbers(read(live(value)));
   const click=i=>all()[i].click();
+  const codes=await probeKeyCodes(win);
   const actions=buttons.map(({r},i)=>{
-    const label=labels[i],key=label.match(/^([a-z]|\d+)(?=\s|$)/i)?.[1];
-    return {id:r.id,key:r.key,label,code:key?(/^\d$/.test(key)?'Alpha'+key:key.toUpperCase()):'Space',op:'',kind:-1};
+    const label=labels[i],key=(all()[i].getAttribute('aria-keyshortcuts')||label).match(/^[[(]?([a-z]|\d)(?=\s|$|[\])])/i)?.[1];
+    return {id:r.id,key:r.key,label,code:key?(/^\d$/.test(key)?'Alpha'+key:key.toUpperCase()):'' ,op:'',kind:-1};
   });
   const selects=actions.filter(a=>a.code.startsWith('Alpha'));
-  const test=actions.findIndex(a=>a.code==='Space');
+  const test=actions.findIndex(a=>!a.code);
   if(test<0||selects.length+3!==actions.length)return;
   const invoke=()=>click(test);
   const table=topology(win,invoke,slots);
   if(!table)return;
+  function tap(code){
+    for(const type of ['keydown','keyup'])view.dispatchEvent(new win.KeyboardEvent(type,{code,key:eventKey(code),bubbles:true,cancelable:true}));
+  }
+  const available=codes.filter(code=>!actions.some(a=>a.code===nativeKey(code)));
+  for(const code of available){
+    if(topology(win,()=>tap(code),slots)){actions[test].code=nativeKey(code);break;}
+  }
   const assets=pendingAssets(writer,scene,camera);
   const sorted=()=>[...slots.values()].sort((a,b)=>a.number-b.number);
   let pads=sorted(),board=pads[0].pivot.parent,{pairs,preview}=dynamicMap(writer,scene,camera,app,board);
@@ -407,10 +416,14 @@ export async function probeConnectors(ctx){
       break;
     }
     const next=all()[0],b=next.getBoundingClientRect(),h=host.parentElement.getBoundingClientRect();
-    s.next={...actions[0],code:'Return',label:read(next),op:'next',x:(b.x-h.x)/h.width,y:(b.y-h.y)/h.height,w:b.width/h.width,h:b.height/h.height};
+    s.next={...actions[0],code:'',label:read(next),op:'next',x:(b.x-h.x)/h.width,y:(b.y-h.y)/h.height,w:b.width/h.width,h:b.height/h.height};
+    for(const code of codes){
+      tap(code);
+      if(all().length===actions.length&&!all().includes(next)){s.next.code=nativeKey(code);break;}
+    }
   }
   check(grid.win,'未确认最终结算');
   for(const s of grid.stages)delete s.candidates;
   await assets.commit();
-  return {profile:{...profile,grid,keys:actions.map(a=>({code:a.code})),clocks:[]},motion:[]};
+  return {profile:{...profile,grid,keys:actions.filter(a=>a.code).map(a=>({code:a.code})),clocks:[]},motion:[]};
 }

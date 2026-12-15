@@ -1,4 +1,5 @@
 import {bakeViewDetail} from './native-view-detail.mjs';
+import {nativeWater} from './native-water.mjs';
 import {planarProbe,instrumentPlanar,measurePlanar} from './native-planar.mjs';
 // Read native material inputs without invoking the source project's event handlers.
 function materialsUniforms(m,writer) {
@@ -24,50 +25,87 @@ function usesDistanceFog(m,writer) {
   const chunk=writer.T.ShaderChunk?.fog_fragment;
   return !chunk || (/\bfogColor\b/.test(chunk) && (fog.isFogExp2 ? /\bfogDensity\b/.test(chunk) : /\bfogNear\b/.test(chunk)&&/\bfogFar\b/.test(chunk)));
 }
+// UV transforms belong to texture slots, even when several slots refer to the
+// same image. Keep the matrix in Three's column-major order for Unity.
+function textureUV(t,writer) {
+  if(!t?.isTexture||t.isRenderTargetTexture)return;
+  if(t.matrixAutoUpdate)t.updateMatrix?.();
+  const matrix=t.matrix?.toArray?.();
+  if(matrix?.length!==9||!matrix.every(Number.isFinite)){
+    writer.warn('部分纹理的 UV 变换矩阵无效，已沿用原有贴图坐标。');
+    return;
+  }
+  const channel=t.channel??0;
+  if(channel!==0&&channel!==1)writer.warn('部分纹理使用了 UV0、UV1 以外的坐标通道，已使用 UV0 近似显示。');
+  return {matrix,channel:channel===1?1:0,flip:t.flipY===false,wrapS:t.wrapS??1001,wrapT:t.wrapT??1001};
+}
+// Keep an editable albedo fallback only when the fragment shader samples an
+// unambiguous image. Uniform names carry no information about the texture role.
+function fallbackTexture(m,writer){
+  const uniforms=materialsUniforms(m,writer);
+  const source=(m.fragmentShader||'').replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g,' ');
+  const images=new Set(),colors=new Set(),outputs=new Set();
+  for(const match of source.matchAll(/\b(?:texture2D|texture|textureLod|textureGrad)\s*\(\s*([A-Za-z_]\w*)\s*,/g)){
+    const t=uniforms[match[1]]?.value;
+    if(!t?.isTexture||t.isRenderTargetTexture||t.isDepthTexture||t.isCubeTexture||t.isDataTexture||t.isData3DTexture)continue;
+    images.add(t);
+    if(t.colorSpace==='srgb')colors.add(t);
+    const prefix=source.slice(Math.max(0,match.index-80),match.index);
+    if(/\bgl_FragColor(?:\.rgb)?\s*=\s*$/.test(prefix))outputs.add(t);
+  }
+  for(const candidates of [outputs,colors,images])if(candidates.size===1)return candidates.values().next().value;
+}
 export function nativeMaterialExtras(m,writer) {
-  const u=materialsUniforms(m,writer);
-  const value=k=>u[k]?.value;
-  const image=k=>value(k)?.isTexture&&!value(k).isRenderTargetTexture ? writer.texture(value(k)) : null;
   const p={role:'pbr',skipFog:!usesDistanceFog(m,writer),flatShading:!!m.flatShading,roughness:number(m.roughness,.8),metalness:number(m.metalness,0),
     normal:m.normalMap?writer.texture(m.normalMap):null,normalScale:vector(m.normalScale),
     glowMap:m.emissiveMap?writer.texture(m.emissiveMap):null,
     roughMap:m.roughnessMap?writer.texture(m.roughnessMap):null,metalMap:m.metalnessMap?writer.texture(m.metalnessMap):null};
   if(m.isSpriteMaterial){p.overlay=m.depthTest===false;p.fixedSize=m.sizeAttenuation===false;}
-  if(m.normalMap&&(m.normalMap.channel??0)===0){
-    const t=m.normalMap;if(t.matrixAutoUpdate)t.updateMatrix();
-    p.normalMatrix=t.matrix.toArray();p.normalFlip=t.flipY===false;
-  }
-  // Three samples opacity from the alpha texture's green channel in its own UV transform.
-  if(m.alphaMap && !m.alphaMap.isRenderTargetTexture && (m.alphaMap.channel ?? 0)===0){
-    const t=m.alphaMap;if(t.matrixAutoUpdate)t.updateMatrix();
-    p.alphaMap=writer.texture(t);p.alphaMatrix=t.matrix.toArray();
-    p.alphaFlip=t.flipY===false;p.alphaWrap=[t.wrapS,t.wrapT];
-  }
+  p.baseUV=textureUV(m.map,writer);
+  p.normalUV=textureUV(m.normalMap,writer);
+  p.roughUV=textureUV(m.roughnessMap,writer);
+  p.metalUV=textureUV(m.metalnessMap,writer);
+  p.glowUV=textureUV(m.emissiveMap,writer);
+  p.alphaUV=textureUV(m.alphaMap,writer);
+  if(p.alphaUV)p.alphaMap=writer.texture(m.alphaMap);
   const cutout=m.map;
   if(m.alphaTest>0 && cutout?.isTexture && !cutout.isRenderTargetTexture){
     p.cutoutSampling={min:cutout.minFilter,mag:cutout.magFilter,mips:cutout.generateMipmaps!==false || !!cutout.mipmaps?.length,anisotropy:cutout.anisotropy||1};
   }
-  if(m.isMeshStandardMaterial||m.isMeshPhysicalMaterial){
+  if(m.isMeshStandardMaterial||m.isMeshPhysicalMaterial||m.isMeshLambertMaterial||
+      m.isMeshBasicMaterial||m.isMeshPhongMaterial||m.isMeshToonMaterial||m.isSpriteMaterial){
     const sampling=[];
-    for(const key of ['map','normalMap','roughnessMap','metalnessMap','emissiveMap']){
+    for(const key of ['map','normalMap','roughnessMap','metalnessMap','emissiveMap','alphaMap']){
       const t=m[key];
       if(!t?.isTexture||t.isRenderTargetTexture||key==='map'&&m.alphaTest>0)continue;
       const path=writer.texture(t);
-      if(path)sampling.push({path,dataMap:['normalMap','roughnessMap','metalnessMap'].includes(key)&&t.colorSpace!=='srgb',
+      if(path)sampling.push({path,dataMap:['normalMap','roughnessMap','metalnessMap','alphaMap'].includes(key)&&t.colorSpace!=='srgb',
+        wrapS:t.wrapS??1001,wrapT:t.wrapT??1001,
         min:t.minFilter,mag:t.magFilter,mips:t.generateMipmaps!==false||!!t.mipmaps?.length,
         anisotropy:t.anisotropy||1});
     }
     if(sampling.length)p.sampling=sampling;
   }
+  if(m.userData?.velaDetailBands&&m.isMeshStandardMaterial){
+    const {phase,cycles,finish}=m.userData.velaDetailBands;
+    if(Array.isArray(finish)&&finish.length===4&&finish.every(Number.isFinite))p.finishBand=finish;
+    if(Array.isArray(phase)&&phase.length===4&&phase.every(Number.isFinite)&&
+       Array.isArray(cycles)&&cycles.length===2&&cycles.every(Number.isFinite)&&!m.transparent&&!m.alphaTest){
+      p.detailBand=phase;p.detailCycles=cycles;
+    }
+  }
   if(skySurface(m)) p.role='sky';
   else if(m.isShaderMaterial){
     p.role='custom';
-    // Depth, shadow and render target inputs do not represent the base color.
-    for(const key of ['tMap','tColor','uMap','uAlbedo','diffuseMap','map','albedoMap','uTexture']){
-      p.albedo=image(key);if(p.albedo)break;
-    }
+    const base=fallbackTexture(m,writer);
+    if(base)p.albedo=writer.texture(base);
   }
   if(!p.normal&&!p.roughMap&&!p.metalMap&&!p.glowMap&&p.role==='pbr'&&!m.isMeshStandardMaterial&&!m.isMeshPhysicalMaterial&&!m.isMeshLambertMaterial&&!m.isMeshPhongMaterial) p.role='unlit';
+  const water=nativeWater(m);
+  if(water){
+    p.water=water;p.role='water';
+    writer.warn?.('自定义水面已转换为可编辑的波浪、折射和反射材质。未重建原 GPU 计算模拟、尾流与局部交互。');
+  }
   return {nativeSurface:p};
 }
 export function nativeEnvironmentExtras(scene,writer) { return {nativeSky:writer.nativeSky||null}; }
@@ -94,16 +132,22 @@ export function syncHiddenShadow(light,data){
 // Only used inside a disposable input probe with rendering suppressed. Reset
 // the dirty bit just as WebGLShadowMap would after consuming an update. Keep
 // event-driven or ambiguous schedules on Unity's default dirty-frame path.
-export function measureManualShadows(scene,writer){
+export function measureManualShadows(scene,writer,renderer){
   const sources=[];
+  const global=renderer?.shadowMap;
   scene?.traverse?.(o=>{
-    if(o.isDirectionalLight&&o.castShadow&&o.shadow?.autoUpdate===false)sources.push(o.shadow);
+    if(o.isDirectionalLight&&o.castShadow&&o.shadow&&
+       (o.shadow.autoUpdate===false||global?.autoUpdate===false))sources.push(o.shadow);
   });
   const targets=writer.nodes.filter(row=>row.light?.type==='DirectionalLight'&&row.light.shadow?.manualUpdates);
   if(sources.length!==1||targets.length!==1)return;
-  const source=sources[0],target=targets[0].light.shadow;
+  const light=sources[0],target=targets[0].light.shadow;
+  if(!!target.manualRenderer!==(global?.autoUpdate===false))return;
+  // Two independent dirty flags do not determine a single cadence.
+  if(target.manualRenderer&&light.autoUpdate===false)return;
+  const source=target.manualRenderer?global:light;
   if(!Object.getOwnPropertyDescriptor(source,'needsUpdate')?.writable||
-     source.mapSize.x!==target.width||source.mapSize.y!==target.height)return;
+     light.mapSize.x!==target.width||light.mapSize.y!==target.height)return;
   let previous,stamp,period=0,stable=0;
   return time=>{
     const step=time-previous;
@@ -142,18 +186,23 @@ const linearSRGB=Array.from({length:256},(_,i)=>Math.round(255*(i<=.8?12.92*i/25
 // A height field can have tiled UVs or no UV attribute at all. A consistently
 // oriented triangle projection gives it a second, non-overlapping bake domain.
 // Keep the original attributes for the original vertex and fragment programs.
-function projectedDomain(g,T) {
+export function projectedDomain(g,T) {
   const p=g.attributes.position,idx=g.index,count=idx?.count??p.count;
   if(!p || count<3 || count%3)return null;
   g.computeBoundingBox();
   const lo=g.boundingBox.min.toArray(),hi=g.boundingBox.max.toArray(),span=hi.map((v,i)=>v-lo[i]);
   const coords=i=>i===0?p.getX.bind(p):i===1?p.getY.bind(p):p.getZ.bind(p);
-  for(const [a,b] of [[0,2],[0,1],[1,2]].sort(([a,b],[c,d])=>span[c]*span[d]-span[a]*span[b])){
+  axis:for(const [a,b] of [[0,2],[0,1],[1,2]].sort(([a,b],[c,d])=>span[c]*span[d]-span[a]*span[b])){
     const box=span[a]*span[b];if(box<=1e-10)continue;
-    const x=coords(a),y=coords(b);let pos=0,neg=0;
+    const x=coords(a),y=coords(b),z=coords(3-a-b);let pos=0,neg=0;
     for(let i=0;i+2<count;i+=3){
       const j=idx?idx.getX(i):i,k=idx?idx.getX(i+1):i+1,l=idx?idx.getX(i+2):i+2;
-      const signed=(x(k)-x(j))*(y(l)-y(j))-(y(k)-y(j))*(x(l)-x(j));
+      const ax=x(k)-x(j),ay=y(k)-y(j),bx=x(l)-x(j),by=y(l)-y(j);
+      const signed=ax*by-ay*bx;
+      // A projection can have consistent winding yet lose whole vertical
+      // faces. Test the other two cross-product components before accepting.
+      const az=z(k)-z(j),bz=z(l)-z(j);
+      if(Math.abs(signed)<1e-6*Math.max(Math.abs(ay*bz-az*by),Math.abs(az*bx-ax*bz)))continue axis;
       if(signed>0)pos+=signed;else neg-=signed;
       if(Math.min(pos,neg)>box*.0001 || pos+neg>box*2.001)break;
     }
@@ -300,6 +349,32 @@ function separateShadow(obj,original,world,entry){
   entry.capturedSun=shadow[0].color.toArray().map(v=>v*shadow[0].intensity/Math.PI);
   return false;
 }
+// A single light-energy ratio cannot distinguish the unlit side of a wall
+// from a sun-facing surface. Probe the cloned lighting rig with that light
+// at zero power. The original shader still computes fill, emission and any
+// position-dependent terms. Keep shadow-map updates frozen for both draws.
+function shadowEndpoint(world,renderer,camera,target,side,count,pixels,failed){
+  const lights=world.children.filter(o=>o.isDirectionalLight);
+  if(lights.length!==1||!lights[0].castShadow||!(lights[0].intensity>0))return;
+  const sun=lights[0],power=sun.intensity;
+  try{
+    sun.intensity=0;
+    renderer.clear();renderer.render(world,camera);
+    if(failed())return;
+    pixels.fill(0);
+    renderer.readRenderTargetPixels(target,0,0,side,side,pixels);
+    const result=new Float32Array(count*3);
+    for(let i=0;i<count;i++){
+      if(!(pixels[4*i+3]>.999))return;
+      for(let k=0;k<3;k++){
+        const v=pixels[4*i+k];
+        if(!Number.isFinite(v)||Math.abs(v)>65504)return;
+        result[3*i+k]=v;
+      }
+    }
+    return result;
+  }finally{sun.intensity=power;}
+}
 // A representative instance must not freeze its own distance haze onto every
 // copy. When the native atmosphere probe succeeded, remove the exact measured
 // RGB-to-RGB function while baking, then apply it per instance in Unity.
@@ -321,6 +396,26 @@ function removeSampledAtmosphere(shader,original,writer) {
 // Use the original GLSL to resolve custom attributes on single meshes without
 // UVs. A non-indexed point pass samples even a very large indexed mesh exactly
 // once per vertex. No screen image or project-specific attribute is involved.
+// Flat-shaded triangles can be probed as points only if their supplied
+// vertex normals are already the geometric normals of every incident face.
+export function facetedNormals(g,T){
+  const {position,normal}=g.attributes;
+  if(!normal||position.count!==normal.count)return false;
+  const a=new T.Vector3(),b=new T.Vector3(),c=new T.Vector3();
+  const index=i=>g.index?g.index.getX(i):i;
+  for(let i=0,n=g.index?.count??position.count;i+2<n;i+=3){
+    const j=index(i),k=index(i+1),l=index(i+2);
+    a.fromBufferAttribute(position,j);
+    b.fromBufferAttribute(position,k).sub(a).cross(c.fromBufferAttribute(position,l).sub(a));
+    if(!b.lengthSq())continue;
+    b.normalize();
+    for(const v of [j,k,l])if(!(b.dot(a.fromBufferAttribute(normal,v).normalize())>.9999))return false;
+  }
+  return true;
+}
+export function canSampleFacets(m){
+  return !!m.isMeshStandardMaterial&&!m.isMeshPhysicalMaterial&&m.metalness===0&&m.roughness>=.6&&m.roughness<=1;
+}
 function bakeMeshVertices(original,obj,writer,entry) {
   const {renderer,scene,camera}=writer.options.context||{},T=writer.T,g=obj?.geometry,at=g?.attributes;
   // Built-in diffuse materials can supply the entire lighting model via
@@ -329,12 +424,20 @@ function bakeMeshVertices(original,obj,writer,entry) {
     !original.flatShading&&!original.alphaMap&&!original.emissiveMap&&!original.normalMap&&!original.bumpMap&&
     (writer.options.context?.customMaterials?.has(original)||
       original.onBeforeCompile?.toString()!==Object.getPrototypeOf(original)?.onBeforeCompile?.toString());
-  if(!obj?.isMesh||obj.isSkinnedMesh||obj.isInstancedMesh||Array.isArray(obj.material)||!(original.isShaderMaterial||hooked)||
+  // Sampling a specular lobe from one camera freezes it onto the mesh.
+  // Keep the same diffuse-only eligibility as the live standard patch.
+  const faceted=canSampleFacets(original)&&
+    original.flatShading&&original.vertexColors&&at?.color?.itemSize===3&&at.normal&&!at.uv&&
+    original.side===T.FrontSide&&!original.map&&!original.alphaMap&&!original.normalMap&&
+    !original.bumpMap&&!original.roughnessMap&&!original.metalnessMap&&!original.emissiveMap&&
+    !original.aoMap&&!original.lightMap&&!original.envMap&&at.position.count<=4194304&&
+    facetedNormals(g,T);
+  if(!obj?.isMesh||obj.isSkinnedMesh||obj.isInstancedMesh||Array.isArray(obj.material)||!(original.isShaderMaterial||hooked||faceted)||
     original.isRawShaderMaterial||original.transparent||original.alphaTest||entry.map||entry.nativeSurface.albedo||
     !at?.position?.count||at.uv||obj.morphTargetInfluences?.length||g.isInstancedBufferGeometry||
     !renderer?.capabilities?.isWebGL2||!renderer.extensions?.has('EXT_color_buffer_float')||!scene||!camera)return false;
   const count=at.position.count;
-  if(count>4194304||!hooked&&!Object.entries(at).some(([key,a])=>!['normal','position','tangent'].includes(key)&&
+  if(count>4194304||!hooked&&!faceted&&!Object.entries(at).some(([key,a])=>!['normal','position','tangent'].includes(key)&&
     a.count===count&&original.vertexShader.includes(key)))return false;
   const side=Math.ceil(Math.sqrt(count));
   if(side>renderer.capabilities.maxTextureSize)return false;
@@ -348,7 +451,8 @@ function bakeMeshVertices(original,obj,writer,entry) {
   }
   const material=original.clone(),world=lightingWorld(T,scene,obj,entry);
   if(original.isShaderMaterial)material.uniforms={...original.uniforms};
-  if(hooked&&original.defines)material.defines={...original.defines};
+  if(faceted)material.flatShading=false;
+  if((hooked||faceted)&&original.defines)material.defines={...original.defines};
   material.side=T.DoubleSide;material.depthTest=false;material.depthWrite=false;material.blending=T.NoBlending;
   let nativeAtmosphere=false;
   material.onBeforeCompile=(shader,...args)=>{
@@ -362,7 +466,7 @@ function bakeMeshVertices(original,obj,writer,entry) {
   };
   material.customProgramCacheKey=()=>original.uuid+'-point-bake-'+side;
   const copy=new T.Points(geo,material);
-  if(hooked)copy.receiveShadow=separateShadow(obj,original,world,entry);
+  if(hooked||faceted)copy.receiveShadow=separateShadow(obj,original,world,entry);
   copy.matrixAutoUpdate=false;copy.matrix.copy(obj.matrixWorld);copy.layers.enableAll();copy.frustumCulled=false;world.add(copy);
   const target=new T.WebGLRenderTarget(side,side,{depthBuffer:false,stencilBuffer:false,type:T.FloatType});
   const prev=renderer.getRenderTarget(),face=renderer.getActiveCubeFace?.()||0,level=renderer.getActiveMipmapLevel?.()||0;
@@ -380,12 +484,25 @@ function bakeMeshVertices(original,obj,writer,entry) {
       if(!(pixels[i*4+3]>.999))return false;
       for(let k=0;k<3;k++){const v=pixels[i*4+k];if(!Number.isFinite(v))return false;colors[i*3+k]=v;}
     }
+    if((hooked||faceted)&&entry.shadowFraction>0&&entry.depthWrite&&!entry.noColorWrite&&!entry.additive){
+      // Keep the ordinary full-light sample usable if the optional read fails.
+      let shadow;
+      try{shadow=shadowEndpoint(world,renderer,camera,target,side,count,pixels,()=>failed);}
+      catch{writer.warn('无法测量逐顶点阴影响应，已保留材质的直接光比例。');}
+      if(shadow){
+        const all=writer.bakedShadowColors??=new WeakMap();
+        let byGeometry=all.get(original);
+        if(!byGeometry)all.set(original,byGeometry=new WeakMap());
+        byGeometry.set(g,shadow);
+        entry.nativeSurface.shadowResponse=true;
+      }
+    }
     let baked=writer.bakedVertexColors.get(original);
     if(!baked)writer.bakedVertexColors.set(original,baked=new WeakMap());
     baked.set(g,colors);
     entry.color=[1,1,1];entry.vertexColors=true;entry.emissive=[0,0,0];entry.nativeSurface.role='unlit';
     if(nativeAtmosphere)entry.nativeSurface.applyAtmosphere=true;
-    writer.warn('无 UV 网格已通过原着色器逐顶点采样颜色。随视角或时间变化的部分保留采集时的状态。');
+    (writer.vertexSamples??=new Set()).add(obj);
     return true;
   }catch{return false;}
   finally{
@@ -633,8 +750,9 @@ export function bakeSurface(original,obj,writer,entry,allowPlanar=true) {
   if(!useAuthoredUV&&!projected)return false;
   // The authored UVs can span hundreds of repetitions of a normal map.
   // Preserve shader derivatives on large, highly tiled custom meshes.
-  const detailed=useAuthoredUV&&original.normalMap&&original.vertexColors&&
-    obj.geometry.attributes.position.count>2048&&Math.max(Math.abs(original.normalMap.repeat.x),Math.abs(original.normalMap.repeat.y))>=4&&
+  const tiled=[original.normalMap,original.map].filter(t=>t?.repeat&&Math.max(Math.abs(t.repeat.x),Math.abs(t.repeat.y))>=4);
+  const detailed=useAuthoredUV&&original.vertexColors&&
+    obj.geometry.attributes.position.count>2048&&tiled.length>0&&
     (writer.denseAtlasCount||0)<3;
   if(detailed)writer.denseAtlasCount=(writer.denseAtlasCount||0)+1;
   const size=chart ? chart.size : projected ? (obj.geometry.attributes.position.count>20000?2048:1024) : detailed?2048:512;
@@ -737,6 +855,8 @@ export function bakeSurface(original,obj,writer,entry,allowPlanar=true) {
     }
     ctx.putImageData(out,0,0);
     entry.map=writer.texture({image:canvas});
+    if(detailed)entry.nativeSurface.atlasSampling={path:entry.map,min:1008,mag:1006,mips:true,
+      wrapS:1001,wrapT:1001,anisotropy:Math.max(...tiled.map(t=>t.anisotropy||1))};
     entry.flipY=true;entry.repeat=[1,1];entry.offset=[0,0];
     entry.color=[1,1,1];entry.opacity=1;entry.vertexColors=false;entry.nativeSurface.albedo=null;
     entry.nativeSurface.role='unlit';entry.emissive=[0,0,0];
@@ -801,6 +921,10 @@ export async function writeNativeSky(scene,camera,options,writer) {
   const renderer=options.context?.renderer||options.renderer, T=writer.T;
   if(!renderer?.isWebGLRenderer||!T?.WebGLRenderTarget||!T?.Scene)return;
   let mesh;scene.traverse(o=>{if(!mesh&&o.visible&&o.isMesh&&skySurface(o.material))mesh=o;});
+  // A translated far-plane mesh draws its own HDR environment, including
+  // in secondary cameras. A baked LDR skybox would paint over it.
+  const skyId=mesh&&writer.objects.get(mesh);
+  if(skyId&&writer.nodes[+skyId.slice(1)]?.program?.backdrop)return;
   if(!mesh && !scene.background?.isTexture)return;
   const drawingSize=renderer.getDrawingBufferSize(new T.Vector2());
   const faceSize=Math.min(1024,renderer.capabilities.maxTextureSize,Math.max(256,2**Math.ceil(Math.log2(Math.max(drawingSize.x,drawingSize.y)/2))));

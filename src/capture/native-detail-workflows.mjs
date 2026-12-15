@@ -347,7 +347,7 @@ export async function workflows(dp,scene,rows,key,dangerous,closing){
               }
             }
           }catch(e){dp.writer.warn('统计表排版未确认：'+e.message);}
-          dp.writer.warn('已从源模型提取 '+table.pairs.length+' 个有序组合及其概率分布，动态统计按各批次成熟记录累计。');
+          dp.writer.warn('已从源模型提取 '+table.pairs.length+' 个有序组合及其概率分布，动态统计按每组已完成的记录累计。');
         }
       }catch(e){dp.writer.warn('未确认可用的组合概率表：'+e.message);}
     }

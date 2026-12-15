@@ -1,11 +1,24 @@
+import {canMorph} from './native-skins.mjs';
 // Runtime snapshot of a fully constructed Three.js scene. All numeric buffers retain
 // the source coordinate system and linear colour space. The Unity reader owns the
 // handedness, winding and colour-space conversions.
 const eightMiB = 8 * 1024 * 1024;
 const finite = (v, fallback = 0) => Number.isFinite(v) ? v : fallback;
 const rgb = (c, fallback = [1, 1, 1]) => c && c.isColor ? [c.r, c.g, c.b] : fallback;
-const val = (m, key) => m.uniforms?.[key]?.value;
 const names = (collection, id) => id + collection.length;
+
+// Verify the active PCF comparison path, including every sample index.
+// Older packed-depth and fixed-kernel shader chunks retain their old filter.
+export function shadowDiskSamples(T,map){
+  if(!map?.enabled||map.type==null||map.type!==T.PCFShadowMap)return 0;
+  const code=T.ShaderChunk?.shadowmap_pars_fragment;
+  if(typeof code!=='string'||code.length>262144)return 0;
+  const body=code.replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g,' ')
+    .match(/\bfloat\s+getShadow\s*\(\s*sampler2DShadow\b[\s\S]*?\n\s*#(?:elif|else|endif)/)?.[0];
+  if(!body||!/\binterleavedGradientNoise\s*\(\s*gl_FragCoord\.xy/.test(body))return 0;
+  const taps=[...body.matchAll(/\bvogelDiskSample\s*\(\s*(\d+)\s*,\s*(\d+)\s*,/g)];
+  return taps.length>=3&&taps.length<=12&&taps.every((m,i)=>+m[1]===i&&+m[2]===taps.length)?taps.length:0;
+}
 
 
 class BinaryWriter {
@@ -100,13 +113,24 @@ class SceneWriter {
     if (variants.has(key)) return variants.get(key);
     const id = names(this.materials, 'm');
     variants.set(key, id);
-    const tex = [m.map, val(m,'uMap'), val(m,'uTex')].find(t=>t?.isTexture && !t.isRenderTargetTexture);
-    const c = [m.color, val(m,'diffuse'), val(m,'uTint'), val(m,'uColor'), val(m,'color')].find(value=>value?.isColor);
+    const tex = m.map?.isTexture && !m.map.isRenderTargetTexture ? m.map : null;
+    // Custom uniforms have no required spelling. Only infer a surface tint
+    // from an unambiguous color actually used by the fragment program.
+    const uniforms=Object.entries(m.uniforms||{});
+    const colors=uniforms.filter(([name,u])=>u?.value?.isColor&&/^\w+$/.test(name)&&
+      new RegExp('\\b'+name+'\\b').test((m.fragmentShader||'').replace(/\buniform\s+[^;]+;/g,'')));
+    const c = m.color??(colors.length===1?colors[0][1].value:null);
+    const alpha=m.fragmentShader?.match(/\bgl_FragColor\s*=\s*vec4\s*\([^;]*,\s*(\w+)\s*\)\s*;/)?.[1];
+    // For regular depth maps Three casts the opposite face by default.
+    // Variance maps keep the visible side. Explicit shadowSide wins in both cases.
+    const variance=this.options.context?.renderer?.shadowMap?.type===3;
+    const shadowSide=m.shadowSide??(variance?m.side:[1,0,2][m.side??0]);
     const entry={
       id, name: m.name || m.type, type: m.type, color: rgb(c), emissive: rgb(m.emissive, [0, 0, 0]),
       emissiveIntensity: finite(m.emissiveIntensity, 1), vertexColors: !!m.vertexColors,
       roughness: finite(m.roughness, 1), metalness: finite(m.metalness), side: finite(m.side),
-      opacity: m.isShadowMaterial ? 0 : finite(val(m, 'uOpacity'), finite(m.opacity, 1)),
+      shadowSide: finite(shadowSide,2),
+      opacity: m.isShadowMaterial ? 0 : finite(m.uniforms?.[alpha]?.value, finite(m.opacity, 1)),
       alphaTest: finite(m.alphaTest), transparent: !!m.transparent, additive:m.blending===2, depthWrite: m.depthWrite !== false,
       noColorWrite: m.colorWrite===false,
       polygonOffset: !!m.polygonOffset, polygonOffsetFactor: finite(m.polygonOffsetFactor), polygonOffsetUnits: finite(m.polygonOffsetUnits),
@@ -138,17 +162,22 @@ class SceneWriter {
     return id;
   }
   geometry(obj, full=false) {
-    const sourceGeometry=obj.geometry;
+    const sourceGeometry=this.compat?.geometry(obj)??obj.geometry;
     const g=this.chartGeometries.get(obj.material)?.get(sourceGeometry) || sourceGeometry;
     const at = g?.attributes;
     if (!at?.position?.count) return null;
     const topology = obj.isPoints ? 'points' : (obj.isLineSegments || obj.isLineLoop) ? 'lines' : obj.isLine ? 'lineStrip' : 'triangles';
-    const multi = Array.isArray(obj.material);
+    const groupMaterials=this.compat?.layers?.(obj)??obj.material;
+    const multi = Array.isArray(groupMaterials);
     const keepRig = this.rigs.has(obj);
-    const deformed = (!!obj.isSkinnedMesh && !keepRig) || obj.morphTargetInfluences?.some(x => x !== 0);
-    const key = deformed || keepRig ? obj : g;
+    const shape=canMorph(obj);
+    const deformed = (!!obj.isSkinnedMesh && !keepRig) || (!shape && obj.morphTargetInfluences?.some(x => x !== 0));
+    const key = deformed || keepRig || shape ? obj : g;
     const bakedUV=this.bakeCoordinates.get(obj.material)?.get(sourceGeometry);
     const bakedColor=this.bakedVertexColors.get(obj.material)?.get(g);
+    const extraColor=this.compat?.vertexColor(obj,at);
+    const vertexColor=extraColor||at.color;
+    const shadowColor=this.bakedShadowColors?.get(obj.material)?.get(g);
     const n = at.position.count, max = g.index ? g.index.count : n;
     const start = full?0:Math.max(0,Math.min(max,Math.floor(finite(g.drawRange?.start))));
     const end = full?max:Math.min(max,start+Math.floor(finite(g.drawRange?.count,max)));
@@ -159,13 +188,13 @@ class SceneWriter {
     const groups=[];
     for(const r of ranges){
       const materialIndex=r.materialIndex??0;
-      if(multi&&(!obj.material[materialIndex]||obj.material[materialIndex].visible===false))continue;
+      if(multi&&(!groupMaterials[materialIndex]||groupMaterials[materialIndex].visible===false))continue;
       const left=Math.max(start,r.start),right=Math.min(end,r.start+r.count);
       const count=Math.floor((right-left)/width)*width;
       if(count>0&&(!obj.isLine||count>1))groups.push({start:left,count,materialIndex});
     }
     if(!groups.length)return null;
-    const variant = (obj.isLineLoop ? 'loop' : topology) + (multi ? '/multi'+JSON.stringify(groups) : '/single/'+start+'/'+end) + (bakedUV || bakedColor?'/baked/'+obj.material.uuid:'');
+    const variant = (obj.isLineLoop ? 'loop' : topology) + (extraColor?'/customColor/'+obj.material.id:'') + (multi ? '/multi'+JSON.stringify(groups) : '/single/'+start+'/'+end) + (bakedUV || bakedColor?'/baked/'+obj.material.uuid:'');
     const cached = this.geoIds.get(key) || new Map();
     if (cached.has(variant)) return cached.get(variant);
     let pos, normal;
@@ -205,9 +234,11 @@ class SceneWriter {
     }
     const entry = { id: names(this.geometries, 'g'), name: g.name || obj.name || g.type,
       topology, position: this.bin.array(pos), normal: normal ? this.bin.array(normal) : null,
-      color: bakedColor ? this.bin.array(bakedColor) : at.color?.count === n ? this.bin.array(floats(at.color,at.color.itemSize===4?4:3)) : null,
+      color: bakedColor ? this.bin.array(bakedColor) : vertexColor?.count === n ? this.bin.array(floats(vertexColor,vertexColor.itemSize===4?4:3)) : null,
       uv: bakedUV ? this.bin.array(bakedUV) : at.uv?.count === n ? this.bin.array(floats(at.uv, 2)) : null,
+      uv1: !bakedUV && at.uv1?.count === n && at.uv1.itemSize >= 2 ? this.bin.array(floats(at.uv1, 2)) : null,
       index: this.bin.array(index), groups };
+    if(shadowColor)entry.shadowColor=this.bin.array(shadowColor);
     if (g.isInstancedBufferGeometry) {
       const attrs = Object.entries(at).filter(([,a])=>a.isInstancedBufferAttribute || a.data?.isInstancedInterleavedBuffer);
       if (attrs.length || Number.isFinite(g.instanceCount)) {
@@ -268,7 +299,9 @@ class SceneWriter {
       const sh=obj.shadow, sm=this.options.context?.renderer?.shadowMap;
       if(sh?.camera&&obj.castShadow){
         result.light.shadow={enabled:sm?.enabled!==false,soft:sm?.type!==this.T.BasicShadowMap,
-          manualUpdates:sh.autoUpdate===false,
+          diskSamples:shadowDiskSamples(this.T,sm),
+          manualUpdates:sh.autoUpdate===false||sm?.autoUpdate===false,
+          manualRenderer:sm?.autoUpdate===false,
           width:sh.mapSize.x,height:sh.mapSize.y,bias:finite(sh.bias),normalBias:finite(sh.normalBias),radius:finite(sh.radius,1),
           intensity:finite(sh.intensity,1),near:sh.camera.near,far:sh.camera.far,
           projection:sh.camera.projectionMatrix.toArray()};
@@ -281,13 +314,14 @@ class SceneWriter {
         for(const batch of batches)this.record(batch,id,camera);
         return result;
       }
-      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
-      const ids = obj.geometry?.attributes?.position?.count ? mats.map(m=>this.material(m,obj)) : [];
+      const mats = this.compat?.layers?.(obj)??(Array.isArray(obj.material) ? obj.material : [obj.material]);
+      const ids = obj.geometry?.attributes?.position?.count ? mats.map(m=>this.material(this.compat?.material(m,obj)??m,obj)) : [];
       // Script-driven trails may start with an empty draw range. Preserve the
       // backing buffer so later attribute writes can reveal those primitives.
       const dormant=globalThis.__tuHasRulePanel && (obj.isLine||obj.isPoints) &&
         obj.geometry?.drawRange?.count < (obj.isLine?2:1);
       const item = this.geometry(obj,!!dormant);
+      if(this.compat?.waterPass(obj))result.layers=(result.layers||0)|(camera?.layers?.mask||1);
       if (item) {
         if(obj.material?.visible===false)result.materialHidden=true;
         result.kind = 'mesh'; result.geometry = item.id; result.materials = ids;
@@ -315,6 +349,9 @@ class SceneWriter {
     const initialMatrices=new WeakMap();
     scene.traverse(o=>initialMatrices.set(o,o.matrix.toArray()));
     const externalCameraMatrix=camera && !initialMatrices.has(camera) ? camera.matrixWorld.toArray() : null;
+    // Keep the first rendered pose separate from the static action defaults.
+    // A constructor-time assignment can precede the application's initial view.
+    this.cameraStartMatrix=externalCameraMatrix||initialMatrices.get(camera);
     const needed = new WeakSet();
     const stack = [[scene, null, false]];
     const mark = o => { for (let p = o; p && !needed.has(p); p = p.parent) needed.add(p); };
@@ -326,7 +363,7 @@ class SceneWriter {
       if(usesInstanceParents&&(o.isGroup||o.type==='Object3D')&&extraParents++<2048)mark(o);
       if (!o.isSkinnedMesh || !o.geometry?.attributes?.skinIndex || !o.geometry.attributes.skinWeight ||
           !o.skeleton?.bones?.length || o.skeleton.bones.length !== o.skeleton.boneInverses.length) return;
-             if (o.morphTargetInfluences?.some(x => x !== 0)) return;
+      if (!canMorph(o) && o.morphTargetInfluences?.some(x => x !== 0)) return;
       if (!o.skeleton.bones.every(b => { let p=b; while(p && p!==scene)p=p.parent; return p===scene; })) return;
       this.rigs.add(o);
       o.skeleton.bones.forEach(mark);
@@ -431,6 +468,8 @@ export async function captureScene(THREE, scene, camera, options) {
   if (!scene?.isScene || !options?.write) throw Error('缺少可采集的 Three.js 场景或文件写入接口。');
   const ctx = options.context;
   const writer = new SceneWriter(THREE, options);
+  const entered=ctx?.activationSteps?.length>0;
+  if(entered)writer.warn('已根据可见入口提示进入交互场景。导出当前可操作状态，启动菜单、其他分支与未触发的事件需核对。');
   const {WorkerMeshCapture}=await import('./native-procedural-mesh.mjs');
   writer.workerMeshes=new WorkerMeshCapture(window.__THREE_UNITY_WORKERS__);
   if(ctx)ctx.workerRecords=window.__THREE_UNITY_WORKERS__;
@@ -439,14 +478,31 @@ export async function captureScene(THREE, scene, camera, options) {
   if(ctx?.htmlInterface)writer.warn('该入口仅生成 Unity 原生界面。未检测到 Three.js 网格，浏览器专用脚本、网络服务或未识别的事件可能需要重新实现。');
   const {measureAtmosphere}=await import('./native-atmosphere.mjs');
   measureAtmosphere(writer,scene,camera);
-  const {measureComposite,measureAdditiveBloom}=await import('./native-composite.mjs');
+  const {measureComposite,measureAdditiveBloom,ambientControls}=await import('./native-composite.mjs');
   let nativeComposite;
   try{nativeComposite=measureComposite(writer);}catch(e){writer.warn('最终合成调色采样失败：'+e.message);}
   if(!ctx?.navigationPage){
     const {rememberMotionStart}=await import('./native-controller-motion.mjs');
     try{await rememberMotionStart(writer,scene,camera);}catch(e){writer.warn('无法记录运动控制器的起始状态：'+e.message);}
   }
+  const {compatibleWorld}=await import('./native-compatible-world.mjs');
+  writer.compat=compatibleWorld(THREE,ctx?.raw,writer);
+  await writer.compat.prepare?.(scene);
   await writer.hierarchy(scene, camera, ctx);
+  if(ctx?.foreground){
+    const {appendNearView}=await import('./native-near-view.mjs');
+    await appendNearView(writer,ctx.foreground,camera);
+  }
+  let gpuEnvironment;
+  if(writer.compat.stats.materials&&ctx?.raw)try{
+    const {captureGpuEnvironment}=await import('./native-gpu-environment.mjs');
+    gpuEnvironment=await captureGpuEnvironment(ctx.raw,writer,!nativeComposite);
+    if(gpuEnvironment?.grade)nativeComposite=gpuEnvironment.grade;
+  }catch(e){writer.warn('兼容环境采样未完成：'+e.message);}
+  const compatibleSurfaces=writer.compat.finish(camera);
+  if(compatibleSurfaces&&gpuEnvironment?.stats)compatibleSurfaces.environment=gpuEnvironment.stats;
+  const largeWorld=writer.bin.size>32*1024*1024||writer.objects.size>10000;
+  if(ctx)ctx.singleWorldProbe=!!(entered||(largeWorld&&compatibleSurfaces));
   const {captureInstancePrograms,measureUniformRates}=await import('./native-instance-programs.mjs');
   const rates=measureUniformRates(writer);
   const {rememberControlScene}=await import('./native-control-effects.mjs');
@@ -454,7 +510,11 @@ export async function captureScene(THREE, scene, camera, options) {
   const {findPlayback,recordPlayback}=await import('./native-timeline.mjs');
   const playback=await findPlayback(ctx);
   if ((!writer.drawables || !writer.geometries.length) && !ctx?.navigationPage&&!playback) throw Error('场景尚未产生可绘制的几何体。');
-  const meta = {nativeComposite};
+  const meta = {nativeComposite,singleSample:ctx?.singleSample===true};
+  if(nativeComposite&&!camera?.isOrthographicCamera&&!nativeComposite.display){
+    const ao=ambientControls(ctx.raw?.post??ctx.raw?.postProcessing)??ambientControls(ctx.composer);
+    if(ao)nativeComposite.ambient=ao;
+  }
   try{
     const {measureLighting}=await import('./native-lighting.mjs');
     const lighting=measureLighting(writer,scene,nativeComposite,!playback);
@@ -463,10 +523,20 @@ export async function captureScene(THREE, scene, camera, options) {
       meta.nativeComposite.bloom=measureAdditiveBloom(writer);
     }catch(e){writer.warn('叠加泛光测量未完成：'+e.message);}
     if(lighting.environment)meta.environment=lighting.environment;
+    else if(writer.groundBounce)meta.environment=writer.groundBounce;
   }catch(e){writer.warn('环境与曝光采样未完成：'+e.message);}
   const {observeAutonomousMotion,encodeAutonomousMotion}=await import('./native-autonomous-motion.mjs');
   let observed=[];
   if(!playback)try{observed=await observeAutonomousMotion(writer);}catch(e){writer.warn('自动运动采样未完成：'+e.message);}
+  if(entered&&!playback&&window.__threeUnityKeyboard)window.__threeUnityHoldInput?.();
+  if(options.sourceFrame){
+    const surface=ctx?.renderer?.domElement?.isConnected?ctx.renderer.domElement:ctx?.canvas;
+    await options.sourceFrame('page');
+    if(surface)await options.sourceFrame('scene',surface);
+  }else if(nativeComposite && options.measureTone){
+    const surface=ctx?.renderer?.domElement?.isConnected?ctx.renderer.domElement:ctx?.canvas;
+    if(surface)await options.measureTone(surface);
+  }
   const instancePrograms=playback?0:await captureInstancePrograms(writer,camera,floats,!!nativeComposite,await rates);
   if(writer.atmosphere)meta.nativeAtmosphere=writer.atmosphere.manifest;
   if (ctx?.renderer?.domElement?.isConnected || ctx?.canvas?.isConnected) {
@@ -512,7 +582,7 @@ export async function captureScene(THREE, scene, camera, options) {
     const skins = await writeNativeSkins(writer);
     const {writeNativeClips}=await import('./native-clips.mjs');
     const clips=await writeNativeClips(THREE,scene,writer);
-    if(skins || clips)meta.motionStats={skins,clips};
+    if(skins || clips || writer.morphs.size)meta.motionStats={skins,clips,morphMeshes:writer.morphs.size};
     options.controlKeys=new WeakMap();
     const {writeNativeInteractions} = await import('./native-interactions.mjs');
     const warnings = await writeNativeInteractions(THREE, options, writer.objects, scene, camera);
@@ -521,7 +591,7 @@ export async function captureScene(THREE, scene, camera, options) {
       const {captureProjectedLabels}=await import('./native-projected-labels.mjs');
       await captureProjectedLabels(options,scene,camera);
     }catch(error){writer.warn('空间标签复测未完成，保留初始布局。'+error.message);}
-    meta.navigation=await options.discoverLinks?.(ctx,options);
+    meta.navigation=ctx?.singleWorldProbe?{key:ctx.worldKey,links:[],warnings:[]}:await options.discoverLinks?.(ctx,options);
     const {captureVariants}=await import('./native-variants.mjs');
     meta.variants=await captureVariants(scene,camera,writer);
     if(writer.workerMeshes.channels.length){
@@ -531,7 +601,6 @@ export async function captureScene(THREE, scene, camera, options) {
       meta.workerChannels=writer.workerMeshes.channels;
     }
     await options.finishInitialUI?.();
-    if (writer.actions.length) await options.write('object-actions.json', JSON.stringify({actions:writer.actions}));
     await options.renderExtras.writeNativeSky?.(scene, camera, options, writer);
   }
   await writer.bin.flush(true);
@@ -539,11 +608,12 @@ export async function captureScene(THREE, scene, camera, options) {
   const appliedFog=scene.fog && writer.materials.some(m=>!m.nativeSurface?.skipFog && !m.bakedSurface);
   if(scene.fog&&!appliedFog)writer.warn('原作材质没有使用 Three.js 的标准距离雾参数。已忽略无效的雾距，自定义大气效果保留在相应的烘焙贴图中。');
   const warnings = [...writer.warns];
-  const stats = { title:document.title?.trim(), viewportWidth:innerWidth,viewportHeight:innerHeight,sourceRevision:ctx?.revision || null, activatedSourceExample:ctx?.activatedLabel || null, nodes: writer.nodes.length, geometries: writer.geometries.length, materials: writer.materials.length,
+  const stats = { displayProbe:ctx?.displayProbe,compatibleSurfaces,entryGestures:ctx?.activationSteps?.map(s=>s.code),singleWorldProbe:ctx?.singleWorldProbe,title:document.title?.trim(), viewportWidth:innerWidth,viewportHeight:innerHeight,sourceRevision:ctx?.revision || null, activatedSourceExample:ctx?.activatedLabel || null, nodes: writer.nodes.length, geometries: writer.geometries.length, materials: writer.materials.length,
     textures, instances: writer.instances, instancePrograms, triangles: writer.triangles, warnings: warnings.length, motion: meta.motionStats, controllerMotion:meta.controllerMotion,
     shadowLights:writer.nodes.filter(n=>n.light?.shadow?.enabled).length,
     shadowSamplers:writer.nodes.reduce((count,node)=>count+(node.program?.uniforms.filter(u=>u.shadowLight).length||0),0),
     environmentSamples:meta.environment?6:0,gradeMode:meta.nativeComposite?.mode,
+    spatial:meta.nativeComposite?.spatial,ambient:meta.nativeComposite?.ambient,
     bloomLevels:meta.nativeComposite?.bloom?.weights?.length||0,
     warningMessages: warnings, drawables: writer.drawables, geometryBytes: writer.bin.size,
     variantStates: meta.variants?.states?.length || 0,variantInputs:meta.variants?.states.map(state=>state.input) || [],
@@ -555,7 +625,7 @@ export async function captureScene(THREE, scene, camera, options) {
   stats.navigationPage=!!ctx?.navigationPage;
   stats.queryModes=Array.from(window.__threeUnityQueryModes||[]);
   const manifest = { version: 1,navigationPage:stats.navigationPage, nodes: writer.nodes, geometries: writer.geometries, materials: writer.materials,
-    ...meta, fog, background:[...rgb(scene.background?.isColor ? scene.background : clear,[0,0,0]),scene.background?1:ctx?.renderer?.getClearAlpha?.()??1],
+    ...meta, fog, physicalSky:!scene.background?writer.physicalSky:undefined, background:[...rgb(scene.background?.isColor ? scene.background : clear,[0,0,0]),scene.background?1:ctx?.renderer?.getClearAlpha?.()??1],
     sourceRevision:ctx?.revision || null, ...options.renderExtras?.nativeEnvironmentExtras(scene,writer),
     warnings, stats };
   const {captureControlEffects}=await import('./native-control-effects.mjs');
@@ -582,13 +652,18 @@ export async function captureScene(THREE, scene, camera, options) {
         drawRanges:timeline.draws.length,materialTracks:timeline.uniforms.filter(u=>u.opacity||u.visibility).length};
     }
   }catch(e){writer.warn('时间轴未能完整导出：'+e.message);}
-  try {if(!manifest.timeline)stats.controlEffects=await captureControlEffects(writer,scene,camera,options);}
+  try {if(!manifest.timeline){
+    if(ctx?.singleWorldProbe){
+      writer.warn('大型或已进入的运行场景使用单一页面测量，未重复加载整页验证所有按钮。');
+      stats.controlEffects=0;
+    }else stats.controlEffects=await captureControlEffects(writer,scene,camera,options);
+  }}
   catch(e){writer.warn('界面状态采集未完成：'+e.message);}
-  if(!ctx?.navigationPage && options.controlKeys&&!manifest.timeline){
+  if(!ctx?.navigationPage && options.controlKeys&&!manifest.timeline&&!entered){
     const {captureControllerMotion}=await import('./native-controller-motion.mjs');
     try {manifest.controllerMotion=meta.controllerMotion=await captureControllerMotion(writer);}
     catch(e){writer.warn('连续运动采集未完成：'+e.message);}
-    if(!writer.hasOrbit&&!meta.controllerMotion)try{
+    if(!writer.hasOrbit&&!meta.controllerMotion&&!ctx?.singleWorldProbe)try{
       const {probeCustomOrbit}=await import('./native-custom-orbit.mjs');
       const orbit=await probeCustomOrbit(writer,scene,camera);
       if(orbit){
@@ -610,7 +685,7 @@ export async function captureScene(THREE, scene, camera, options) {
     }catch(e){writer.warn('自定义轨道相机探测未完成：'+e.message);}
   }
   let restart;
-  if(!manifest.timeline&&!meta.controllerMotion&&!stats.customOrbit&&stats.navigation&&
+  if(!manifest.timeline&&!meta.controllerMotion&&!stats.customOrbit&&stats.navigation&&!ctx?.singleWorldProbe&&
      (globalThis.__tuHasRulePanel||stats.navigation.links?.some(x=>x.target===stats.navigation.key))){
     try{
       const {restartCamera}=await import('./native-restart-camera.mjs');
@@ -651,13 +726,33 @@ export async function captureScene(THREE, scene, camera, options) {
     }catch(e){if(e.committing)throw e;writer.warn('重建场景后的输入测量未完成。'+e.message);}
   }
   if(!restart&&!ctx?.navigationPage&&!ctx?.activatedControl&&!manifest.timeline&&!stats.customOrbit&&
-      !stats.navigation?.links?.length&&!meta.controllerMotion&&!writer.hasOrbit&&scene?.isScene){
+      !stats.navigation?.links?.length&&!meta.controllerMotion&&(!writer.hasOrbit||entered)&&scene?.isScene){
     try{
       const {keyboardMotion}=await import('./native-keyboard-motion.mjs');
-      meta.controllerMotion=await keyboardMotion(writer,scene,camera,observed);
+      try{
+        const {characterMotion}=await import('./native-character-motion.mjs');
+        const live=ctx?.singleWorldProbe&&window.__threeUnityKeyboard&&window.__threeUnityBeginInput?.();
+        let finishMatrices;
+        if(live&&entered)try{
+          const {observeEnteredMatrices}=await import('./native-entered-matrices.mjs');
+          finishMatrices=observeEnteredMatrices(writer,window,ctx.renderer);
+        }catch(e){writer.warn('活动实例轨迹采样失败：'+e.message);}
+        const replay=live?{win:window,app:{scene,camera,renderer:ctx?.renderer}}:undefined;
+        try{meta.controllerMotion=await characterMotion(writer,scene,camera,observed,replay);}
+        finally{if(finishMatrices)try{stats.enteredMatrices=finishMatrices();}catch(e){writer.warn('活动实例轨迹保存失败：'+e.message);}}
+      }catch(e){writer.warn('角色按键复测未完成。'+e.message);}
+      if(!meta.controllerMotion&&!ctx?.singleWorldProbe)meta.controllerMotion=await keyboardMotion(writer,scene,camera,observed);
+      if(meta.controllerMotion?.cameraNode)manifest.controllerMotion=meta.controllerMotion;
     }catch(e){writer.warn('独立按键复测未完成。'+e.message);}
   }
+  // Resolve ownership of captured view shortcuts before serializing actions.
+  if (writer.actions.length) await options.write('object-actions.json', JSON.stringify({actions:writer.actions}));
   await writer.bin.finish();
+  if(writer.postPasses?.length){
+    manifest.postPasses=writer.postPasses;
+  }
+  stats.shadowResponseMeshes=writer.geometries.filter(g=>g.shadowColor).length;
+  stats.litShaderPatches=writer.nodes.filter(n=>n.program?.litPatch).length;
   if(writer.bin.size!==stats.geometryBytes||writer.nodes.length!==stats.nodes)
     Object.assign(stats,{geometryBytes:writer.bin.size,nodes:writer.nodes.length,geometries:writer.geometries.length,
       materials:writer.materials.length,textures:writer.textures.length,instances:writer.instances,triangles:writer.triangles,drawables:writer.drawables});
@@ -682,11 +777,25 @@ export async function captureScene(THREE, scene, camera, options) {
       manifest.observedMotion=tracks.filter(t=>!authored.get(t.node)?.has(t.property));
       stats.ruleOwnedChannels=tracks.length-manifest.observedMotion.length;
     }else manifest.observedMotion=encodeAutonomousMotion(motionSource,writer);
+    if(meta.controllerMotion?.cameraNode)
+      manifest.observedMotion=manifest.observedMotion.filter(t=>t.node!==meta.controllerMotion.cameraNode||!['position','quaternion'].includes(t.property));
+    if(writer.attachmentNodes?.size)
+      manifest.observedMotion=manifest.observedMotion.filter(t=>!writer.attachmentNodes.has(t.node)||!['position','quaternion'].includes(t.property));
+    if(meta.controllerMotion?.characterNode)
+      manifest.observedMotion=manifest.observedMotion.filter(t=>t.node!==meta.controllerMotion.characterNode||!['position','quaternion'].includes(t.property));
     if(restart?.motion?.absolute)for(const t of manifest.observedMotion)if(t.values)t.absolute=true;
     manifest.observedStart=restart?.profile.start||options.controlKeys?.get(ctx?.activatedControl)||'';
     stats.observedChannels=manifest.observedMotion.length;
     stats.finiteChannels=manifest.observedMotion.filter(t=>t.mode==='hold').length;
     stats.sampledLoops=manifest.observedMotion.filter(t=>t.sampledLoop).length;
+    // Report what was actually exported after property ownership resolution.
+    // A held end pose may be intentional. Never count it as a conversion error.
+    stats.rateChannels=manifest.observedMotion.filter(t=>t.mode==='rotationRate'||t.mode==='linearRate').length;
+    stats.periodicChannels=manifest.observedMotion.filter(t=>!t.sampledLoop&&['loop','pingPong','harmonic'].includes(t.mode)).length;
+    stats.motionKeys=manifest.observedMotion.reduce((total,t)=>total+(t.times?.length||0),0);
+    stats.uv1Geometries=writer.geometries.filter(g=>g.uv1).length;
+    stats.uvSlots=writer.materials.reduce((n,m)=>n+['baseUV','alphaUV','roughUV','metalUV','normalUV','glowUV']
+      .filter(k=>m.nativeSurface?.[k]).length,0);
     if(stats.sampledLoops)writer.warn('有 '+stats.sampledLoops+' 条持续运动未测得完整重复周期，将按原方向重复采样段，接缝处可能有偏差。');
     if(stats.finiteChannels)writer.warn('有 '+stats.finiteChannels+' 条自动运动通道未识别到周期；原生轨迹播放到采样末尾后保持最后姿势。');
   }catch(e){writer.warn('自动运动轨迹未能生成：'+e.message);}
@@ -696,9 +805,16 @@ export async function captureScene(THREE, scene, camera, options) {
     if(jobs.failed.length)writer.warn('本地资源加载失败，请检查贴图或模型：'+jobs.failed.slice(0,6).join('、'));
     if(jobs.pending.length)writer.warn('到达等待上限时尚未完成的本地资源：'+jobs.pending.slice(0,6).join('、'));
   }
+  if(writer.vertexSamples&&[...writer.vertexSamples].some(obj=>{
+    const id=writer.objects.get(obj);
+    return !id||!writer.nodes[+id.slice(1)]?.program;
+  }))writer.warn('无 UV 网格已通过原着色器逐顶点采样颜色。随视角或时间变化的部分保留采集时的状态。');
   manifest.warnings=[...writer.warns];
   stats.warnings=manifest.warnings.length;
   stats.warningMessages=manifest.warnings;
+  stats.translatedSurfaces=writer.nodes.filter(n=>n.program).length;
+  stats.planarReceivers=writer.nodes.filter(n=>n.program?.planar).length;
+  stats.postPasses=writer.postPasses?.length||0;
   stats.controllerMotion=meta.controllerMotion;
   await options.write('scene.json', new Blob([JSON.stringify(manifest)], { type: 'application/json' }));
   return stats;

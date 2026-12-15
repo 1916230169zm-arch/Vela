@@ -1,3 +1,4 @@
+import {probeKeyCodes,eventKey} from './native-probe-keys.mjs';
 import {isWorld} from './native-scene-navigation.mjs';
 import {measureLighting} from './native-lighting.mjs';
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -7,14 +8,17 @@ const stamp=t=>Math.floor(t/60)+':'+String(Math.floor(t%60)).padStart(2,'0');
 // Do not interpret ordinary camera, volume or simulation sliders as clocks.
 export async function findPlayback(ctx){
   if(!ctx?.renderer||!ctx.drawCandidates)return;
+  const labels=[...document.querySelectorAll('output,time,label,span')].filter(e=>!e.children.length);
+  const reportsTime=s=>s.getAttribute('aria-valuetext')?.includes(stamp(+s.value))||
+    labels.some(l=>l.textContent.trim()===stamp(+s.value));
   const controls=[...document.querySelectorAll('input[type=range]')].filter(s=>
     !s.disabled&&+s.min===0&&+s.max>=3&&+s.max<=600&&+s.step<=1&&
-    (s.getAttribute('aria-valuetext')||'').includes(stamp(+s.value))&&s.getClientRects().length);
+    reportsTime(s)&&s.getClientRects().length);
   if(controls.length!==1)return;
   const slider=controls[0],start=+slider.value,t=performance.now();
   await sleep(360);
   const speed=(+slider.value-start)*1000/(performance.now()-t);
-  if(speed<.65||speed>1.4)return;
+  if(speed<.65||speed>1.4||!reportsTime(slider))return;
   return {slider,duration:+slider.max};
 }
 
@@ -25,7 +29,7 @@ export async function recordPlayback(player,writer,scene,camera){
   const parent=ctx.renderer.domElement.parentElement;
   const overlay=[...parent.querySelectorAll('canvas')].find(c=>c!==ctx.renderer.domElement&&c.getContext('2d')&&input(c));
   const pen=overlay?.getContext('2d'),fill=pen?.fillText;
-  const start=+slider.value;
+  const start=+slider.value,keys=await probeKeyCodes(window);
   const renderer=ctx.renderer,draw=renderer.render;
   const worlds=[],shots=[],cues=[],chapters=[],tracks=new Map(),controls=[];
   const buttons=[...document.querySelectorAll('button,[role=button]')].filter(el=>input(el));
@@ -108,10 +112,13 @@ export async function recordPlayback(player,writer,scene,camera){
       chapters.length=0;
     }
     const shortcuts=[];
-    for(const [key,code] of [[' ','Space'],['k','KeyK'],['ArrowLeft','ArrowLeft'],['ArrowRight','ArrowRight'],['Home','Home'],['End','End'],['c','KeyC']]){
+    for(const code of keys){
+      const key=eventKey(code);
       seek(duration*.5);
       const name=toggle&&attrs(toggle),open=panel&&document.getElementById(panel)?.hidden,t=+slider.value;
-      const send=()=>document.dispatchEvent(new KeyboardEvent('keydown',{key,code,bubbles:true,cancelable:true}));
+      const send=()=>{
+        for(const type of ['keydown','keyup'])document.dispatchEvent(new KeyboardEvent(type,{key,code,bubbles:true,cancelable:true}));
+      };
       send();
       if(+slider.value===duration&&t!==duration)shortcuts.push({code,action:'last'});
       else if(toggle&&attrs(toggle)!==name){shortcuts.push({code,action:'toggle'});send();}
