@@ -47,4 +47,23 @@ Get-FileHash -LiteralPath ./Vela.exe -Algorithm SHA256
 
 构建失败时，先定位第一条失败的命令。如果找不到 C++ 编译器，请检查 x64 工具集和 SDK 是否已安装。下载或校验失败时，请核对上游地址和下载文件，再重新构建。请保留完整性校验。
 
+### 回归测试
+
+安装 Node.js 24，在仓库根目录用 PowerShell 7 执行下列命令。将编辑器路径替换为本机路径，其中两项测试会读取编辑器文件。
+
+
+~~~powershell
+$editor = 'C:\Program Files\Unity\Hub\Editor\2022.3.55f1c1\Editor\Unity.exe'
+node --test ./tests/*.mjs
+if ($LASTEXITCODE) { throw 'Node tests failed' }
+foreach ($test in Get-ChildItem -LiteralPath ./tests -Filter '*.ps1' -File) {
+    $params = @()
+    if ($test.Name -in 'input-keys.ps1','native-water.ps1') { $params = @('-EditorPath', $editor) }
+    pwsh -NoProfile -File $test.FullName @params
+    if ($LASTEXITCODE) { throw $test.Name }
+}
+~~~
+
+本机已有 MSVC x64 时，可用 [SDK 辅助脚本](../scripts/build-with-sdk.ps1) 获取所需的 Windows SDK 文件。将 VELA_REFERENCE_DIR 指向已存在的绝对路径会额外保存参考截图。处理私有内容时请勿设置该变量。
+
 Vela 未获 Unity Technologies 或其关联公司的赞助，与其无隶属关系。Unity 是 Unity Technologies 或其关联公司在美国及其他地区的商标或注册商标。详见 [Unity 商标使用指南](https://unity.com/legal/branding-trademarks)。

@@ -47,4 +47,23 @@ For generated C# or shader changes, edit the templates in the repository. Rebuil
 
 If compilation fails, locate the first failing command. For a missing C++ compiler, check that the x64 toolset and SDK are installed. For download or checksum errors, check the upstream URL and the downloaded file before retrying. Keep integrity checks enabled.
 
+### Regression checks
+
+With Node.js 24 installed, run the tests from the repository root in PowerShell 7. Supply the actual path to a local Unity Editor for the two tests that read its files.
+
+
+~~~powershell
+$editor = 'C:\Program Files\Unity\Hub\Editor\2022.3.55f1c1\Editor\Unity.exe'
+node --test ./tests/*.mjs
+if ($LASTEXITCODE) { throw 'Node tests failed' }
+foreach ($test in Get-ChildItem -LiteralPath ./tests -Filter '*.ps1' -File) {
+    $params = @()
+    if ($test.Name -in 'input-keys.ps1','native-water.ps1') { $params = @('-EditorPath', $editor) }
+    pwsh -NoProfile -File $test.FullName @params
+    if ($LASTEXITCODE) { throw $test.Name }
+}
+~~~
+
+The [optional SDK helper](../scripts/build-with-sdk.ps1) can supply Windows SDK files if MSVC x64 is available. For capture diagnostics, setting VELA_REFERENCE_DIR to an existing absolute folder enables extra reference images. Leave it unset when capturing private material.
+
 Unity Technologies and its affiliates neither sponsor Vela nor have any affiliation with it. Unity is their trademark or registered trademark in the United States and elsewhere. [Trademark guidelines](https://unity.com/legal/branding-trademarks)
